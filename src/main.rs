@@ -226,6 +226,29 @@ enum Command {
         json: bool,
     },
 
+    /// Search raw file contents (grep-style): literal strings, config keys,
+    /// TODOs. Prints `file:line:text` per hit; exits 1 when nothing matches.
+    Grep {
+        /// Pattern to search for (literal text unless --regex)
+        pattern: String,
+
+        /// Interpret the pattern as a regular expression
+        #[clap(long)]
+        regex: bool,
+
+        /// Match case-insensitively
+        #[clap(short = 'i', long)]
+        ignore_case: bool,
+
+        /// Only search files matching this glob (repeatable)
+        #[clap(long = "glob")]
+        glob: Vec<String>,
+
+        /// Stop after this many matches
+        #[clap(long, default_value = "200")]
+        max_results: usize,
+    },
+
     /// Find tests affected by changed files
     Affected {
         /// Changed files (space-separated). If empty, reads from git diff.
@@ -1271,6 +1294,20 @@ async fn main() -> Result<()> {
             }
             0
         }
+
+        Command::Grep {
+            pattern,
+            regex,
+            ignore_case,
+            glob,
+            max_results,
+        } => commands::grep_cmd::run(&commands::grep_cmd::GrepOptions {
+            pattern,
+            is_regex: regex,
+            ignore_case,
+            globs: glob,
+            max_results,
+        })?,
 
         Command::Affected {
             files,

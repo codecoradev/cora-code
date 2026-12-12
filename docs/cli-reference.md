@@ -131,6 +131,10 @@ See [Code Intelligence](./code-intelligence) for detailed usage.
 | `cora explore --docs` | Also match signature / doc words (default: names only) |
 | `cora brain` `<query>` | Hybrid search: FTS5 + vector + graph → RRF fusion |
 | `cora brain --limit N` | Max results (default: 20) |
+| `cora grep` `<pattern>` | Raw-content search (grep-style): literal text by default, `--regex` for a regular expression; prints `file:line:text` per hit, exit 1 when nothing matches |
+| `cora grep -i` / `--ignore-case` | Match case-insensitively |
+| `cora grep --glob` `"*.rs"` | Only search files matching the glob (repeatable) |
+| `cora grep --max-results N` | Stop after N matches (default: 200) |
 | `cora callers` `<symbol>` | Find all callers of a symbol (reverse call graph) |
 | `cora callers --limit N` | Max callers to return (default: 50) |
 | `cora impact` `<symbol>` | Analyze blast radius of changing a symbol |

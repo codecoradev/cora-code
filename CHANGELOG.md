@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`cora grep` and the `cora.content_search` MCP tool (#813).** Raw-content search for the things symbol search cannot see: literal strings, config keys, SQL fragments, TODOs. Literal by default, `--regex` opts into regular expressions, `-i` matches case-insensitively, `--glob` narrows the files, `--max-results` caps the output (default 200). Output is rg-compatible `file:line:text` with a match/file/time summary on stderr, exit 1 when nothing matches (grep convention). The MCP tool takes `pattern`, `is_regex`, `glob`, `limit` (default 50, cap 500) and `case_sensitive` (default false) and returns `{file, line, text}` JSON. The walk respects .gitignore and skips `target/`, `node_modules/`, `.git/`, symlinks, non-UTF-8 and >1 MiB files; hits are ordered by file, then line.
+
 ### Fixed
 
 - **The build without Tree-sitter compiles again, and CI keeps it that way (#793).** `cargo build --no-default-features` (regex extraction only, documented in the README) failed because the edge types lived in the Tree-sitter module; they are shared now. Running its tests showed that the regex extractor skipped `pub(crate)`, `pub(super)` and `pub(in ..)` items and read `const fn name` as a constant called `fn`; both are fixed. CI lints and tests this configuration in the `Check` job.
