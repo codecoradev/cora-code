@@ -498,7 +498,7 @@ When submitting cora to directories, aggregators, or showcases (Trendshift, etc.
 >
 > Features: diff-based AI code review, static security scanning, quality gate,
 > language-specific analyzers, secret detection, custom rule engine, code intelligence
-> (symbol index, call graph, semantic search via Brain Mode), MCP server with 22 tools,
+> (symbol index, call graph, semantic search via Brain Mode), MCP server with 23 tools,
 > SARIF output, and multi-project global database.
 
 ### Key Metrics to Mention
@@ -507,7 +507,7 @@ When submitting cora to directories, aggregators, or showcases (Trendshift, etc.
 - Lines of Rust code (67,000+)
 - CI checks (13)
 - GitHub Marketplace action published
-- MCP server with 22 tools
+- MCP server with 23 tools
 - Apache-2.0 license
 - Active development cadence
 
