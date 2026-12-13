@@ -852,6 +852,9 @@ pub struct AuthService {
 
     /// #807: two same-named methods on different types carry their parent
     /// scope, so `explore` output tells `Account#balance` from `Wallet#balance`.
+    /// Parent scope needs the tree-sitter extractor; the regex fallback
+    /// cannot compute it (see the "Check" job).
+    #[cfg(feature = "tree-sitter")]
     #[test]
     fn test_same_named_methods_differ_by_parent() {
         let conn = mem_conn();
