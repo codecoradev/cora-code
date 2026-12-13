@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The symbol index stores the parent scope, so same-named symbols are told apart (#807).** The index records the scope a symbol is defined in — the type for methods (`Account` for the method `balance`) — and `cora explore` prints it (`Account#balance`, `Wallet#balance` instead of two bare `balance` rows). The JSON output (`cora explore --json`, MCP `cora.search_symbols`) carries a `parent` field, and `cora callers` / `cora impact` print a caller's impl type (`Account::add`) when the row has one. Rows indexed before the upgrade keep no parent until their file is re-extracted; the extractor version bump makes the next `cora index` re-extract every file once (#803).
+
 ### Fixed
 
 - **The build without Tree-sitter compiles again, and CI keeps it that way (#793).** `cargo build --no-default-features` (regex extraction only, documented in the README) failed because the edge types lived in the Tree-sitter module; they are shared now. Running its tests showed that the regex extractor skipped `pub(crate)`, `pub(super)` and `pub(in ..)` items and read `const fn name` as a constant called `fn`; both are fixed. CI lints and tests this configuration in the `Check` job.

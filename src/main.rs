@@ -939,6 +939,7 @@ async fn main() -> Result<()> {
                             "line": r.symbol.line,
                             "signature": r.symbol.signature,
                             "language": r.symbol.language,
+                            "parent": r.symbol.parent,
                             "score": r.score,
                             "via": "keyword",
                         })
@@ -978,7 +979,7 @@ async fn main() -> Result<()> {
                         println!(
                             "  {} {} {}:{}",
                             r.symbol.kind.as_str().blue(),
-                            r.symbol.name.white().bold(),
+                            r.symbol.qualified_name().white().bold(),
                             r.symbol.file.dimmed(),
                             r.symbol.line
                         );
@@ -1077,12 +1078,13 @@ async fn main() -> Result<()> {
                 );
                 println!("{}", "─".repeat(50).dimmed());
                 for c in &callers {
-                    println!(
-                        "  {} {}:{}",
-                        c.caller.white().bold(),
-                        c.file.dimmed(),
-                        c.line
-                    );
+                    // The caller's parent scope (impl type for methods), so two
+                    // same-named callers are told apart (#807).
+                    let name = match &c.caller_type {
+                        Some(t) => format!("{t}::{}", c.caller),
+                        None => c.caller.clone(),
+                    };
+                    println!("  {} {}:{}", name.white().bold(), c.file.dimmed(), c.line);
                 }
             }
             0
@@ -1119,7 +1121,7 @@ async fn main() -> Result<()> {
                     }
                     println!(
                         "    {} {}:{}",
-                        node.symbol.white(),
+                        node.qualified_name().white(),
                         node.file.dimmed(),
                         node.line
                     );

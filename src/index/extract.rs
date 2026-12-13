@@ -245,6 +245,9 @@ pub struct ExtractedDef {
     pub file: String,
     pub line: u32,
     pub signature: String,
+    /// Enclosing scope (`Account` for the method `balance`), `None` when the
+    /// extractor cannot tell (#807).
+    pub parent: Option<String>,
 }
 
 impl From<&ExtractedDef> for IndexedSymbol {
@@ -257,6 +260,7 @@ impl From<&ExtractedDef> for IndexedSymbol {
             line: d.line,
             signature: d.signature.clone(),
             language: String::new(),
+            parent: d.parent.clone(),
         }
     }
 }
@@ -467,6 +471,7 @@ fn extract_svelte(content: &str, file: &str, out: &mut Vec<ExtractedDef>) {
             file: file.to_string(),
             line: 1,
             signature: format!("<!-- {} component -->", component_name),
+            parent: None,
         });
     }
 
@@ -494,6 +499,7 @@ fn extract_svelte(content: &str, file: &str, out: &mut Vec<ExtractedDef>) {
                     file: file.to_string(),
                     line: line_no,
                     signature: line.trim().to_string(),
+                    parent: None,
                 });
             }
         }
@@ -968,6 +974,7 @@ fn def(cap: regex::Captures, kind: SymbolKind, line: u32, file: &str, raw: &str)
         line,
         file: file.to_string(),
         signature: raw.trim().to_string(),
+        parent: None,
     }
 }
 
