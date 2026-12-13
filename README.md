@@ -129,7 +129,7 @@ cora init  # creates .cora.yaml + installs the pre-commit hook
 **Agents and CI**
 
 - 🤖 **Agent hooks** — `cora install` makes Claude Code, Hermes, pi, omp and opencode put matching code in front of the model on every prompt (hook + MCP + skill), with `--dry-run` and `--remove`
-- 🔌 **MCP server** — 22 tools for AI coding agents (review, search, brain, debt, trace, dead code, graph query, agent-as-reviewer, ...)
+- 🔌 **MCP server** — 23 tools for AI coding agents (review, search, brain, debt, trace, dead code, graph query, agent-as-reviewer, ...)
 - 🪝 **Pre-commit hooks** — catch issues before they reach CI
 - 🔧 **Configurable** — per-project `.cora.yaml`, global `~/.codecora/cora-code/config.yaml`, or env vars
 
@@ -189,7 +189,7 @@ Works on **all CI platforms** — [Gitea, GitLab, Bitbucket →](https://codecor
 | `cora brain` | Hybrid semantic search (FTS5 + vectors + graph) |
 | `cora callers` / `impact` / `trace` | Who calls a symbol, what a change breaks, call chains |
 | `cora install` | Configure AI coding agents (hooks, MCP, skill) |
-| `cora mcp` | Start the MCP server (22 tools) for AI coding agents |
+| `cora mcp` | Start the MCP server (23 tools) for AI coding agents |
 | `cora upgrade` | Self-upgrade from GitHub Releases (checksum-verified) |
 
 Also: `explore`, `arch`, `affected`, `dead-code`, `query`, `routes`, `debt`, `findings`, `init`, `auth`, `config`, `providers`, `profile`, `serve`, `watch`, `hook`, `completion`, `upload-sarif`. See **[CLI Reference →](https://codecora.dev/cora/docs/cli-reference)** for every command and flag.
