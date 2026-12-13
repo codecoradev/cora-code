@@ -107,6 +107,10 @@ pub struct ServerCapabilities {
     /// Absent on protocol versions from before resources existed here.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub resources: Option<serde_json::Value>,
+    /// Extensions (`io.modelcontextprotocol/skills`), map of identifier to
+    /// per-extension settings, per the extensions negotiation rules.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub extensions: Option<serde_json::Value>,
 }
 
 /// Initialize result.

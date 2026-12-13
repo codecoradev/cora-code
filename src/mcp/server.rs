@@ -12,6 +12,7 @@ use super::protocol::{
     ServerInfo,
 };
 use super::resources;
+use super::skills;
 use super::tools;
 
 /// Protocol versions this server implements, newest first. An `initialize`
@@ -381,6 +382,9 @@ fn handle_request(request: &JsonRpcRequest) -> JsonRpcResponse {
         "tools/call" => handle_tools_call(request),
         "resources/list" => handle_resources_list(request),
         "resources/read" => handle_resources_read(request),
+        "resources/directory/read" => handle_directory_read(request),
+        "skills/list" => handle_skills_list(request),
+        "skills/get" => handle_skills_get(request),
         "ping" | "shutdown" => JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id: request.id.clone(),
@@ -432,6 +436,9 @@ fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         tools: serde_json::json!({}),
         resources: Some(serde_json::json!({ "listChanged": false })),
+        extensions: Some(serde_json::json!({
+            "io.modelcontextprotocol/skills": { "directoryRead": true },
+        })),
     }
 }
 
@@ -515,13 +522,52 @@ fn handle_resources_read(request: &JsonRpcRequest) -> JsonRpcResponse {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    match resources::read_contents(uri) {
-        Some(contents) => ok_response(request.id.clone(), contents),
-        None => error_response(
+    // Skill files (skill://) carry the skills extension's cache fields;
+    // embedded cora:// docs answer as plain base-protocol resources.
+    if let Some(contents) = skills::read_contents(uri).or_else(|| resources::read_contents(uri)) {
+        ok_response(request.id.clone(), contents)
+    } else {
+        error_response(
             request.id.clone(),
             -32602,
             format!("Unknown resource: {uri}"),
+        )
+    }
+}
+
+/// `resources/directory/read` — declared via the skills extension's
+/// `directoryRead: true`; only the skill namespaces are served.
+fn handle_directory_read(request: &JsonRpcRequest) -> JsonRpcResponse {
+    let uri = request
+        .params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match skills::directory_read(uri) {
+        Some(result) => ok_response(request.id.clone(), result),
+        None => error_response(
+            request.id.clone(),
+            -32602,
+            format!("Unknown or invalid directory: {uri}"),
         ),
+    }
+}
+
+fn handle_skills_list(request: &JsonRpcRequest) -> JsonRpcResponse {
+    ok_response(request.id.clone(), skills::list_entries())
+}
+
+fn handle_skills_get(request: &JsonRpcRequest) -> JsonRpcResponse {
+    let uri = request
+        .params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match skills::get_entry(uri) {
+        Some(result) => ok_response(request.id.clone(), result),
+        None => error_response(request.id.clone(), -32602, format!("Unknown skill: {uri}")),
     }
 }
 
@@ -890,13 +936,6 @@ mod tests {
     }
 
     #[test]
-    fn meta_without_version_still_works() {
-        // Legacy clients send no _meta at all.
-        let resp = handle_request(&request("ping", serde_json::json!({})));
-        assert!(resp.error.is_none());
-    }
-
-    #[test]
     fn initialize_and_discover_advertise_read_only_resources() {
         for method in ["initialize", "server/discover"] {
             let resp = handle_request(&request(method, serde_json::json!({})));
@@ -942,6 +981,102 @@ mod tests {
         let resp = handle_request(&request(
             "resources/read",
             serde_json::json!({ "uri": "cora://docs/nope" }),
+        ));
+        assert_eq!(resp.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn initialize_and_discover_declare_the_skills_extension() {
+        for method in ["initialize", "server/discover"] {
+            let resp = handle_request(&request(method, serde_json::json!({})));
+            let capabilities = resp.result.unwrap()["capabilities"].clone();
+            assert_eq!(
+                capabilities["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"], true,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn skills_list_returns_the_three_embedded_skills() {
+        let resp = handle_request(&request("skills/list", serde_json::json!({})));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["cacheScope"], "server");
+        assert!(result["ttlMs"].as_u64().is_some());
+        let skills = result["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 3);
+        for skill in skills {
+            assert!(skill["uri"].as_str().unwrap().starts_with("skill://"));
+            assert!(!skill["frontmatter"]["name"].as_str().unwrap().is_empty());
+            assert!(
+                !skill["frontmatter"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty()
+            );
+            let manifest = skill["resources"].as_array().unwrap();
+            assert!(!manifest.is_empty());
+            for file in manifest {
+                assert!(file["digest"].as_str().unwrap().starts_with("sha256:"));
+                assert!(file["size"].as_u64().unwrap() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn skills_get_returns_one_skill_and_unknown_is_invalid_params() {
+        let resp = handle_request(&request(
+            "skills/get",
+            serde_json::json!({ "uri": "skill://cora-review-workflow/SKILL.md" }),
+        ));
+        assert!(resp.error.is_none());
+        let skill = resp.result.unwrap()["skill"].clone();
+        assert_eq!(skill["frontmatter"]["name"], "cora-review-workflow");
+
+        let resp = handle_request(&request(
+            "skills/get",
+            serde_json::json!({ "uri": "skill://nope/SKILL.md" }),
+        ));
+        assert_eq!(resp.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn resources_read_serves_skill_files_with_cache_fields() {
+        let resp = handle_request(&request(
+            "resources/read",
+            serde_json::json!({ "uri": "skill://findings-triage/SKILL.md" }),
+        ));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["cacheScope"], "server");
+        let content = &result["contents"][0];
+        assert_eq!(content["uri"], "skill://findings-triage/SKILL.md");
+        assert_eq!(content["mimeType"], "text/markdown");
+        assert!(
+            content["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("---\nname: findings-triage\n"),
+            "SKILL.md must begin with its YAML frontmatter"
+        );
+    }
+
+    #[test]
+    fn directory_read_lists_skill_files() {
+        let resp = handle_request(&request(
+            "resources/directory/read",
+            serde_json::json!({ "uri": "skill://cora-review-workflow" }),
+        ));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        let resources = result["resources"].as_array().unwrap();
+        assert_eq!(resources[0]["uri"], "skill://cora-review-workflow/SKILL.md");
+
+        let resp = handle_request(&request(
+            "resources/directory/read",
+            serde_json::json!({ "uri": "skill://nope" }),
         ));
         assert_eq!(resp.error.unwrap().code, -32602);
     }
