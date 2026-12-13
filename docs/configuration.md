@@ -68,6 +68,7 @@ review:
   max_chunk_chars: 48000     # split a diff above this many characters
   exclude: []                # globs removed from the reviewed diff
   fail_on_incomplete: true   # exit 1 when part of the diff was not reviewed
+  chunk_concurrency: 1       # review up to N chunks at a time (1-4)
 
 focus: security, performance, bugs
 
@@ -613,6 +614,18 @@ or the model call fails and only the deterministic findings remain, the
 output says which files were not reviewed and the exit code is 1 instead of 0
 (a blocking code, 2, is never lowered). Set `review.fail_on_incomplete: false`
 to keep the old warn-and-pass behaviour.
+
+Chunks are reviewed one after another. `review.chunk_concurrency` (1–4,
+default 1) reviews up to that many chunks at the same time, to cut wall-clock
+time when every request waits on the provider. Chunks are dispatched in
+bounded waves and merged in chunk order, so findings, summaries, the
+retry/split behaviour on failures and the exit codes are the same as with
+sequential review; `1` keeps the fully sequential behaviour. A run that
+actually split the diff ends with a `Chunk timing:` table — per chunk, its
+duration and token cost — appended to the pretty output; with `json`, `sarif`
+and `compact` it goes to stderr so stdout stays parseable. With `--progress`,
+each chunk's `llm_response` event carries `chunk_index`/`chunk_total` and its
+own `duration_ms`.
 
 ### When the model cannot answer a whole request
 

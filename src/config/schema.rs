@@ -191,6 +191,16 @@ pub const DEFAULT_MAX_CHUNK_CHARS: usize = 48_000;
 /// Smallest accepted `review.max_chunk_chars`.
 pub const MIN_MAX_CHUNK_CHARS: usize = 2_000;
 
+/// Default for `review.chunk_concurrency`: review chunks one after another.
+pub const DEFAULT_CHUNK_CONCURRENCY: usize = 1;
+
+/// Smallest accepted `review.chunk_concurrency`.
+pub const MIN_CHUNK_CONCURRENCY: usize = 1;
+
+/// Largest accepted `review.chunk_concurrency` (#811): enough parallelism to
+/// hide per-request latency, not enough to trip provider rate limits.
+pub const MAX_CHUNK_CONCURRENCY: usize = 4;
+
 /// Large-diff handling for `cora review` (#720).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewConfig {
@@ -207,6 +217,10 @@ pub struct ReviewConfig {
     /// failed, or the model call failed). Default `true`; set `false` to keep
     /// the old "warn and pass" behaviour.
     pub fail_on_incomplete: bool,
+    /// How many chunks of a large diff are reviewed at the same time (#811).
+    /// `1` (the default) reviews them one after another; at most 4 run in
+    /// parallel. Findings, summaries and exit codes are identical either way.
+    pub chunk_concurrency: usize,
 }
 
 impl Default for ReviewConfig {
@@ -215,6 +229,7 @@ impl Default for ReviewConfig {
             exclude: Vec::new(),
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
             fail_on_incomplete: true,
+            chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
         }
     }
 }
@@ -368,6 +383,15 @@ impl Config {
             errs.push(format!(
                 "review.max_chunk_chars must be at least {MIN_MAX_CHUNK_CHARS}, got: {}",
                 self.review.max_chunk_chars
+            ));
+        }
+        if self.review.chunk_concurrency < MIN_CHUNK_CONCURRENCY
+            || self.review.chunk_concurrency > MAX_CHUNK_CONCURRENCY
+        {
+            errs.push(format!(
+                "review.chunk_concurrency must be between {MIN_CHUNK_CONCURRENCY} and \
+                 {MAX_CHUNK_CONCURRENCY}, got: {}",
+                self.review.chunk_concurrency
             ));
         }
 
@@ -621,6 +645,9 @@ pub struct ReviewSection {
     /// Exit non-zero when the review did not cover the whole diff.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_on_incomplete: Option<bool>,
+    /// How many chunks of a large diff are reviewed in parallel (1–4) (#811).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_concurrency: Option<usize>,
 }
 
 /// Static analysis configuration — inject linter/compiler output as review context.
@@ -977,6 +1004,9 @@ impl CoraFile {
             }
             if let Some(v) = r.fail_on_incomplete {
                 config.review.fail_on_incomplete = v;
+            }
+            if let Some(v) = r.chunk_concurrency {
+                config.review.chunk_concurrency = v;
             }
         }
         if let Some(s) = &self.scan {
@@ -2313,6 +2343,40 @@ ignore:
         cfg.review.max_chunk_chars = 10;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("review.max_chunk_chars"), "err: {err}");
+    }
+
+    // ─── #811: review.chunk_concurrency ───
+
+    #[test]
+    fn chunk_concurrency_defaults_to_sequential() {
+        let cfg = Config::default();
+        assert_eq!(cfg.review.chunk_concurrency, DEFAULT_CHUNK_CONCURRENCY);
+        assert_eq!(cfg.review.chunk_concurrency, 1);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn chunk_concurrency_merges_from_yaml() {
+        let cora: CoraFile = serde_yaml_ng::from_str("review:\n  chunk_concurrency: 4\n").unwrap();
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert_eq!(cfg.review.chunk_concurrency, 4);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_chunk_concurrency_outside_1_to_4() {
+        for bad in [0usize, 5, 100] {
+            let mut cfg = Config::default();
+            cfg.review.chunk_concurrency = bad;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("review.chunk_concurrency"), "{bad}: {err}");
+        }
+        for good in [1usize, 2, 3, 4] {
+            let mut cfg = Config::default();
+            cfg.review.chunk_concurrency = good;
+            assert!(cfg.validate().is_ok(), "{good}");
+        }
     }
 
     // ─── #718: llm.reasoning_effort ───

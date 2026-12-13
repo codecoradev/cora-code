@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`review.chunk_concurrency`: review large diffs in parallel (#811).** A diff split into chunks by `review.max_chunk_chars` is reviewed up to 4 chunks at a time (default `1`, which is exactly the old sequential behaviour; values outside 1–4 are rejected at config load). Chunks are dispatched in bounded waves while every retry/split decision and the merge of findings, summaries and tokens happen in chunk order on the main task, so results and exit codes match a sequential run. A run that split the diff now ends with a `Chunk timing:` table (per chunk: duration and tokens; appended to the pretty output, on stderr for `json`/`sarif`/`compact`), and the `llm_response` progress event carries `chunk_index`/`chunk_total` besides its `duration_ms`.
+
 ### Fixed
 
 - **The build without Tree-sitter compiles again, and CI keeps it that way (#793).** `cargo build --no-default-features` (regex extraction only, documented in the README) failed because the edge types lived in the Tree-sitter module; they are shared now. Running its tests showed that the regex extractor skipped `pub(crate)`, `pub(super)` and `pub(in ..)` items and read `const fn name` as a constant called `fn`; both are fixed. CI lints and tests this configuration in the `Check` job.

@@ -34,6 +34,13 @@ pub enum ProgressEvent {
     LlmResponse {
         tokens: TokenInfo,
         duration_ms: u64,
+        /// Which chunk of a chunked review this response completes (#811);
+        /// absent when the diff was reviewed in a single request.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk_index: Option<usize>,
+        /// Total number of chunks in the review, when chunked (#811).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk_total: Option<usize>,
         timestamp: String,
     },
     /// Review completed successfully.
@@ -147,11 +154,31 @@ impl ProgressReporter {
         });
     }
 
-    /// Emit a "`llm_response`" event.
+    /// Emit an "`llm_response`" event.
     pub fn llm_response(&self, tokens: &TokenInfo, duration_ms: u64) {
         self.emit(&ProgressEvent::LlmResponse {
             tokens: tokens.clone(),
             duration_ms,
+            chunk_index: None,
+            chunk_total: None,
+            timestamp: Self::now_iso(),
+        });
+    }
+
+    /// Emit an "`llm_response`" event for one chunk of a chunked review (#811).
+    /// The chunk position lets consumers map completion events to chunks.
+    pub fn llm_response_chunk(
+        &self,
+        tokens: &TokenInfo,
+        duration_ms: u64,
+        chunk_index: usize,
+        chunk_total: usize,
+    ) {
+        self.emit(&ProgressEvent::LlmResponse {
+            tokens: tokens.clone(),
+            duration_ms,
+            chunk_index: Some(chunk_index),
+            chunk_total: Some(chunk_total),
             timestamp: Self::now_iso(),
         });
     }
@@ -265,6 +292,35 @@ mod tests {
         assert_eq!(lines, 0);
     }
 
+    // ─── #811: per-chunk position on llm_response events ───
+
+    #[test]
+    fn llm_response_carries_chunk_position_only_when_chunked() {
+        let json = serde_json::to_string(&ProgressEvent::LlmResponse {
+            tokens: TokenInfo::zero(),
+            duration_ms: 12,
+            chunk_index: None,
+            chunk_total: None,
+            timestamp: "t".into(),
+        })
+        .unwrap();
+        assert!(json.contains("\"duration_ms\":12"), "{json}");
+        assert!(!json.contains("chunk_index"), "{json}");
+        assert!(!json.contains("chunk_total"), "{json}");
+
+        let json = serde_json::to_string(&ProgressEvent::LlmResponse {
+            tokens: TokenInfo::zero(),
+            duration_ms: 340,
+            chunk_index: Some(1),
+            chunk_total: Some(3),
+            timestamp: "t".into(),
+        })
+        .unwrap();
+        assert!(json.contains("\"duration_ms\":340"), "{json}");
+        assert!(json.contains("\"chunk_index\":1"), "{json}");
+        assert!(json.contains("\"chunk_total\":3"), "{json}");
+    }
+
     #[test]
     fn diff_stats_single_file() {
         let diff = "\
@@ -372,6 +428,8 @@ mod tests {
                 estimated_cost_usd: Some(0.003),
             },
             duration_ms: 3200,
+            chunk_index: None,
+            chunk_total: None,
             timestamp: "2026-06-02T10:00:00+00:00".to_string(),
         };
         let json = serde_json::to_string(&event).unwrap();
