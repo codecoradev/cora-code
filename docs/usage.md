@@ -148,7 +148,7 @@ $ cora commit --force
 Three layers, strongest first:
 
 1. **Agent judge.** The agent reviews `git diff --cached` with the `/cora-review` skill and calls `cora.review_finalize` with the exact staged diff. Cora records the verdict for that change set.
-2. **Pre-commit hook** (`cora hook install`). If the staged diff is already validated it passes; otherwise it runs `cora review --staged --ci --severity major` (an LLM when configured, deterministic checks otherwise). Exit 2 denies the commit; any other exit is a tooling error, reported as "not a pass".
+2. **Pre-commit hook** (`cora hook install`). If the staged diff is already validated it passes; otherwise it runs `cora review --staged --ci --severity major` (an LLM when configured, deterministic checks otherwise). Each attempt gets a wall-clock budget of `CORA_REVIEW_TIMEOUT_SECONDS` (default 900s) and is retried up to `CORA_MAX_ATTEMPTS` times (default 2), with a heartbeat line every ~15s while the review runs. Exit 2 denies the commit; any other exit is a tooling error: after the budget is exhausted the commit proceeds, reported as "not a pass". Optionally, `hook.deterministic_fast_fail: true` (or `CORA_DETERMINISTIC_FAST_FAIL=1`) runs a no-LLM pre-gate first that denies the commit on blocking deterministic findings and skips the intelligent review — off by default, so the LLM always reviews.
 3. **CI.** Run `cora review` on pull requests to `develop`, and fail the job when its secrets are missing.
 
 `cora hook verify` prints the state of the staged diff: exit 0 validated, 10 validated but blocking, 11 not validated. Any edit to the staged change invalidates the verdict (24 h expiry).
