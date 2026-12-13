@@ -43,6 +43,7 @@ hook:
   mode: warn          # "warn" (print but allow) or "block" (fail commit)
   min_severity: major # minimum severity to trigger hook action
   max_diff_size: 5242880 # max 5MB diff chars before refusing
+  deterministic_fast_fail: false # opt-in: deny on no-LLM findings before the intelligent review
 
 # Output settings
 output:

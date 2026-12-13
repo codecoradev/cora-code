@@ -56,7 +56,7 @@
 <text x="185.0" y="278" class="t2" text-anchor="middle">then answers or calls tools</text>
 <path d="M408 238.0L352 238.0" class="arrow" marker-end="url(#ah)"/>
 <rect x="20" y="348" width="720" height="92" rx="10" class="box"/>
-<text x="380.0" y="382" class="t1" text-anchor="middle">cora MCP server · 22 tools</text>
+<text x="380.0" y="382" class="t1" text-anchor="middle">cora MCP server · 23 tools</text>
 <text x="380.0" y="410" class="t2" text-anchor="middle">brain_search · find_callers · find_impact</text>
 <text x="380.0" y="432" class="t2" text-anchor="middle">review_prepare · scan_prepare ...</text>
 <path d="M169.0 290L169.0 346" class="arrow" marker-end="url(#ah)"/>

@@ -211,6 +211,22 @@ pub fn list_tools() -> Vec<Tool> {
                 "required": ["query"]
             }),
         },
+        // ─── Raw Content Search ───
+        Tool {
+            name: "cora.content_search".to_string(),
+            description: "Search raw file contents (grep-style): literal strings, config keys, SQL fragments, TODOs — anything not tied to a symbol name. Literal by default; set is_regex for a regular expression. Matches are ordered by file, then line. Complements cora.search_symbols (names) and cora.brain_search (meaning).".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Text to search for (literal unless is_regex)" },
+                    "is_regex": { "type": "boolean", "description": "Interpret pattern as a regular expression (default false)", "default": false },
+                    "glob": { "type": "string", "description": "Only search files matching this glob (e.g. \"*.rs\")" },
+                    "limit": { "type": "integer", "description": "Max results (default 50, cap 500)", "default": 50 },
+                    "case_sensitive": { "type": "boolean", "description": "Match case-sensitively (default false)", "default": false }
+                },
+                "required": ["pattern"]
+            }),
+        },
         // ─── Agent Install ───
         Tool {
             name: "cora.install".to_string(),
@@ -284,6 +300,7 @@ pub fn handle_tool_call(name: &str, params: &serde_json::Value) -> ToolResult {
         "cora.get_memory" => handle_get_memory(params),
         // Brain Mode (Phase 3)
         "cora.brain_search" => handle_brain_search(params),
+        "cora.content_search" => handle_content_search(params),
         // Agent Install
         "cora.install" => handle_install(params),
         // Dead Code Detection
@@ -1042,6 +1059,62 @@ fn handle_brain_search(params: &serde_json::Value) -> ToolResult {
     }
 }
 
+// ─── Raw Content Search Handler ───
+
+/// `cora.content_search` — grep-style raw content search rooted at the
+/// server's working directory (no index required).
+fn handle_content_search(params: &serde_json::Value) -> ToolResult {
+    let root = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => return ToolResult::error(format!("Cannot determine project directory: {e}")),
+    };
+    content_search_in(&root, params)
+}
+
+/// The search against an explicit root (unit-testable variant of
+/// [`handle_content_search`]).
+fn content_search_in(root: &std::path::Path, params: &serde_json::Value) -> ToolResult {
+    let pattern = match params.get("pattern").and_then(|v| v.as_str()) {
+        Some(p) => p,
+        None => return ToolResult::error("Missing required parameter: pattern"),
+    };
+    let opts = crate::engine::content_search::ContentSearchOpts {
+        is_regex: params
+            .get("is_regex")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        ignore_case: !params
+            .get("case_sensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        include_globs: params
+            .get("glob")
+            .and_then(|v| v.as_str())
+            .map(|g| vec![g.to_string()])
+            .unwrap_or_default(),
+        max_results: clamped_u64(params, "limit", 50, MAX_LIMIT) as usize,
+    };
+    match crate::engine::content_search::search(root, pattern, &opts) {
+        Ok(matches) => {
+            if matches.is_empty() {
+                return ToolResult::text(format!("No matches found for '{pattern}'."));
+            }
+            let json: Vec<serde_json::Value> = matches
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "file": m.file,
+                        "line": m.line,
+                        "text": m.text,
+                    })
+                })
+                .collect();
+            ToolResult::text(serde_json::to_string_pretty(&json).unwrap_or_default())
+        }
+        Err(e) => ToolResult::error(format!("Content search failed: {e}")),
+    }
+}
+
 // ─── Agent Install Handler ───
 
 fn handle_install(params: &serde_json::Value) -> ToolResult {
@@ -1197,6 +1270,48 @@ mod tests {
     fn handle_unknown_tool() {
         let result = handle_tool_call("cora.unknown", &serde_json::json!({}));
         assert!(result.is_error);
+    }
+
+    #[test]
+    fn list_tools_includes_content_search() {
+        let tools = list_tools();
+        assert!(tools.iter().any(|t| t.name == "cora.content_search"));
+    }
+
+    #[test]
+    fn content_search_missing_pattern_is_an_error() {
+        let result = handle_tool_call("cora.content_search", &serde_json::json!({}));
+        assert!(result.is_error);
+    }
+
+    #[test]
+    fn content_search_returns_file_line_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.rs"),
+            "let retry_limit = 3;\n// retry guard\n",
+        )
+        .unwrap();
+
+        let result = content_search_in(
+            dir.path(),
+            &serde_json::json!({ "pattern": "retry", "case_sensitive": false }),
+        );
+        assert!(!result.is_error);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result.content[0].text).expect("valid JSON");
+        assert_eq!(parsed[0]["file"], "app.rs");
+        assert_eq!(parsed[0]["line"], 1);
+        assert_eq!(parsed[1]["text"], "// retry guard");
+
+        // limit is honored.
+        let capped = content_search_in(
+            dir.path(),
+            &serde_json::json!({ "pattern": "retry", "limit": 1 }),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&capped.content[0].text).expect("valid JSON");
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -1537,8 +1652,9 @@ mod tests {
     #[test]
     fn total_tool_count() {
         let tools = list_tools();
-        // Phase 1 (5) + code intel (5) + Phase 2 (2) + Phase 3 (3) + install (1) + dead_code (1) + query (1) + agent-as-reviewer (4) = 22
-        assert_eq!(tools.len(), 22);
+        // Phase 1 (5) + code intel (5) + Phase 2 (2) + Phase 3 (3) + content_search (1)
+        // + install (1) + dead_code (1) + query (1) + agent-as-reviewer (4) = 23
+        assert_eq!(tools.len(), 23);
     }
 
     #[tokio::test(flavor = "multi_thread")]
