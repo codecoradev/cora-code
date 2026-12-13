@@ -3,6 +3,7 @@ pub mod cache;
 pub mod chunker;
 pub mod comment_sanitizer;
 pub mod commit_gate;
+pub mod content_search;
 pub mod context;
 pub mod debt_tracker;
 pub mod deterministic;
