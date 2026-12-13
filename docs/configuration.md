@@ -76,6 +76,11 @@ hook:
   min_severity: major
   max_diff_size: 51200
   on_violation: warn           # warn | disallow (blocks commit if violations found)
+  # Opt-in (#812): run `cora review --staged --ci --no-llm --severity major`
+  # first and deny the commit on blocking deterministic findings, skipping the
+  # intelligent (LLM) review. Default false — the LLM always reviews. The
+  # pre-commit hook also honors CORA_DETERMINISTIC_FAST_FAIL=1.
+  deterministic_fast_fail: false
 
 ignore:
   defaults: true               # built-in ignores: node_modules, vendor, dist, lockfiles, *.min.js ... (see Ignore Files)
@@ -125,6 +130,9 @@ profile: clean-code        # security-first | performance | clean-code | beginne
 | `CORA_FORMAT` | Output format (pretty, json, compact, sarif) |
 | `CORA_NO_COLOR` | Disable colored output |
 | `CORA_NO_CACHE` | Skip diff-hash review cache (same as `--no-cache`) |
+| `CORA_REVIEW_TIMEOUT_SECONDS` | Wall-clock budget per review attempt in the pre-commit hook (default 900, clamped to ≥ 30) |
+| `CORA_MAX_ATTEMPTS` | Review attempts in the pre-commit hook before it fails open (default 2, clamped to 1–5) |
+| `CORA_DETERMINISTIC_FAST_FAIL` | `1` turns the opt-in deterministic pre-gate on in the pre-commit hook (same as `hook.deterministic_fast_fail: true`; default off) |
 | `GITHUB_TOKEN` | GitHub token for SARIF upload |
 | `GITHUB_REPOSITORY` | GitHub repo for SARIF upload |
 | `GITHUB_REF` | GitHub ref for SARIF upload |

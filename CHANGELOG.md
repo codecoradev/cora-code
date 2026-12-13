@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The pre-commit hook runs inside a wall-clock budget, with a heartbeat (#812).** The fallback `cora review --staged --ci --severity major` is wrapped in `CORA_REVIEW_TIMEOUT_SECONDS` (default 900, clamped to at least 30) and retried up to `CORA_MAX_ATTEMPTS` times (default 2, clamped to 1–5) — the same knobs the CI action already honors, so one stuck review can no longer stall a commit for 10+ minutes. A line like `⏳ cora review running… 45s (attempt 1)` prints every ~15s while the review runs, and each attempt reports `Attempt 1/2: exit=124, 900s`. When every attempt fails to complete, the hook still fails open (exit 0, "that is not a pass") and names the budget that was exhausted; a real verdict (pass or blocking) is never retried. Optional and off by default: `hook.deterministic_fast_fail: true` in `.cora.yaml` (or `CORA_DETERMINISTIC_FAST_FAIL=1`) runs a no-LLM pre-gate first that denies the commit on blocking deterministic findings and skips the intelligent review — with the knob off, the LLM always reviews.
+
 ### Fixed
 
 - **The build without Tree-sitter compiles again, and CI keeps it that way (#793).** `cargo build --no-default-features` (regex extraction only, documented in the README) failed because the edge types lived in the Tree-sitter module; they are shared now. Running its tests showed that the regex extractor skipped `pub(crate)`, `pub(super)` and `pub(in ..)` items and read `const fn name` as a constant called `fn`; both are fixed. CI lints and tests this configuration in the `Check` job.
