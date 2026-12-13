@@ -103,6 +103,10 @@ pub struct ServerInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerCapabilities {
     pub tools: serde_json::Value,
+    /// Read-only resources (`cora://` docs and the example config).
+    /// Absent on protocol versions from before resources existed here.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resources: Option<serde_json::Value>,
 }
 
 /// Initialize result.
