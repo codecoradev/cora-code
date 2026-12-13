@@ -13,7 +13,47 @@ use super::protocol::{
 };
 use super::tools;
 
+/// Protocol versions this server implements, newest first. An `initialize`
+/// handshake gets the highest version the client also offers; anything else
+/// (unknown, newer, or no version at all) falls back to [`PROTOCOL_VERSION`],
+/// so pre-extension clients keep working unchanged.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// Fallback protocol version for clients that offer none of the supported
+/// ones, and the answer when `initialize` carries no version at all.
 const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// JSON-RPC error code for a request whose `_meta` names a protocol version
+/// this server does not implement (modern per-request negotiation).
+const UNSUPPORTED_PROTOCOL_VERSION_ERROR: i64 = -32022;
+
+/// `_meta` key that carries the per-request protocol version (2026-07-28 and
+/// later; modern clients declare the version on every request instead of
+/// negotiating once in `initialize`).
+const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// Highest version from [`SUPPORTED_PROTOCOL_VERSIONS`] the client also
+/// offered; the fallback for unknown, newer or missing versions.
+fn negotiate_protocol_version(requested: Option<&str>) -> String {
+    requested
+        .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|s| **s == v))
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| PROTOCOL_VERSION.to_string())
+}
+
+/// The per-request protocol version from `params._meta`, when declared.
+fn requested_meta_version(params: &serde_json::Value) -> Option<&str> {
+    params
+        .get("_meta")?
+        .get(PROTOCOL_VERSION_META_KEY)?
+        .as_str()
+}
 const SERVER_NAME: &str = "cora-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -303,8 +343,30 @@ pub fn run_server() -> anyhow::Result<()> {
 }
 
 fn handle_request(request: &JsonRpcRequest) -> JsonRpcResponse {
+    // Modern clients declare the protocol version on every request. Absent
+    // `_meta` means a legacy client that negotiated in `initialize`; this
+    // stdio server is stateless, so each request is judged on its own.
+    if let Some(requested) = requested_meta_version(&request.params) {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+            return JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: request.id.clone(),
+                result: None,
+                error: Some(JsonRpcError {
+                    code: UNSUPPORTED_PROTOCOL_VERSION_ERROR,
+                    message: "Unsupported protocol version".to_string(),
+                    data: Some(serde_json::json!({
+                        "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                        "requested": requested,
+                    })),
+                }),
+            };
+        }
+    }
+
     match request.method.as_str() {
         "initialize" => handle_initialize(request),
+        "server/discover" => handle_server_discover(request),
         "tools/list" => handle_tools_list(request),
         "tools/call" => handle_tools_call(request),
         "ping" | "shutdown" => JsonRpcResponse {
@@ -331,10 +393,13 @@ For a review of a diff use cora.review_prepare and cora.review_finalize.";
 
 fn handle_initialize(request: &JsonRpcRequest) -> JsonRpcResponse {
     let result = InitializeResult {
-        protocol_version: PROTOCOL_VERSION.to_string(),
-        capabilities: ServerCapabilities {
-            tools: serde_json::json!({}),
-        },
+        protocol_version: negotiate_protocol_version(
+            request
+                .params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str()),
+        ),
+        capabilities: server_capabilities(),
         server_info: ServerInfo {
             name: SERVER_NAME.to_string(),
             version: SERVER_VERSION.to_string(),
@@ -346,6 +411,38 @@ fn handle_initialize(request: &JsonRpcRequest) -> JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         id: request.id.clone(),
         result: Some(serde_json::to_value(result).unwrap_or_default()),
+        error: None,
+    }
+}
+
+/// Capabilities this server declares, in `initialize` and `server/discover`.
+fn server_capabilities() -> ServerCapabilities {
+    ServerCapabilities {
+        tools: serde_json::json!({}),
+    }
+}
+
+/// `server/discover` (2026-07-28): identity, supported protocol versions and
+/// capabilities in one stateless answer. Additive for older protocols —
+/// legacy clients that probe it get the same result.
+fn handle_server_discover(request: &JsonRpcRequest) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: request.id.clone(),
+        result: Some(serde_json::json!({
+            "resultType": "complete",
+            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "capabilities": server_capabilities(),
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION,
+                }
+            },
+            "instructions": SERVER_INSTRUCTIONS,
+            "ttlMs": 3_600_000u64,
+            "cacheScope": "public",
+        })),
         error: None,
     }
 }
@@ -653,5 +750,112 @@ mod tests {
             let resp = handle_request(&req);
             assert_eq!(resp.error.unwrap().code, -32602);
         }
+    }
+
+    fn request(method: &str, params: serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RequestId::Number(1)),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    #[test]
+    fn initialize_negotiates_every_supported_version() {
+        for version in SUPPORTED_PROTOCOL_VERSIONS {
+            let resp = handle_request(&request(
+                "initialize",
+                serde_json::json!({ "protocolVersion": version }),
+            ));
+            assert!(resp.error.is_none());
+            assert_eq!(
+                resp.result.unwrap()["protocolVersion"],
+                serde_json::json!(version),
+                "offering {version} must echo exactly that version"
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_highest_common_version_wins() {
+        // A client that offers an older supported version gets that one, not
+        // the server's newest.
+        let resp = handle_request(&request(
+            "initialize",
+            serde_json::json!({ "protocolVersion": "2025-06-18" }),
+        ));
+        assert_eq!(resp.result.unwrap()["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn initialize_falls_back_for_unknown_newer_and_missing_versions() {
+        for params in [
+            serde_json::json!({ "protocolVersion": "1999-01-01" }),
+            serde_json::json!({ "protocolVersion": "2099-01-01" }),
+            serde_json::json!({}),
+            serde_json::json!({ "protocolVersion": 42 }),
+        ] {
+            let resp = handle_request(&request("initialize", params));
+            assert!(resp.error.is_none());
+            assert_eq!(resp.result.unwrap()["protocolVersion"], PROTOCOL_VERSION);
+        }
+    }
+
+    #[test]
+    fn server_discover_lists_versions_identity_and_capabilities() {
+        let resp = handle_request(&request("server/discover", serde_json::json!({})));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["resultType"], "complete");
+        let versions = result["supportedVersions"].as_array().unwrap();
+        assert_eq!(versions.len(), SUPPORTED_PROTOCOL_VERSIONS.len());
+        assert_eq!(versions[0], "2026-07-28", "newest first");
+        assert_eq!(result["capabilities"]["tools"], serde_json::json!({}));
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
+        );
+        assert!(result["instructions"].as_str().is_some());
+        assert!(result["ttlMs"].as_u64().is_some());
+        assert_eq!(result["cacheScope"], "public");
+    }
+
+    #[test]
+    fn meta_with_unsupported_version_is_rejected_with_the_supported_list() {
+        let resp = handle_request(&request(
+            "tools/list",
+            serde_json::json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "1900-01-01" }
+            }),
+        ));
+        let error = resp.error.expect("unsupported version must be an error");
+        assert_eq!(error.code, UNSUPPORTED_PROTOCOL_VERSION_ERROR);
+        assert!(error.message.to_lowercase().contains("protocol version"));
+        let data = error.data.unwrap();
+        assert_eq!(data["requested"], "1900-01-01");
+        assert_eq!(
+            data["supported"],
+            serde_json::json!(SUPPORTED_PROTOCOL_VERSIONS)
+        );
+    }
+
+    #[test]
+    fn meta_with_supported_version_is_served_statelessly() {
+        let resp = handle_request(&request(
+            "tools/list",
+            serde_json::json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-06-18" }
+            }),
+        ));
+        assert!(resp.error.is_none());
+        assert!(!resp.result.unwrap()["tools"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn meta_without_version_still_works() {
+        // Legacy clients send no _meta at all.
+        let resp = handle_request(&request("ping", serde_json::json!({})));
+        assert!(resp.error.is_none());
     }
 }
