@@ -10,7 +10,8 @@ keywords = ["cli", "code-review", "ai", "git", "pre-commit"]
 categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.89"
 exclude = [
-    "docs/",
+    "docs/design",
+    "docs/public",
     ".github/",
     "tests/",
     "bench/",
