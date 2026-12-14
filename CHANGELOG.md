@@ -5,9 +5,14 @@ All notable changes to cora-code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.22.0] - 2026-12-14
 
 ### Added
+
+- **Language-aware built-in ignore defaults (#828).** Generated code, vendored and dependency trees, and build outputs are ignored out of the box: protobuf output for Go (`*.pb.go`, `*_pb.json`), Python (`*_pb2.py`), C++ (`*.pb.cc`, `*.pb.h`) and C# (`*.g.cs`), `*.generated.*`, vendored and dependency trees (`venv/`, `.venv/`, `__pycache__/`, `Pods/`, `Carthage/`, `packages/`, `.gradle/`), and build outputs (`build/`, `out/`, `bin/`, `obj/`, `.tox/`, `*.egg-info/`). Repo config keeps winning: `ignore.keep` turns single entries off, `ignore.defaults: false` turns them all off.
+- **Marker-file language detection (#832).** The ecosystem classes above activate per detected marker at the project root (`go.mod`, `pyproject.toml`, `package.json`, `*.csproj`, `Podfile`, `gradlew`, `Cargo.toml`): when the marker is absent the class is dropped from the effective set entirely, so patterns can never match anything surprising. Review damping: test and fixture paths (`tests/**`, `crates/*/tests/**`, `**/fixtures/**`, `*_test.go`, `*_test.rs`, `test_*.py`, `*_spec.ts`) are re-ranked to the end of the chunk ordering — still reviewed, just later. Opt out with `review.test_tree_damping: false`.
+- **Dart/Flutter ecosystem (#834).** `**/.dart_tool/**`, `**/ephemeral/**` and the generated `.flutter-plugins` lockfiles are ignored; the protobuf-dart class (`*.pb.dart`, `*.pbgrpc.dart`, `*.pbenum.dart`, `*.pbjson.dart`) activates on `pubspec.yaml` at the root; `*_test.dart` joins the damped test paths. `*.g.dart` stays reviewed on purpose — build_runner output is routinely committed as a build contract.
+- **The LLM transport retries retryable HTTP statuses (#831).** `429`, `500`, `502`, `503` and `504` responses are retried with exponential backoff (2s → 4s → 8s, `Retry-After` honored and capped at 60s) up to three retries before the caller sees the error, so one provider blip no longer turns a review into the diagnostic fallback SARIF. Auth and validation statuses still fail fast.
 
 - **Modern MCP protocol negotiation and `server/discover` (#814).** The stdio server now answers `initialize` with the highest mutually supported protocol version of `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`, and answers `server/discover` with its identity, supported versions and capabilities in one stateless call. Requests that declare an unsupported version in `_meta["io.modelcontextprotocol/protocolVersion"]` are rejected with error `-32022` and the supported list; requests without `_meta` (all existing clients) keep working unchanged.
 
@@ -28,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`cora dead-code`, `callers` and `impact` see functions passed as values and functions named in serde attributes (#802).** The Rust extractor recorded a call only for a `call_expression` and inside macros, so `.map(helper)`, `.and_then(Type::make)` and `#[serde(default = "default_true")]` made the function look unused. On this repository `cora dead-code` went from 43 findings, none of them dead code, to the 5 that are (the unwired bundling engine of #792), and `callers` now lists the function that passes another one as a value. A variable that merely has the name of a function (a parameter, a `let`, a pattern binding) is not recorded. The first `cora index` after the upgrade re-extracts every file once (#803).
 
+- **`url` bumped to 2.5.9 (RUSTSEC-2026-0592) (#810).** The advisory is fixed by the dependency bump alone; no code changes.
+
 - **`cora index` re-extracts every file once after an extractor change (#803).** A file was skipped when its `mtime:size` matched, so an upgrade that improved an extractor (the Ruby nesting of #791, for example) never reached the files that had not changed, until someone ran `cora index --rebuild`. The fingerprint now carries an extractor version, so the first `cora index` after such an upgrade re-extracts all files once; later runs skip unchanged files as before.
 
 - **Ruby: methods in modules and classes nested in modules are indexed (#791).** Two gaps in the Tree-sitter extractor: a second `"module"` arm that also extracts the methods was unreachable, and only the direct children of a file were visited, so the usual `module Outer; class Inner; def run` layout indexed nothing inside `Outer`. The superclass edge of a Ruby class also carried the `<` of `< Base` in its target, so it never matched the symbol `Base`. On Sinatra (147 Ruby files) the index grows from 184 to 853 symbols, the methods from 79 to 622, and `cora explore halt` finds `Sinatra::Base#halt`. Projects with Ruby code need one `cora index` to benefit.
@@ -37,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Documentation corrected against the code (#782).** The README's quick install now uses `install.sh`, which verifies the SHA-256 checksum and the Sigstore signature (the script it named before did neither, and the `CORA_VERSION` pin in the examples never reached the installer); the License section says Apache-2.0; the global config directory is `~/.codecora/cora-code/` everywhere (it said `~/.cora/`); Tree-sitter is no longer called opt-in; language, rule and pattern counts, the Rust badge, the Homebrew claim, the download URL and the release flow in CONTRIBUTING were wrong or stale.
 
 ### Changed
+
+- **The CI review gate runs with organization secrets and a 40-minute job budget (#809).** The `Cora Review` workflow wires its LLM credentials through org-level secrets, so forks no longer see them and the gate no longer dies when a run outlives the old 15-minute ceiling.
+
+- **An agent-onboarding template ships in the docs (#827).** `docs/agent-onboarding.md` is a copyable AGENT.md section that teaches agents in fleet repos to search with cora (`cora grep`, `cora explore`, the callers/impact/affected-tests/dead-code tools) instead of shelling out to raw grep; repos with the MCP server get the same guidance automatically from the skills extension (#814).
 
 - **One agent guide (#799).** `.agent.md` is merged into `AGENT.md` and deleted; the facts that only it had and are still true (module dependency rules, a few decisions) moved over, the wrong ones (the license, the number of required checks) did not, and the CI section lists all seven workflows, kept in step by a test.
 

@@ -21,7 +21,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 Pin a specific version:
 
 ```bash
-$ curl -fsSL https://raw.githubusercontent.com/codecoradev/cora-code/main/install.sh | CORA_VERSION=v0.21.1 sh
+$ curl -fsSL https://raw.githubusercontent.com/codecoradev/cora-code/main/install.sh | CORA_VERSION=v0.22.0 sh
 ```
 
 ## Install via Cargo
@@ -47,7 +47,7 @@ Supported platforms:
 
 ```bash
 # Download and extract (Linux x86_64 example); pick the version from the Releases page
-$ VERSION=v0.21.1
+$ VERSION=v0.22.0
 $ curl -sL "https://github.com/codecoradev/cora-code/releases/download/$VERSION/cora-x86_64-unknown-linux-gnu-$VERSION.tar.gz" | tar xz
 $ mv cora ~/.local/bin/cora
 ```
