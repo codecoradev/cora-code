@@ -214,8 +214,8 @@ fn index_file_in_tx(
     let count = extracted.symbols.len();
     if !extracted.symbols.is_empty() {
         let mut stmt = tx.prepare(
-            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for sym in &extracted.symbols {
             stmt.execute(rusqlite::params![
@@ -226,6 +226,7 @@ fn index_file_in_tx(
                 sym.signature,
                 language,
                 project_id,
+                sym.parent,
             ])?;
         }
     }
@@ -748,8 +749,9 @@ fn file_fingerprint(content: &str) -> String {
 /// record symbols or edges it did not record before, or stops recording wrong ones.
 ///
 /// History: 2 records function values passed as arguments and the functions named in
-/// serde attributes as calls (#802).
-const EXTRACTOR_VERSION: u32 = 2;
+/// serde attributes as calls (#802). 3 records the parent scope of each definition
+/// (#807).
+const EXTRACTOR_VERSION: u32 = 3;
 
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]
@@ -846,6 +848,52 @@ pub struct AuthService {
         let results = search(&conn, project_id, &query).unwrap();
         assert!(!results.is_empty());
         assert!(results[0].symbol.name.contains("authenticate"));
+    }
+
+    /// #807: two same-named methods on different types carry their parent
+    /// scope, so `explore` output tells `Account#balance` from `Wallet#balance`.
+    /// Parent scope needs the tree-sitter extractor; the regex fallback
+    /// cannot compute it (see the "Check" job).
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn test_same_named_methods_differ_by_parent() {
+        let conn = mem_conn();
+        let project_id = test_project(&conn);
+        let code = r#"
+pub struct Account {
+    cents: i64,
+}
+
+pub struct Wallet {
+    cents: i64,
+}
+
+impl Account {
+    pub fn balance(&self) -> i64 {
+        self.cents
+    }
+}
+
+impl Wallet {
+    pub fn balance(&self) -> i64 {
+        self.cents
+    }
+}
+"#;
+        index_file(&conn, project_id, "src/ledger.rs", code, "rs").unwrap();
+
+        let results = search(&conn, project_id, &SymbolQuery::text("balance")).unwrap();
+        let mut display_names: Vec<String> = results
+            .iter()
+            .filter(|r| r.symbol.name == "balance")
+            .map(|r| r.symbol.qualified_name())
+            .collect();
+        display_names.sort();
+        assert_eq!(
+            display_names,
+            vec!["Account#balance".to_string(), "Wallet#balance".to_string()],
+            "same-named methods on different types must be told apart by parent"
+        );
     }
 
     #[test]
@@ -1074,10 +1122,11 @@ pub struct AuthService {
         let root = tmp.path().to_path_buf();
         std::fs::write(root.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
         index_project(&conn, &root, false).unwrap();
-        // An index written before the version existed (or by an older extractor).
+        // An index written by the previous extractor version: a v2 fingerprint
+        // after the bump to 3 must re-extract, parent data was not stored yet.
         conn.execute(
-            "UPDATE files SET fingerprint = substr(fingerprint, instr(fingerprint, ':') + 1)",
-            [],
+            "UPDATE files SET fingerprint = ?1",
+            rusqlite::params![format!("v{}:0:0", EXTRACTOR_VERSION - 1)],
         )
         .unwrap();
         let again = index_project(&conn, &root, false).unwrap();

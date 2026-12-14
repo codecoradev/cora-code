@@ -244,6 +244,7 @@ pub fn impact_analysis(
             for caller in callers {
                 let node = ImpactNode {
                     symbol: caller.caller.clone(),
+                    parent: caller.caller_type.clone(),
                     file: caller.file.clone(),
                     line: caller.line,
                     depth: current_depth + 1,
@@ -308,9 +309,23 @@ pub struct CalleeResult {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ImpactNode {
     pub symbol: String,
+    /// Parent scope of the symbol (the impl type, for methods), when known (#807).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub file: String,
     pub line: u32,
     pub depth: u32,
+}
+
+impl ImpactNode {
+    /// Display name with the parent scope: `Account::balance`; the bare name
+    /// when the parent is unknown (#807).
+    pub fn qualified_name(&self) -> String {
+        match &self.parent {
+            Some(p) => format!("{p}::{}", self.symbol),
+            None => self.symbol.clone(),
+        }
+    }
 }
 
 /// What the call graph knows about one call site: the type the call went

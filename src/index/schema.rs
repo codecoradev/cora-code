@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 /// Current schema version.
 #[cfg(test)]
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// Serialises index opening (PRAGMAs + migrations) within a process: several
 /// connections to the same database file (parallel tests, concurrent sessions)
@@ -73,6 +73,9 @@ pub(crate) fn run_migrations_locked(conn: &Connection) -> anyhow::Result<()> {
     if current < 9 {
         migrate_v9(conn)?;
     }
+    if current < 10 {
+        migrate_v10(conn)?;
+    }
 
     Ok(())
 }
@@ -94,6 +97,20 @@ fn migrate_v9(conn: &Connection) -> anyhow::Result<()> {
         ",
     )?;
     tx.execute("INSERT INTO schema_version (version) VALUES (9)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration v10: parent scope of a definition (#807).
+///
+/// `parent` is the scope a symbol is defined in (`Account` for the method
+/// `balance`), so `explore` / `search_symbols` can tell two same-named
+/// methods apart. NULL for top-level items and for rows written before the
+/// column existed; those keep NULL until the file is re-indexed.
+fn migrate_v10(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE symbols ADD COLUMN parent TEXT;")?;
+    tx.execute("INSERT INTO schema_version (version) VALUES (10)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -808,7 +825,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
     }
 
     #[test]
@@ -1009,5 +1026,69 @@ mod tests {
             )
             .unwrap();
         assert_eq!(q, None);
+    }
+
+    /// #807: v10 adds the nullable `parent` column; a v9 database upgrades in
+    /// place, existing rows survive with NULL and new rows can carry a parent.
+    #[test]
+    fn test_migrate_v10_symbols_parent_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT DEFAULT (datetime('now')));",
+        )
+        .unwrap();
+        migrate_v1(&conn).unwrap();
+        migrate_v2(&conn).unwrap();
+        migrate_v3(&conn).unwrap();
+        migrate_v4(&conn).unwrap();
+        migrate_v5(&conn).unwrap();
+        migrate_v6(&conn).unwrap();
+        migrate_v7(&conn).unwrap();
+        migrate_v8(&conn).unwrap();
+        migrate_v9(&conn).unwrap();
+
+        let pid = get_or_create_project(&conn, "/tmp/v10").unwrap();
+        conn.execute(
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
+             VALUES ('balance', 'method', 'src/lib.rs', 10, 'fn balance()', 'rust', ?1)",
+            [pid],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        // Idempotent re-run.
+        run_migrations(&conn).unwrap();
+
+        let version: i32 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let (name, parent): (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, parent FROM symbols WHERE file = 'src/lib.rs'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "balance", "pre-v10 row must survive the upgrade");
+        assert_eq!(parent, None, "pre-v10 rows keep NULL until re-indexed");
+
+        conn.execute(
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent)
+             VALUES ('balance', 'method', 'src/wallet.rs', 20, 'fn balance()', 'rust', ?1, 'Wallet')",
+            [pid],
+        )
+        .unwrap();
+        let parent: String = conn
+            .query_row(
+                "SELECT parent FROM symbols WHERE file = 'src/wallet.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent, "Wallet");
     }
 }

@@ -24,7 +24,6 @@ pub struct AstNode {
     /// Full signature text.
     pub signature: String,
     /// Parent scope name (struct/class for methods).
-    #[allow(dead_code)] // computed at every site, never read; stored or removed in #807
     pub parent: Option<String>,
 }
 
@@ -36,6 +35,7 @@ impl From<&AstNode> for ExtractedDef {
             file: n.file.clone(),
             line: n.line,
             signature: n.signature.clone(),
+            parent: n.parent.clone(),
         }
     }
 }
