@@ -675,16 +675,17 @@ Files and directories that are out of scope for cora. Ignoring is the first thin
 
 ### Built-in ignores
 
-Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora index`. Only names that are almost always third-party or generated are on the list; names that are often a project's own code are **not**:
+Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora index`. Only names that are almost always third-party or generated are on the list; names that are still often a project's own code are **not**:
 
 | Kind | Patterns |
 |---|---|
-| Dependencies | `node_modules`, `vendor`, `bower_components`, `__pycache__`, `site-packages`, `.venv`, `Pods` (at any depth, so a monorepo's `packages/app/node_modules` too) |
-| Output | `dist`, `target` and `.git` at the project root; `.next`, `.nuxt`, `.gradle` at any depth |
+| Generated code | `*.pb.go`, `*_pb2.py`, `*.pb.cc`, `*.pb.h`, `*.g.cs`, `*.generated.*`, `*_pb.json` (at any depth) |
+| Dependencies and vendored trees | `node_modules`, `vendor`, `venv`, `.venv`, `__pycache__`, `site-packages`, `bower_components`, `Pods`, `Carthage`, `packages` (at any depth, so a monorepo's `packages/app/node_modules` too) |
+| Output | `dist`, `target` and `.git` at the project root; `build`, `out`, `bin`, `obj`, `.tox`, `*.egg-info`, `.next`, `.nuxt`, `.gradle` at any depth |
 | Minified files and source maps | `*.min.js`, `*.min.css`, `*.js.map`, `*.css.map` |
 | Lockfiles | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock` |
 
-**Not ignored on purpose:** `build`, `out`, `coverage`, `venv`, `docs/_build` and similar. They are often real source or scripts (coveragepy's `coverage/` package is its whole source; a Go `build/` holds scripts). Build and coverage output is normally in `.gitignore`, which `cora scan` and `cora index` follow; list the rest yourself in `ignore.files`. The list was checked against real repositories (Django, Rails, React, Flask, Express, coveragepy, ripgrep, cobra): it hid only vendored libraries, minified files, source maps and lockfiles.
+**Still not ignored on purpose:** `coverage`, `docs/_build` and similar. They are often a project's own code (coveragepy's `coverage/` package is its whole source). Coverage output is normally in `.gitignore`, which `cora scan` and `cora index` follow; list the rest yourself in `ignore.files`. The list was checked against real repositories (Django, Rails, React, Flask, Express, coveragepy, ripgrep, cobra): it hid only vendored libraries, generated code, minified files, source maps and lockfiles. A directory of your own under a built-in name (a `build/` of scripts, a maintained `packages/`) is what `ignore.keep` is for.
 
 `cora review` says how many files of the diff the built-ins skipped, and which. See the effective list with `cora config show`. Turn built-ins off when one of them is wrong for your project:
 
@@ -702,7 +703,7 @@ ignore:
 ignore:
   files:
     - "src/generated/**"
-    - "**/*.pb.go"
+    - "**/autogen/**"
     - "*.generated.ts"
 ```
 

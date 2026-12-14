@@ -101,13 +101,16 @@ fn default_true() -> bool {
 /// dependencies, generated output, minified files, lockfiles. They are the main
 /// source of noise and of untrusted text in a prompt.
 ///
-/// Only names that are almost always third-party or generated are in it.
-/// Names that are often a project's own code (`coverage`, `venv`, `build`, `out`,
-/// `docs/_build`) are left out on purpose, even at the project root: a pattern
-/// that hides real code is worse than one that lets noise through (checked
-/// against real repositories: coveragepy's `coverage/` is its whole source).
-/// Those directories are normally in `.gitignore`, which scan and index follow. `ignore.defaults: false` turns the list off, `ignore.keep`
-/// turns single entries off, `ignore.files` adds to it.
+/// Only names that are almost always third-party or generated are in it. Since
+/// #818 the common generated-code suffixes and the vendored and build directory
+/// names (`venv`, `build`, `out`, `bin`, `obj`, `packages`) are built-ins too,
+/// at any depth. Names that are still often a project's own code (`coverage`,
+/// `docs/_build`) are left out on purpose: a pattern that hides real code is
+/// worse than one that lets noise through (checked against real repositories:
+/// coveragepy's `coverage/` is its whole source). Those directories are
+/// normally in `.gitignore`, which scan and index follow. `ignore.defaults:
+/// false` turns the list off, `ignore.keep` turns single entries off,
+/// `ignore.files` adds to it.
 pub const BUILTIN_IGNORE: &[&str] = &[
     // The original four, kept for configs and tests that name them.
     "node_modules/**",
@@ -121,11 +124,30 @@ pub const BUILTIN_IGNORE: &[&str] = &[
     "**/__pycache__/**",
     "**/site-packages/**",
     "**/.venv/**",
+    "**/venv/**",
     "**/Pods/**",
+    "**/Carthage/**",
+    "**/packages/**",
     // Framework caches.
     "**/.next/**",
     "**/.nuxt/**",
     "**/.gradle/**",
+    // Generated code, at any depth (#818): protobuf (Go, C++, Python, JSON),
+    // C# and TypeScript generators.
+    "**/*.pb.go",
+    "**/*_pb2.py",
+    "**/*.pb.cc",
+    "**/*.pb.h",
+    "**/*.g.cs",
+    "**/*.generated.*",
+    "**/*_pb.json",
+    // Build outputs, at any depth (#818).
+    "**/build/**",
+    "**/out/**",
+    "**/bin/**",
+    "**/obj/**",
+    "**/.tox/**",
+    "**/*.egg-info/**",
     // Minified files and source maps.
     "**/*.min.js",
     "**/*.min.css",
@@ -1368,15 +1390,14 @@ provider: zai
         assert_eq!(cfg.ignore.rules, vec!["skip-rule-1"]);
     }
 
-    /// Names that are often a project's own code must never be built-in ignores:
-    /// a pattern that hides real code is worse than noise (coveragepy's
-    /// `coverage/` package, a Go `build/` of scripts, a Python `venv` module).
+    /// Names that are still often a project's own code must never be built-in
+    /// ignores: a pattern that hides real code is worse than noise (coveragepy's
+    /// `coverage/` package is its whole source). `venv`, `build`, `out`, `bin`,
+    /// `obj` and `packages` joined the list with #818; everything else stays out.
     #[test]
     fn built_in_ignores_never_name_directories_that_often_hold_real_code() {
         for pattern in BUILTIN_IGNORE {
-            for risky in [
-                "coverage", "venv", "build", "out", "src", "lib", "test", "docs", "bin", "scripts",
-            ] {
+            for risky in ["coverage", "src", "lib", "test", "docs", "scripts"] {
                 assert!(
                     !pattern.split('/').any(|segment| segment == risky),
                     "built-in ignore `{pattern}` names `{risky}`, which is often real source"
@@ -1389,6 +1410,57 @@ provider: zai
         }
     }
 
+    /// A source path must never be swallowed by the #818 patterns: `gen/api.go`
+    /// (no `.pb` suffix) and `docs/` (opt-in) stay visible.
+    #[test]
+    fn builtin_818_patterns_ignore_generated_vendored_and_build_paths() {
+        let paths: Vec<String> = BUILTIN_IGNORE.iter().map(|s| (*s).to_string()).collect();
+        let matcher = crate::engine::path_match::PathMatcher::new(&paths);
+        for path in [
+            // Generated code.
+            "gen/api.pb.go",
+            "internal/pb/hello_pb2.py",
+            "proto/foo.pb.cc",
+            "proto/foo.pb.h",
+            "Ref/Model.g.cs",
+            "web/app.generated.ts",
+            "schema/user_pb.json",
+            // Vendored and dependency trees.
+            "third_party/grpc/vendor/x/y.go",
+            "venv/lib/site.py",
+            ".venv/lib/python3.12/site.py",
+            "__pycache__/mod.cpython-312.pyc",
+            "ios/Pods/Alamofire/Source.swift",
+            "Carthage/Checkouts/Alamofire/Source.swift",
+            "packages/app/lib/main.dart",
+            ".gradle/8.0/checksums.lock",
+            // Build outputs.
+            "build/out.rs",
+            "out/prod.js",
+            "bin/app",
+            "obj/Debug/app.cs",
+            ".tox/py312/lib/site.py",
+            "cora.egg-info/PKG-INFO",
+        ] {
+            assert!(
+                matcher.is_match(path),
+                "`{path}` must be ignored by default"
+            );
+        }
+        for path in [
+            "src/main.rs",
+            "internal/service/user.go",
+            "cmd/cora/main.go",
+            "gen/api.go",
+            "docs/guide.md",
+        ] {
+            assert!(
+                !matcher.is_match(path),
+                "`{path}` is real source and must not be ignored by default"
+            );
+        }
+    }
+
     #[test]
     fn ignore_keep_removes_single_built_ins_and_defaults_false_removes_all() {
         let mut config = Config::default();
@@ -1397,13 +1469,16 @@ provider: zai
             ignore: Some(IgnoreSection {
                 files: Some(vec!["mine/**".into()]),
                 defaults: None,
-                keep: Some(vec!["**/Cargo.lock".into()]),
+                keep: Some(vec!["**/Cargo.lock".into(), "**/build/**".into()]),
                 rules: None,
             }),
             ..Default::default()
         };
         cora.merge_into(&mut config).unwrap();
         assert!(!config.ignore.files.contains(&"**/Cargo.lock".to_string()));
+        // A #818 built-in is un-ignored the same way: the repo keeps winning.
+        assert!(!config.ignore.files.contains(&"**/build/**".to_string()));
+        assert!(config.ignore.files.contains(&"**/out/**".to_string()));
         assert!(config.ignore.files.contains(&"**/yarn.lock".to_string()));
         assert!(config.ignore.files.contains(&"mine/**".to_string()));
 
