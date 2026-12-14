@@ -638,10 +638,10 @@ own `duration_ms`.
 **Test-tree damping** (`review.test_tree_damping`, default `true`, #829):
 when the diff is split, files that look like test or fixture code —
 `tests/**`, `crates/*/tests/**`, `**/fixtures/**`, `**/test/**`,
-`**/__tests__/**`, `*_test.go`, `*_test.rs`, `test_*.py`, `*_spec.ts` — are
-damped, not ignored: they keep their diff bytes but are ordered behind the
-product files, so the first chunks hold the code that matters and the test
-files land in the last chunks. They are still reviewed, still produce
+`**/__tests__/**`, `*_test.go`, `*_test.rs`, `test_*.py`, `*_spec.ts`,
+`*_test.dart` — are damped, not ignored: they keep their diff bytes but are
+ordered behind the product files, so the first chunks hold the code that
+matters and the test files land in the last chunks. They are still reviewed, still produce
 findings, and nothing is excluded. Set `test_tree_damping: false` under
 `review:` to review the diff in its original order.
 
@@ -689,11 +689,13 @@ Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora
 
 | Kind | Patterns |
 |---|---|
-| Generated code | `*.pb.go`, `*_pb2.py`, `*.pb.cc`, `*.pb.h`, `*.g.cs`, `*.generated.*`, `*_pb.json` (at any depth) |
+| Generated code | `*.pb.go`, `*_pb2.py`, `*.pb.cc`, `*.pb.h`, `*.g.cs`, `*.generated.*`, `*_pb.json`, and the Dart protobuf outputs `*.pb.dart`, `*.pbgrpc.dart`, `*.pbenum.dart`, `*.pbjson.dart` (at any depth) |
 | Dependencies and vendored trees | `node_modules`, `vendor`, `venv`, `.venv`, `__pycache__`, `site-packages`, `bower_components`, `Pods`, `Carthage`, `packages` (at any depth, so a monorepo's `packages/app/node_modules` too) |
-| Output | `dist`, `target` and `.git` at the project root; `build`, `out`, `bin`, `obj`, `.tox`, `*.egg-info`, `.next`, `.nuxt`, `.gradle` at any depth |
+| Output | `dist`, `target` and `.git` at the project root; `build`, `out`, `bin`, `obj`, `.tox`, `*.egg-info`, `.next`, `.nuxt`, `.gradle`, `.dart_tool`, `ephemeral` at any depth |
 | Minified files and source maps | `*.min.js`, `*.min.css`, `*.js.map`, `*.css.map` |
-| Lockfiles | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock` |
+| Lockfiles | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock`, `.flutter-plugins`, `.flutter-plugins-dependencies` |
+
+Deliberately not on the list: `*.g.dart` (#833) — build_runner output (freezed, json_serializable) is generated too, but Flutter repos commit it as a build contract, and ignoring it would blind the reviewer to code the project must keep compiling.
 
 **Language markers (#829).** The ecosystem-specific patterns above are only in the effective set when a matching marker file sits at the project root (never deeper or higher). Everything else on the list — `node_modules`, `vendor`, `target`, the minified files, the lockfiles — is always active:
 
@@ -704,6 +706,7 @@ Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora
 | `*.csproj` or `*.sln` | `**/*.g.cs`, `**/bin/**`, `**/obj/**` |
 | `Podfile` | `**/Pods/**` |
 | `*.gradle` or `gradlew` | `**/.gradle/**` |
+| `pubspec.yaml` or `pubspec.lock` | `**/*.pb.dart`, `**/*.pbgrpc.dart`, `**/*.pbenum.dart`, `**/*.pbjson.dart` |
 | `package.json`, `Cargo.toml` | (nothing new — `node_modules/**` and `target/**` are always active) |
 
 Without the marker the pattern is dropped, so it can never match a surprising path in a project that is not of that ecosystem (`**/venv/**` no longer hides a Ruby project's own `venv` directory). With the marker everything behaves as before. `ignore.keep` still turns a marker-activated pattern off, and `ignore.defaults: false` still turns the whole list off.

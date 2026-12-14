@@ -141,6 +141,12 @@ pub const BUILTIN_IGNORE: &[&str] = &[
     "**/*.g.cs",
     "**/*.generated.*",
     "**/*_pb.json",
+    // Dart protobuf output (#833), gated on a pubspec marker at the project
+    // root (see config::markers).
+    "**/*.pb.dart",
+    "**/*.pbgrpc.dart",
+    "**/*.pbenum.dart",
+    "**/*.pbjson.dart",
     // Build outputs, at any depth (#818).
     "**/build/**",
     "**/out/**",
@@ -148,6 +154,10 @@ pub const BUILTIN_IGNORE: &[&str] = &[
     "**/obj/**",
     "**/.tox/**",
     "**/*.egg-info/**",
+    // Dart/Flutter build artifacts and generated plugin state (#833); always
+    // on — harmless no-ops where no Flutter project is in the tree.
+    "**/.dart_tool/**",
+    "**/ephemeral/**",
     // Minified files and source maps.
     "**/*.min.js",
     "**/*.min.css",
@@ -165,6 +175,10 @@ pub const BUILTIN_IGNORE: &[&str] = &[
     "**/composer.lock",
     "**/go.sum",
     "**/flake.lock",
+    // Flutter's generated plugin lockfiles (#833); its own template
+    // .gitignore already excludes them.
+    "**/.flutter-plugins",
+    "**/.flutter-plugins-dependencies",
 ];
 
 /// Ignore configuration.
@@ -1438,6 +1452,12 @@ provider: zai
             "Ref/Model.g.cs",
             "web/app.generated.ts",
             "schema/user_pb.json",
+            // Dart/Flutter (#833).
+            ".dart_tool/package_config.json",
+            "windows/flutter/ephemeral/inputs.json",
+            ".flutter-plugins",
+            ".flutter-plugins-dependencies",
+            "lib/api.pb.dart",
             // Vendored and dependency trees.
             "third_party/grpc/vendor/x/y.go",
             "venv/lib/site.py",
