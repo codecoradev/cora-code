@@ -224,6 +224,7 @@ Measured on the cora-code repository (1,996 symbols, 179 files, release build, w
 | [Usage](https://codecora.dev/cora/docs/usage) | Reviewing, scanning, review with your agent |
 | [Code Intelligence](https://codecora.dev/cora/docs/code-intelligence) | Index, brain search, trace, impact |
 | [AI Agent Integration](https://codecora.dev/cora/docs/agent-integration) | Hooks, MCP and skills for Claude Code, Hermes, pi, omp, opencode |
+| [Agent Onboarding](https://codecora.dev/cora/docs/agent-onboarding) | AGENT.md template: search with cora, not raw grep |
 | [Configuration](https://codecora.dev/cora/docs/configuration) | Config files, env vars, priority |
 | [CLI Reference](https://codecora.dev/cora/docs/cli-reference) | All commands and flags |
 | [Providers](https://codecora.dev/cora/docs/providers) | Supported LLM providers |
