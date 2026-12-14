@@ -347,6 +347,7 @@ pub const TEST_TREE_PATTERNS: &[&str] = &[
     "*_test.rs",
     "test_*.py",
     "*_spec.ts",
+    "*_test.dart",
 ];
 
 /// Stable re-rank of a whole diff (#829): files that look like test or fixture
@@ -454,6 +455,7 @@ mod tests {
             "a/test/helper.py",
             "b/fixtures/data.json",
             "web/__tests__/x.spec.ts",
+            "lib/api_test.dart",
         ] {
             let d = format!(
                 "diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n",

@@ -35,6 +35,17 @@ pub const MARKER_GATES: &[(&[&str], &[&str])] = &[
     ),
     (&["Podfile"], &["**/Pods/**"]),
     (&["*.gradle", "gradlew"], &["**/.gradle/**"]),
+    // Dart/Flutter (#833): `pubspec.yaml` is the project root; `pubspec.lock`
+    // is accepted too because it only exists next to one.
+    (
+        &["pubspec.yaml", "pubspec.lock"],
+        &[
+            "**/*.pb.dart",
+            "**/*.pbgrpc.dart",
+            "**/*.pbenum.dart",
+            "**/*.pbjson.dart",
+        ],
+    ),
 ];
 
 /// Whether `marker` is present at `root`. `*` in a marker makes it a glob over

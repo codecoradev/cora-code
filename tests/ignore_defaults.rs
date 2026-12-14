@@ -14,6 +14,21 @@ fn leak() -> String {
     ["var pass", "word = \"hunter2", "hunter2\";\n"].concat()
 }
 
+/// Run `git` in `p` and panic on failure.
+fn git_in(p: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(p)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
 /// A git project whose real code is `src/lib.rs` and whose other files are
 /// dependencies, build output, a minified file and lockfiles, each with a secret.
 /// `markers` are the ecosystem marker files written at the project root (#829):
@@ -22,24 +37,11 @@ fn leak() -> String {
 fn polluted_with(markers: &[&str]) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    let git = |args: &[&str]| {
-        let ok = Command::new("git")
-            .args(args)
-            .current_dir(p)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
-    };
-    git(&["init", "-q", "."]);
+    git_in(p, &["init", "-q", "."]);
     std::fs::create_dir_all(p.join("src")).unwrap();
     std::fs::write(p.join("src/lib.rs"), "pub fn real() {}\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "base"]);
+    git_in(p, &["add", "-A"]);
+    git_in(p, &["commit", "-q", "-m", "base"]);
 
     for m in markers {
         std::fs::write(p.join(m), "").unwrap();
@@ -68,8 +70,8 @@ fn polluted_with(markers: &[&str]) -> tempfile::TempDir {
     let path = p.join("coverage/report.js");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, leak()).unwrap();
-    git(&["add", "-A", "-f"]);
-    git(&["commit", "-q", "-m", "pollution"]);
+    git_in(p, &["add", "-A", "-f"]);
+    git_in(p, &["commit", "-q", "-m", "pollution"]);
     d
 }
 
@@ -202,29 +204,16 @@ fn ignore_keep_turns_single_built_ins_off() {
 fn staged_gate(stage: &[(&str, &str)]) -> i32 {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    let git = |args: &[&str]| {
-        let ok = Command::new("git")
-            .args(args)
-            .current_dir(p)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
-    };
-    git(&["init", "-q", "."]);
+    git_in(p, &["init", "-q", "."]);
     std::fs::create_dir_all(p.join("src")).unwrap();
     std::fs::write(p.join("src/lib.rs"), "pub fn real() {}\n").unwrap();
     std::fs::write(p.join("package-lock.json"), "{}\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "base"]);
+    git_in(p, &["add", "-A"]);
+    git_in(p, &["commit", "-q", "-m", "base"]);
     for (path, content) in stage {
         std::fs::write(p.join(path), content).unwrap();
     }
-    git(&["add", "-A"]);
+    git_in(p, &["add", "-A"]);
 
     let home = tempfile::tempdir().unwrap();
     let review = cora(p, home.path())
@@ -337,4 +326,205 @@ fn ignore_keep_still_turns_a_marker_activated_pattern_off() {
     );
     let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
     assert!(scan.contains("api.pb.go"), "{scan}");
+}
+
+// ─── #833: Dart/Flutter ───
+// The static globs (`.dart_tool`, `ephemeral`, the Flutter plugin lockfiles)
+// are always active; the `*.pb.dart` class is gated on a `pubspec` marker at
+// the project root, exactly like `**/*.pb.go` on `go.mod`. `*_test.dart` joins
+// the test-tree damping list (damp, not ignore).
+
+/// A secret the deterministic rules flag, assembled at run time so this test
+/// file's own copies of the pieces do not match the pattern.
+fn secret_in(keyword: &str) -> String {
+    [keyword, " = \"hunter2", "hunter2\";\n"].concat()
+}
+
+/// An AWS-shaped access key the secrets scanner flags even in a `*_test.*`
+/// path (#579), assembled at run time so this file's own copy does not match.
+fn fake_aws_key_line() -> String {
+    format!("key = '{}{}'", "AKIA", "QWERTYUIOPASDFGH")
+}
+
+/// A git Dart/Flutter project (#833): `tool/generate.py` is the project's own
+/// code; `.dart_tool/`, `windows/flutter/ephemeral/`, the generated
+/// `lib/api.pb.dart` and the Dart test file `lib/model_test.dart` carry
+/// secrets. `markers` are written at the project root so the gated protobuf
+/// class can be exercised on and off. Scan-based assertions are not possible
+/// for the `.dart` files (`dart` is not a scanned extension), so the tests
+/// below assert on `config show` and on `review`, whose diff has no extension
+/// filter.
+fn dart_project_with(markers: &[&str]) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git_in(p, &["init", "-q", "."]);
+    std::fs::create_dir_all(p.join("lib")).unwrap();
+    std::fs::write(p.join("lib/model.dart"), "class Model {}\n").unwrap();
+    git_in(p, &["add", "-A"]);
+    git_in(p, &["commit", "-q", "-m", "base"]);
+    for m in markers {
+        std::fs::write(p.join(m), "").unwrap();
+    }
+    std::fs::create_dir_all(p.join("tool")).unwrap();
+    std::fs::write(p.join("tool/generate.py"), secret_in("api_key")).unwrap();
+    for f in [
+        ".dart_tool/package_config.json",
+        "windows/flutter/ephemeral/inputs.json",
+        "lib/api.pb.dart",
+    ] {
+        let path = p.join(f);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, secret_in("password")).unwrap();
+    }
+    // The Dart test file: the rules engine skips `*_test.*` paths, but the
+    // secrets scanner still reports a high-confidence key there (#579) — so a
+    // review that covers the file produces a finding for it.
+    std::fs::write(p.join("lib/model_test.dart"), fake_aws_key_line()).unwrap();
+    git_in(p, &["add", "-A", "-f"]);
+    git_in(p, &["commit", "-q", "-m", "pollution"]);
+    d
+}
+
+/// `cora review --base HEAD~1 --no-llm` in `dir`: the CRITICAL finding lines
+/// and the whole output (the built-in-ignore note goes to stderr).
+fn dart_review(dir: &Path, home: &Path) -> (String, String) {
+    let out = text(cora(dir, home).args(["review", "--base", "HEAD~1", "--no-llm"]));
+    let findings: String = out.lines().filter(|l| l.contains("CRITICAL")).collect();
+    (findings, out)
+}
+
+#[test]
+fn a_pubspec_marker_activates_the_dart_protobuf_class_and_statics_still_ignore() {
+    // `pubspec.lock` alone is also an accepted marker (#833).
+    let d = dart_project_with(&["pubspec.lock"]);
+    let home = tempfile::tempdir().unwrap();
+    let show = text(cora(d.path(), home.path()).args(["config", "show"]));
+    assert!(
+        show.contains("**/*.pb.dart"),
+        "marker activates the class: {show}"
+    );
+    assert!(
+        show.contains("**/.dart_tool/**"),
+        "ungated statics stay: {show}"
+    );
+    assert!(show.contains("**/ephemeral/**"), "{show}");
+    let (findings, out) = dart_review(d.path(), home.path());
+    for ignored in [".dart_tool", "ephemeral", "api.pb.dart"] {
+        assert!(
+            !findings.contains(ignored),
+            "{ignored} must be ignored: {out}"
+        );
+    }
+    assert!(
+        out.contains("3 file(s) skipped"),
+        "the generated trees are skipped: {out}"
+    );
+    assert!(
+        findings.contains("tool/generate.py"),
+        "own code stays reviewed: {out}"
+    );
+}
+
+#[test]
+fn without_pubspec_the_gated_dart_class_drops_but_the_statics_stay() {
+    let d = dart_project_with(&[]);
+    let home = tempfile::tempdir().unwrap();
+    let show = text(cora(d.path(), home.path()).args(["config", "show"]));
+    for gated in [
+        "**/*.pb.dart",
+        "**/*.pbgrpc.dart",
+        "**/*.pbenum.dart",
+        "**/*.pbjson.dart",
+    ] {
+        assert!(!show.contains(gated), "no marker must drop {gated}: {show}");
+    }
+    assert!(
+        show.contains("**/.dart_tool/**"),
+        "phase-1 statics are not gated: {show}"
+    );
+    assert!(show.contains("**/ephemeral/**"), "{show}");
+    let (findings, out) = dart_review(d.path(), home.path());
+    assert!(
+        findings.contains("api.pb.dart"),
+        "ungated now, reviewed as own code: {out}"
+    );
+    for ignored in [".dart_tool", "ephemeral"] {
+        assert!(
+            !findings.contains(ignored),
+            "{ignored} stays ignored: {out}"
+        );
+    }
+    assert!(
+        out.contains("2 file(s) skipped"),
+        "only the statics are skipped: {out}"
+    );
+    assert!(findings.contains("tool/generate.py"), "{out}");
+}
+
+#[test]
+fn dart_keep_and_defaults_still_win_with_and_without_the_marker() {
+    for markers in [&["pubspec.yaml"][..], &[]] {
+        let d = dart_project_with(markers);
+        let home = tempfile::tempdir().unwrap();
+        // `ignore.keep` turns one dart pattern off; everything else stays on.
+        std::fs::write(
+            d.path().join(".cora.yaml"),
+            "ignore:\n  keep: [\"**/ephemeral/**\"]\n",
+        )
+        .unwrap();
+        let (findings, out) = dart_review(d.path(), home.path());
+        assert!(
+            findings.contains("ephemeral"),
+            "{markers:?}: keep must un-ignore: {out}"
+        );
+        assert!(!findings.contains(".dart_tool"), "{markers:?}: {out}");
+        if markers.is_empty() {
+            assert!(
+                findings.contains("api.pb.dart"),
+                "no marker drops the class: {out}"
+            );
+        } else {
+            assert!(
+                !findings.contains("api.pb.dart"),
+                "marker keeps the class on: {out}"
+            );
+        }
+        // `ignore.defaults: false` kills every built-in, gated or not.
+        std::fs::write(d.path().join(".cora.yaml"), "ignore:\n  defaults: false\n").unwrap();
+        let (findings, out) = dart_review(d.path(), home.path());
+        for f in [".dart_tool", "ephemeral", "api.pb.dart"] {
+            assert!(findings.contains(f), "{markers:?}: {f} must be back: {out}");
+        }
+    }
+}
+
+#[test]
+fn dart_test_files_are_damped_not_ignored_whatever_the_switch_says() {
+    let d = dart_project_with(&["pubspec.yaml"]);
+    let home = tempfile::tempdir().unwrap();
+    // Damping is on by default: the Dart convention `*_test.dart` is re-ranked
+    // behind the product files (unit-tested in engine::chunker), never
+    // excluded — the file keeps its finding.
+    let (findings, out) = dart_review(d.path(), home.path());
+    assert!(
+        findings.contains("model_test.dart"),
+        "still reviewed: {out}"
+    );
+    assert!(
+        !findings.contains("api.pb.dart"),
+        "the gated class still skips its files: {out}"
+    );
+    // `review.test_tree_damping: false` turns the re-rank off; the test file
+    // is reviewed all the same.
+    std::fs::write(
+        d.path().join(".cora.yaml"),
+        "review:\n  test_tree_damping: false\n",
+    )
+    .unwrap();
+    let (findings, out) = dart_review(d.path(), home.path());
+    assert!(
+        findings.contains("model_test.dart"),
+        "still reviewed: {out}"
+    );
+    assert!(findings.contains("tool/generate.py"), "{out}");
 }
