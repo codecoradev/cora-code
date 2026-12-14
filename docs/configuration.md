@@ -635,6 +635,16 @@ and `compact` it goes to stderr so stdout stays parseable. With `--progress`,
 each chunk's `llm_response` event carries `chunk_index`/`chunk_total` and its
 own `duration_ms`.
 
+**Test-tree damping** (`review.test_tree_damping`, default `true`, #829):
+when the diff is split, files that look like test or fixture code —
+`tests/**`, `crates/*/tests/**`, `**/fixtures/**`, `**/test/**`,
+`**/__tests__/**`, `*_test.go`, `*_test.rs`, `test_*.py`, `*_spec.ts` — are
+damped, not ignored: they keep their diff bytes but are ordered behind the
+product files, so the first chunks hold the code that matters and the test
+files land in the last chunks. They are still reviewed, still produce
+findings, and nothing is excluded. Set `test_tree_damping: false` under
+`review:` to review the diff in its original order.
+
 ### When the model cannot answer a whole request
 
 A reasoning model can spend its entire output budget on thinking and return an
@@ -684,6 +694,19 @@ Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora
 | Output | `dist`, `target` and `.git` at the project root; `build`, `out`, `bin`, `obj`, `.tox`, `*.egg-info`, `.next`, `.nuxt`, `.gradle` at any depth |
 | Minified files and source maps | `*.min.js`, `*.min.css`, `*.js.map`, `*.css.map` |
 | Lockfiles | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock` |
+
+**Language markers (#829).** The ecosystem-specific patterns above are only in the effective set when a matching marker file sits at the project root (never deeper or higher). Everything else on the list — `node_modules`, `vendor`, `target`, the minified files, the lockfiles — is always active:
+
+| Marker at the project root | Patterns it activates |
+|---|---|
+| `go.mod` or `go.sum` | `**/*.pb.go`, `**/*_pb.json` |
+| `pyproject.toml`, `requirements*.txt` or `setup.py` | `**/__pycache__/**`, `**/*.egg-info/**`, `**/.venv/**`, `**/venv/**` |
+| `*.csproj` or `*.sln` | `**/*.g.cs`, `**/bin/**`, `**/obj/**` |
+| `Podfile` | `**/Pods/**` |
+| `*.gradle` or `gradlew` | `**/.gradle/**` |
+| `package.json`, `Cargo.toml` | (nothing new — `node_modules/**` and `target/**` are always active) |
+
+Without the marker the pattern is dropped, so it can never match a surprising path in a project that is not of that ecosystem (`**/venv/**` no longer hides a Ruby project's own `venv` directory). With the marker everything behaves as before. `ignore.keep` still turns a marker-activated pattern off, and `ignore.defaults: false` still turns the whole list off.
 
 **Still not ignored on purpose:** `coverage`, `docs/_build` and similar. They are often a project's own code (coveragepy's `coverage/` package is its whole source). Coverage output is normally in `.gitignore`, which `cora scan` and `cora index` follow; list the rest yourself in `ignore.files`. The list was checked against real repositories (Django, Rails, React, Flask, Express, coveragepy, ripgrep, cobra): it hid only vendored libraries, generated code, minified files, source maps and lockfiles. A directory of your own under a built-in name (a `build/` of scripts, a maintained `packages/`) is what `ignore.keep` is for.
 

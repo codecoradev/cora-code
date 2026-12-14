@@ -501,7 +501,17 @@ async fn execute_chunked_review(
     excluded: &[String],
     memory_context: Option<&str>,
 ) -> Result<ReviewResult> {
-    let chunks = chunker::chunk_diff(diff, max_size);
+    // #829: test-tree damping — a re-rank, not an exclusion. With
+    // `review.test_tree_damping` (default on), test and fixture files keep
+    // their diff bytes but move behind the product files, so chunk assembly
+    // packs product code into the first chunks and the test files into the
+    // last ones. Coverage is unchanged; only the order is.
+    let diff = if config.review.test_tree_damping {
+        std::borrow::Cow::Owned(chunker::damp_test_files(diff))
+    } else {
+        std::borrow::Cow::Borrowed(diff)
+    };
+    let chunks = chunker::chunk_diff(&diff, max_size);
 
     if chunks.is_empty() {
         let output = format!("{}\n", "No changes to review.".yellow());

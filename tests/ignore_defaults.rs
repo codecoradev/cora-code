@@ -2,6 +2,8 @@
 //! default for review, scan and the index (#767), at any depth. #818 adds the
 //! generated-code suffixes and the vendored (`venv`, `Carthage`, `packages`)
 //! and build (`build`, `out`, `bin`, `obj`, `.tox`, egg-info) directory names.
+//! #829 gates the ecosystem-specific patterns on marker files at the project
+//! root (`go.mod`, `pyproject.toml`, ...).
 
 use std::path::Path;
 use std::process::Command;
@@ -14,7 +16,10 @@ fn leak() -> String {
 
 /// A git project whose real code is `src/lib.rs` and whose other files are
 /// dependencies, build output, a minified file and lockfiles, each with a secret.
-fn polluted() -> tempfile::TempDir {
+/// `markers` are the ecosystem marker files written at the project root (#829):
+/// with the Go and Python markers present the ecosystem built-ins are active,
+/// without them the corresponding patterns are dropped from the effective set.
+fn polluted_with(markers: &[&str]) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
     let git = |args: &[&str]| {
@@ -36,6 +41,9 @@ fn polluted() -> tempfile::TempDir {
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "base"]);
 
+    for m in markers {
+        std::fs::write(p.join(m), "").unwrap();
+    }
     for f in [
         "node_modules/lodash/index.js",
         "packages/app/node_modules/dep/index.js",
@@ -82,7 +90,7 @@ fn text(c: &mut Command) -> String {
 
 #[test]
 fn scan_and_index_skip_dependencies_but_keep_the_project_own_code() {
-    let d = polluted();
+    let d = polluted_with(&["go.mod", "pyproject.toml"]);
     let home = tempfile::tempdir().unwrap();
     let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
     for leaked in [
@@ -109,14 +117,15 @@ fn scan_and_index_skip_dependencies_but_keep_the_project_own_code() {
     }
 
     let index = text(cora(d.path(), home.path()).arg("index"));
-    // src/lib.rs plus the remaining own-code file (2); nothing from the ignored paths.
+    // src/lib.rs, coverage/report.js and a root marker file the walk now
+    // sees; nothing from the ignored paths.
     assert!(index.contains("Indexed"), "{index}");
-    assert!(index.contains("from 2 files"), "{index}");
+    assert!(index.contains("from 3 files"), "{index}");
 }
 
 #[test]
 fn a_diff_skips_dependencies_with_a_note_and_still_reviews_own_code() {
-    let d = polluted();
+    let d = polluted_with(&["go.mod", "pyproject.toml"]);
     let home = tempfile::tempdir().unwrap();
     let out = text(cora(d.path(), home.path()).args(["review", "--base", "HEAD~1", "--no-llm"]));
     assert!(out.contains("skipped by the built-in ignores"), "{out}");
@@ -144,7 +153,7 @@ fn a_diff_skips_dependencies_with_a_note_and_still_reviews_own_code() {
 
 #[test]
 fn ignore_defaults_false_brings_them_back_and_user_patterns_still_add() {
-    let d = polluted();
+    let d = polluted_with(&["go.mod", "pyproject.toml"]);
     let home = tempfile::tempdir().unwrap();
     std::fs::write(d.path().join(".cora.yaml"), "ignore:\n  defaults: false\n").unwrap();
     let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
@@ -168,7 +177,7 @@ fn ignore_defaults_false_brings_them_back_and_user_patterns_still_add() {
 
 #[test]
 fn ignore_keep_turns_single_built_ins_off() {
-    let d = polluted();
+    let d = polluted_with(&["go.mod", "pyproject.toml"]);
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         d.path().join(".cora.yaml"),
@@ -250,4 +259,82 @@ fn a_staged_diff_of_ignored_files_only_passes_the_gate_too() {
         code, 0,
         "nothing reviewable must not leave the commit unvalidated"
     );
+}
+
+// ─── #829: marker-file language detection ───
+// The ecosystem patterns (`**/*.pb.go`, `**/venv/**`, `**/Pods/**`, ...) are
+// only in the effective ignore set when their marker file sits at the project
+// root. Without it the pattern is dropped, so it can never match anything —
+// and user config (`ignore.keep`, `ignore.defaults`) still wins.
+
+#[test]
+fn markers_at_the_root_keep_the_ecosystem_patterns_in_the_effective_set() {
+    let d = polluted_with(&["go.mod", "pyproject.toml"]);
+    let home = tempfile::tempdir().unwrap();
+    let show = text(cora(d.path(), home.path()).args(["config", "show"]));
+    assert!(show.contains("**/*.pb.go"), "{show}");
+    assert!(show.contains("**/venv/**"), "{show}");
+    assert!(
+        show.contains("**/node_modules/**"),
+        "ungated built-ins stay: {show}"
+    );
+}
+
+#[test]
+fn missing_markers_drop_the_ecosystem_patterns_and_let_the_files_through() {
+    let d = polluted_with(&[]);
+    let home = tempfile::tempdir().unwrap();
+    let show = text(cora(d.path(), home.path()).args(["config", "show"]));
+    for gated in [
+        "**/*.pb.go",
+        "**/*_pb.json",
+        "**/__pycache__/**",
+        "**/*.egg-info/**",
+        "**/.venv/**",
+        "**/venv/**",
+        "**/*.g.cs",
+        "**/bin/**",
+        "**/obj/**",
+        "**/Pods/**",
+        "**/.gradle/**",
+    ] {
+        assert!(!show.contains(gated), "no marker must drop {gated}: {show}");
+    }
+    assert!(
+        show.contains("**/node_modules/**"),
+        "ungated built-ins stay: {show}"
+    );
+    assert!(show.contains("target/**"), "{show}");
+    assert!(show.contains("**/build/**"), "{show}");
+    // Behaviour: with the patterns gone, the "generated" files are scanned as
+    // the project's own code again, while ungated build output stays ignored.
+    let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
+    assert!(scan.contains("api.pb.go"), "{scan}");
+    assert!(scan.contains("src/venv"), "{scan}");
+    assert!(
+        !scan.contains("build/script.js"),
+        "ungated output stays ignored: {scan}"
+    );
+}
+
+#[test]
+fn ignore_keep_still_turns_a_marker_activated_pattern_off() {
+    let d = polluted_with(&["go.mod", "pyproject.toml"]);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join(".cora.yaml"),
+        "ignore:\n  keep: [\"**/*.pb.go\"]\n",
+    )
+    .unwrap();
+    let show = text(cora(d.path(), home.path()).args(["config", "show"]));
+    assert!(
+        !show.contains("**/*.pb.go"),
+        "keep wins over the marker: {show}"
+    );
+    assert!(
+        show.contains("**/*_pb.json"),
+        "the other go pattern stays: {show}"
+    );
+    let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
+    assert!(scan.contains("api.pb.go"), "{scan}");
 }
