@@ -1,5 +1,7 @@
 //! Dependencies, build output, minified files and lockfiles are out of scope by
-//! default for review, scan and the index (#767), at any depth.
+//! default for review, scan and the index (#767), at any depth. #818 adds the
+//! generated-code suffixes and the vendored (`venv`, `Carthage`, `packages`)
+//! and build (`build`, `out`, `bin`, `obj`, `.tox`, egg-info) directory names.
 
 use std::path::Path;
 use std::process::Command;
@@ -42,34 +44,28 @@ fn polluted() -> tempfile::TempDir {
         "src/app.min.js",
         "package-lock.json",
         "yarn.lock",
-    ] {
-        let path = p.join(f);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, leak()).unwrap();
-    }
-    // Directories that often hold a project's OWN code under these names: never
-    // ignored by default (coveragepy's `coverage/` package is its whole source).
-    for f in [
-        "build/script.js",
-        "coverage/report.js",
+        // #818: generated code and vendored/build trees, at any depth.
+        "gen/api.pb.go",
         "src/venv/env.js",
+        "build/script.js",
         "out/tool.js",
     ] {
         let path = p.join(f);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, leak()).unwrap();
     }
+    // Directories that still often hold a project's OWN code and no built-in
+    // matches: coveragepy's `coverage/` package is its whole source. Never
+    // ignored by default.
+    let path = p.join("coverage/report.js");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, leak()).unwrap();
     git(&["add", "-A", "-f"]);
     git(&["commit", "-q", "-m", "pollution"]);
     d
 }
 
-const OWN: [&str; 4] = [
-    "build/script.js",
-    "coverage/report.js",
-    "src/venv/env.js",
-    "out/tool.js",
-];
+const OWN: [&str; 1] = ["coverage/report.js"];
 
 fn cora(dir: &Path, home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cora"));
@@ -89,7 +85,17 @@ fn scan_and_index_skip_dependencies_but_keep_the_project_own_code() {
     let d = polluted();
     let home = tempfile::tempdir().unwrap();
     let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
-    for leaked in ["node_modules", "vendor/", "dist/", ".min.js", "lock"] {
+    for leaked in [
+        "node_modules",
+        "vendor/",
+        "dist/",
+        ".min.js",
+        "lock",
+        "api.pb.go",
+        "src/venv",
+        "build/script.js",
+        "out/tool.js",
+    ] {
         assert!(
             !scan.contains(leaked),
             "{leaked} must be ignored by default: {scan}"
@@ -103,9 +109,9 @@ fn scan_and_index_skip_dependencies_but_keep_the_project_own_code() {
     }
 
     let index = text(cora(d.path(), home.path()).arg("index"));
-    // src/lib.rs plus the four own-code files (5); nothing from the ignored paths.
+    // src/lib.rs plus the remaining own-code file (2); nothing from the ignored paths.
     assert!(index.contains("Indexed"), "{index}");
-    assert!(index.contains("from 5 files"), "{index}");
+    assert!(index.contains("from 2 files"), "{index}");
 }
 
 #[test]
@@ -121,6 +127,10 @@ fn a_diff_skips_dependencies_with_a_note_and_still_reviews_own_code() {
         "dist/",
         ".min.js",
         "package-lock.json",
+        "api.pb.go",
+        "src/venv",
+        "build/script.js",
+        "out/tool.js",
     ] {
         assert!(
             !findings.contains(ignored),
@@ -162,16 +172,19 @@ fn ignore_keep_turns_single_built_ins_off() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         d.path().join(".cora.yaml"),
-        "ignore:\n  keep: [\"**/vendor/**\", \"**/package-lock.json\"]\n",
+        "ignore:\n  keep: [\"**/vendor/**\", \"**/package-lock.json\", \"**/build/**\"]\n",
     )
     .unwrap();
     let scan = text(cora(d.path(), home.path()).args(["scan", "--no-llm", "--format", "compact"]));
     assert!(scan.contains("vendor/lib/v.js"), "kept: {scan}");
+    // A #818 built-in is un-ignored the same way: repo config wins over built-ins.
+    assert!(scan.contains("build/script.js"), "kept: {scan}");
     assert!(
         !scan.contains("packages/app/node_modules"),
         "still ignored: {scan}"
     );
     assert!(!scan.contains("dist/bundle.js"), "still ignored: {scan}");
+    assert!(!scan.contains("api.pb.go"), "still ignored: {scan}");
 }
 
 /// The commit gate looks a verdict up by the hash of the whole staged diff, so a
