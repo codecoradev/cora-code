@@ -9,6 +9,7 @@ pub mod arch;
 mod ast;
 pub mod brain;
 mod dead_filters;
+mod edge;
 mod extract;
 pub mod graph;
 pub mod queries;
@@ -27,8 +28,6 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
 
-#[allow(unused_imports)]
-pub use graph::{CallEdge, CalleeResult, CallerResult, ImpactNode};
 pub use symbols::{SearchOutcome, SearchResult, SymbolKind, SymbolQuery};
 
 /// Open or create the **global** symbol index database.
@@ -215,8 +214,8 @@ fn index_file_in_tx(
     let count = extracted.symbols.len();
     if !extracted.symbols.is_empty() {
         let mut stmt = tx.prepare(
-            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for sym in &extracted.symbols {
             stmt.execute(rusqlite::params![
@@ -227,6 +226,7 @@ fn index_file_in_tx(
                 sym.signature,
                 language,
                 project_id,
+                sym.parent,
             ])?;
         }
     }
@@ -465,7 +465,7 @@ fn index_project_with_id(
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let size = metadata.len();
-        let cheap_fp = format!("{mtime}:{size}");
+        let cheap_fp = format!("v{EXTRACTOR_VERSION}:{mtime}:{size}");
 
         // O(1) hashmap lookup — skip file entirely if unchanged
         if let Some(stored) = stored_fingerprints.get(&rel_str) {
@@ -743,6 +743,16 @@ fn file_fingerprint(content: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Version of what the extractors record. It is part of every file fingerprint,
+/// so bumping it makes the next `cora index` re-extract every file once, including
+/// files that did not change (#803). Bump it whenever an extractor starts to
+/// record symbols or edges it did not record before, or stops recording wrong ones.
+///
+/// History: 2 records function values passed as arguments and the functions named in
+/// serde attributes as calls (#802). 3 records the parent scope of each definition
+/// (#807).
+const EXTRACTOR_VERSION: u32 = 3;
+
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]
 pub struct IndexStats {
@@ -838,6 +848,52 @@ pub struct AuthService {
         let results = search(&conn, project_id, &query).unwrap();
         assert!(!results.is_empty());
         assert!(results[0].symbol.name.contains("authenticate"));
+    }
+
+    /// #807: two same-named methods on different types carry their parent
+    /// scope, so `explore` output tells `Account#balance` from `Wallet#balance`.
+    /// Parent scope needs the tree-sitter extractor; the regex fallback
+    /// cannot compute it (see the "Check" job).
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn test_same_named_methods_differ_by_parent() {
+        let conn = mem_conn();
+        let project_id = test_project(&conn);
+        let code = r#"
+pub struct Account {
+    cents: i64,
+}
+
+pub struct Wallet {
+    cents: i64,
+}
+
+impl Account {
+    pub fn balance(&self) -> i64 {
+        self.cents
+    }
+}
+
+impl Wallet {
+    pub fn balance(&self) -> i64 {
+        self.cents
+    }
+}
+"#;
+        index_file(&conn, project_id, "src/ledger.rs", code, "rs").unwrap();
+
+        let results = search(&conn, project_id, &SymbolQuery::text("balance")).unwrap();
+        let mut display_names: Vec<String> = results
+            .iter()
+            .filter(|r| r.symbol.name == "balance")
+            .map(|r| r.symbol.qualified_name())
+            .collect();
+        display_names.sort();
+        assert_eq!(
+            display_names,
+            vec!["Account#balance".to_string(), "Wallet#balance".to_string()],
+            "same-named methods on different types must be told apart by parent"
+        );
     }
 
     #[test]
@@ -1041,6 +1097,49 @@ pub struct AuthService {
         );
     }
 
+    /// #803: the stored fingerprint names the extractor version, so an extractor
+    /// that records more (or different) edges is applied to files that did not change.
+    #[test]
+    fn test_fingerprint_carries_the_extractor_version() {
+        let conn = mem_conn();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(root.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+        index_project(&conn, &root, false).unwrap();
+        let stored: String = conn
+            .query_row("SELECT fingerprint FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            stored.starts_with(&format!("v{EXTRACTOR_VERSION}:")),
+            "fingerprint {stored:?} must start with the extractor version"
+        );
+    }
+
+    #[test]
+    fn test_index_from_an_older_extractor_is_re_extracted_once() {
+        let conn = mem_conn();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(root.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+        index_project(&conn, &root, false).unwrap();
+        // An index written by the previous extractor version: a v2 fingerprint
+        // after the bump to 3 must re-extract, parent data was not stored yet.
+        conn.execute(
+            "UPDATE files SET fingerprint = ?1",
+            rusqlite::params![format!("v{}:0:0", EXTRACTOR_VERSION - 1)],
+        )
+        .unwrap();
+        let again = index_project(&conn, &root, false).unwrap();
+        assert_eq!(
+            again.files_indexed, 1,
+            "an old-format fingerprint must be re-extracted"
+        );
+        assert_eq!(again.files_skipped, 0);
+        let third = index_project(&conn, &root, false).unwrap();
+        assert_eq!(third.files_skipped, 1, "and then skipped as before");
+        assert_eq!(third.files_indexed, 0);
+    }
+
     /// Regression (#522): an incremental no-op re-index (all fingerprints
     /// match) must keep reporting the STORED symbol count — DB state must
     /// survive untouched re-runs.
@@ -1125,11 +1224,18 @@ pub struct AuthService {
 
         index_project(&conn, root, false).unwrap();
         let pid = ensure_project(&conn, root).unwrap();
-        // Seed an edge row directly so the check holds without tree-sitter.
+        // Seed the rows directly, so the check does not depend on which extractor the
+        // build has (Tree-sitter or regex records calls differently).
         for f in ["keep.rs", "gone.rs"] {
             conn.execute(
                 "INSERT INTO edges (source, kind, target, file, line, project_id)
                  VALUES ('a', 'CALLS', 'b', ?1, 1, ?2)",
+                rusqlite::params![f, pid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO call_graph (caller, callee, file, line, project_id)
+                 VALUES ('a', 'b', ?1, 1, ?2)",
                 rusqlite::params![f, pid],
             )
             .unwrap();

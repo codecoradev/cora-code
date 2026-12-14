@@ -3,11 +3,12 @@
 // ! Provides proper AST-based symbol and edge extraction using tree-sitter.
 // ! Only compiled when the `tree-sitter` feature is enabled.
 
-#![allow(dead_code, unused)]
-
-use crate::index::extract::CallSite;
+use crate::index::edge::{AstEdge, EdgeKind};
 use crate::index::extract::ExtractedDef;
 use crate::index::symbols::SymbolKind;
+use regex::Regex;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 /// A node in the code graph — a definition extracted from source.
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ impl From<&AstNode> for ExtractedDef {
             file: n.file.clone(),
             line: n.line,
             signature: n.signature.clone(),
+            parent: n.parent.clone(),
         }
     }
 }
@@ -41,66 +43,6 @@ impl From<&AstNode> for ExtractedDef {
 impl From<AstNode> for ExtractedDef {
     fn from(n: AstNode) -> Self {
         ExtractedDef::from(&n)
-    }
-}
-
-/// Edge type in the knowledge graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EdgeKind {
-    Calls,
-    Imports,
-    Implements,
-    Inherits,
-    ChildOf,
-    Route,
-}
-
-impl EdgeKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Calls => "CALLS",
-            Self::Imports => "IMPORTS",
-            Self::Implements => "IMPLEMENTS",
-            Self::Inherits => "INHERITS",
-            Self::ChildOf => "CHILD_OF",
-            Self::Route => "ROUTE",
-        }
-    }
-}
-
-/// An edge in the code graph.
-#[derive(Debug, Clone)]
-pub struct AstEdge {
-    pub source: String,
-    pub kind: EdgeKind,
-    pub target: String,
-    pub file: String,
-    pub line: u32,
-    /// For call edges: the type or module the callee was reached through
-    /// (`WebSearchTool` in `WebSearchTool::from_env()`, the enclosing impl type
-    /// for `self.m()` and `Self::m()`). `None` when it is not statically
-    /// obvious, which makes the edge ambiguous (#714).
-    pub qualifier: Option<String>,
-    /// For call edges: the impl type of the calling method, when it is one.
-    pub caller_type: Option<String>,
-}
-
-impl From<&AstEdge> for CallSite {
-    fn from(e: &AstEdge) -> Self {
-        Self {
-            caller: e.source.clone(),
-            callee: e.target.clone(),
-            file: e.file.clone(),
-            line: e.line,
-            qualifier: e.qualifier.clone(),
-            caller_type: e.caller_type.clone(),
-        }
-    }
-}
-
-impl From<AstEdge> for CallSite {
-    fn from(e: AstEdge) -> Self {
-        CallSite::from(&e)
     }
 }
 
@@ -325,6 +267,7 @@ fn extract_rust(
             "struct_item" => {
                 let name = node_name(&child, source);
                 if !name.is_empty() {
+                    serde_attribute_calls(&child, source, file_path, &name, &mut edges);
                     nodes.push(AstNode {
                         name,
                         kind: SymbolKind::Struct,
@@ -338,6 +281,7 @@ fn extract_rust(
             "enum_item" => {
                 let name = node_name(&child, source);
                 if !name.is_empty() {
+                    serde_attribute_calls(&child, source, file_path, &name, &mut edges);
                     nodes.push(AstNode {
                         name,
                         kind: SymbolKind::Enum,
@@ -566,6 +510,7 @@ fn extract_calls_in_impl(
         file_path: &str,
         caller: &str,
         self_type: Option<&str>,
+        locals: &HashSet<String>,
         edges: &mut Vec<AstEdge>,
     ) {
         if node.kind() == "call_expression" {
@@ -585,6 +530,11 @@ fn extract_calls_in_impl(
                 }
             }
         }
+        // `.map(helper)`, `.map(Type::make)`: a function passed as a value is called
+        // by the function that passes it, although there is no `call_expression`.
+        if node.kind() == "arguments" {
+            function_references(node, source, file_path, caller, self_type, locals, edges);
+        }
         // The arguments of a macro are a raw `token_tree`, not parsed
         // expressions, so a call inside `json!(..)`, `vec![..]`, `format!(..)`,
         // `assert!(..)` has no `call_expression` node (#715).
@@ -594,14 +544,136 @@ fn extract_calls_in_impl(
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
-                walk_calls(&cursor.node(), source, file_path, caller, self_type, edges);
+                walk_calls(
+                    &cursor.node(),
+                    source,
+                    file_path,
+                    caller,
+                    self_type,
+                    locals,
+                    edges,
+                );
                 if !cursor.goto_next_sibling() {
                     break;
                 }
             }
         }
     }
-    walk_calls(node, source, file_path, caller, self_type, edges);
+    let locals = local_bindings(&node_text(node, source));
+    walk_calls(node, source, file_path, caller, self_type, &locals, edges);
+}
+
+/// Names a function body binds itself (parameters, `let`, `for`, closure
+/// parameters). A bare identifier with one of these names that is passed as an
+/// argument is a variable, not a function used as a value.
+fn local_bindings(body: &str) -> HashSet<String> {
+    // Every lowercase word of a pattern is a binding or a harmless keyword.
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[a-z_]\w*").unwrap());
+    // `let (a, b) =`, `let mut x =`, `if let Some(v) =`, `for (i, x) in`
+    static AFTER_KEYWORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)\b(?:let|for)\b([^=;{]*?)(?:=|\bin\b)").unwrap());
+    // `Some(v) =>`, `Ok(value) if cond =>`
+    static ARM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[A-Z]\w*\s*\(([^()]*)\)\s*(?:if\b[^=\n]*)?=>").unwrap());
+    // `Command::Callers { symbol, limit } =>`, `if let Cfg { name, .. } =`
+    static STRUCT_PATTERN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[A-Z][\w:]*\s*\{([^{}]*)\}\s*(?:=>|=)").unwrap());
+    // `name: Type` (parameters, closure parameters with a type)
+    static TYPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([a-z_]\w*)\s*:").unwrap());
+    // `|a, b|`
+    static CLOSURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\|([^|]*)\|").unwrap());
+    let mut names = HashSet::new();
+    for re in [&*AFTER_KEYWORD, &*ARM, &*STRUCT_PATTERN, &*CLOSURE] {
+        for cap in re.captures_iter(body) {
+            names.extend(WORD.find_iter(&cap[1]).map(|m| m.as_str().to_string()));
+        }
+    }
+    names.extend(TYPED.captures_iter(body).map(|c| c[1].to_string()));
+    names
+}
+
+/// Function paths passed as arguments: a bare snake_case identifier that the
+/// function does not bind itself, or a `Type::f` / `module::f` path. Constants,
+/// enum variants and types start uppercase and are skipped.
+fn function_references(
+    args: &tree_sitter::Node,
+    source: &str,
+    file_path: &str,
+    caller: &str,
+    self_type: Option<&str>,
+    locals: &HashSet<String>,
+    edges: &mut Vec<AstEdge>,
+) {
+    let mut cursor = args.walk();
+    for arg in args.children(&mut cursor) {
+        if !matches!(arg.kind(), "identifier" | "scoped_identifier") {
+            continue;
+        }
+        let name = normalize_callee_name(&node_text(&arg, source)).to_string();
+        if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+            continue;
+        }
+        if arg.kind() == "identifier" && locals.contains(&name) {
+            continue;
+        }
+        edges.push(AstEdge {
+            source: caller.to_string(),
+            kind: EdgeKind::Calls,
+            target: name,
+            file: file_path.to_string(),
+            line: (arg.start_position().row + 1) as u32,
+            qualifier: callee_qualifier(&arg, source, self_type),
+            caller_type: self_type.map(str::to_string),
+        });
+    }
+}
+
+/// Functions named in the `serde` attributes of a struct or enum and of its
+/// fields (`default = "f"`, `deserialize_with = "path::f"`, ...): serde calls
+/// them, so the item is their caller.
+fn serde_attribute_calls(
+    item: &tree_sitter::Node,
+    source: &str,
+    file_path: &str,
+    owner: &str,
+    edges: &mut Vec<AstEdge>,
+) {
+    static SERDE_FN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"\b(?:default|deserialize_with|serialize_with|skip_serializing_if|with)\s*=\s*"([A-Za-z_][\w:]*)""#,
+        )
+        .unwrap()
+    });
+    if item.kind() == "attribute_item" {
+        let text = node_text(item, source);
+        if text.contains("serde") {
+            for cap in SERDE_FN.captures_iter(&text) {
+                let path = &cap[1];
+                let name = path.rsplit("::").next().unwrap_or(path);
+                if name.is_empty() {
+                    continue;
+                }
+                let qualifier = path.rsplit_once("::").and_then(|(prefix, _)| {
+                    path_qualifier(prefix)
+                        .filter(|q| !matches!(q.as_str(), "crate" | "super" | "self"))
+                });
+                edges.push(AstEdge {
+                    source: owner.to_string(),
+                    kind: EdgeKind::Calls,
+                    target: name.to_string(),
+                    file: file_path.to_string(),
+                    line: (item.start_position().row + 1) as u32,
+                    qualifier,
+                    caller_type: None,
+                });
+            }
+        }
+        return;
+    }
+    let mut cursor = item.walk();
+    for child in item.children(&mut cursor) {
+        serde_attribute_calls(&child, source, file_path, owner, edges);
+    }
 }
 
 /// Items that a token tree can declare; an identifier after one of these
@@ -1720,23 +1792,6 @@ fn extract_c(
                     }
                 }
             }
-            "declaration" => {
-                // Top-level const/typedef etc
-                if let Some(decl) = child.child_by_field_name("declarator") {
-                    // Only capture if it looks like a function pointer or named constant
-                    let mut dc = child.walk();
-                    if dc.goto_first_child() {
-                        loop {
-                            if dc.node().kind() == "type_qualifier" {
-                                // const — skip for now (too noisy)
-                            }
-                            if !dc.goto_next_sibling() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1984,11 +2039,6 @@ fn extract_csharp(
                             loop {
                                 let base = node_text(&bc.node(), source);
                                 if !base.is_empty() {
-                                    let edge_kind = if kind == SymbolKind::Interface {
-                                        EdgeKind::Inherits
-                                    } else {
-                                        EdgeKind::Implements
-                                    };
                                     // Heuristic: base type starting with 'I' is likely an interface
                                     let ek = if base.starts_with('I')
                                         && base
@@ -2214,31 +2264,36 @@ fn extract_ruby(
     let mut edges = Vec::new();
     let mut cursor = root.walk();
 
+    /// Visit the classes and modules nested in a class or module body (the usual
+    /// `module Outer; class Inner; def run` layout, #791). Only `class` and `module`
+    /// children are walked: their methods are already taken by
+    /// `extract_methods_from_ruby_node`, and walking a `method` again would index it twice.
+    fn walk_ruby_nested(
+        node: &tree_sitter::Node,
+        source: &str,
+        file_path: &str,
+        nodes: &mut Vec<AstNode>,
+        edges: &mut Vec<AstEdge>,
+    ) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "class" | "module" => walk_ruby(&child, source, file_path, nodes, edges),
+                // tree-sitter-ruby wraps the body of a class or module in body_statement.
+                "body_statement" => walk_ruby_nested(&child, source, file_path, nodes, edges),
+                _ => {}
+            }
+        }
+    }
+
     fn walk_ruby(
         node: &tree_sitter::Node,
         source: &str,
         file_path: &str,
-        mut nodes: &mut Vec<AstNode>,
+        nodes: &mut Vec<AstNode>,
         edges: &mut Vec<AstEdge>,
     ) {
         match node.kind() {
-            "module" => {
-                let name = if let Some(n) = node.child_by_field_name("name") {
-                    node_text(&n, source)
-                } else {
-                    String::new()
-                };
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name,
-                        kind: SymbolKind::Module,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                }
-            }
             "class" => {
                 let name = if let Some(n) = node.child_by_field_name("name") {
                     node_text(&n, source)
@@ -2249,7 +2304,12 @@ fn extract_ruby(
                     let line = (node.start_position().row + 1) as u32;
                     // Parent class
                     if let Some(superclass) = node.child_by_field_name("superclass") {
-                        let parent = node_text(&superclass, source);
+                        // The superclass node's text is `< Base`; keep the name only, or the
+                        // edge never matches the symbol `Base`.
+                        let parent = node_text(&superclass, source)
+                            .trim_start_matches('<')
+                            .trim()
+                            .to_string();
                         if !parent.is_empty() {
                             edges.push(AstEdge {
                                 source: name.clone(),
@@ -2272,6 +2332,7 @@ fn extract_ruby(
                     });
                     // Methods inside class (tree-sitter-ruby wraps them in body_statement)
                     extract_methods_from_ruby_node(node, source, file_path, &name, nodes);
+                    walk_ruby_nested(node, source, file_path, nodes, edges);
                 }
             }
             "module" => {
@@ -2291,6 +2352,7 @@ fn extract_ruby(
                     });
                     // Methods inside module (same body_statement wrapping)
                     extract_methods_from_ruby_node(node, source, file_path, &name, nodes);
+                    walk_ruby_nested(node, source, file_path, nodes, edges);
                 }
             }
             "method" => {
@@ -2715,6 +2777,191 @@ func (s *Server) Start() error {
         let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
         assert!(names.contains(&"NewServer"));
         assert!(names.contains(&"Start"));
+    }
+
+    fn call_targets(edges: &[AstEdge], caller: &str) -> Vec<String> {
+        let mut t: Vec<String> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.source == caller)
+            .map(|e| e.target.clone())
+            .collect();
+        t.sort();
+        t
+    }
+
+    #[test]
+    fn test_rust_function_passed_as_argument_is_a_call() {
+        // A function used as a value is called by the function that passes it:
+        // `cora callers`, `impact` and `dead-code` must see it (no parentheses, so
+        // no `call_expression`).
+        let code = r#"
+fn helper(x: u32) -> u32 { x }
+struct S;
+impl S { fn make(v: u32) -> S { S } }
+fn run(items: Vec<u32>) {
+    let _a: Vec<u32> = items.iter().copied().map(helper).collect();
+    let _b: Vec<S> = items.into_iter().map(S::make).collect();
+    let _c = other(0, MAX_LEN, None, Mode::Fast, "text", 7, &items);
+    let (conn, project_id) = setup();
+    use_both(conn, project_id);
+    if let Some(inner) = lookup() {
+        take(inner);
+    }
+    match find() {
+        Ok(value) => keep(value),
+        Err(_) => {}
+    }
+    for (index, entry) in items.iter().enumerate() {
+        visit(index, entry);
+    }
+    match command {
+        Command::Callers { symbol, limit } => callers(symbol, limit),
+        _ => {}
+    }
+}
+"#;
+        let (_nodes, edges) = extract(code, "rs", "run.rs");
+        let targets = call_targets(&edges, "run");
+        assert!(targets.contains(&"helper".to_string()), "{targets:?}");
+        assert!(targets.contains(&"make".to_string()), "{targets:?}");
+        let make = edges.iter().find(|e| e.target == "make").unwrap();
+        assert_eq!(make.qualifier.as_deref(), Some("S"));
+        for noise in [
+            "MAX_LEN",
+            "None",
+            "Fast",
+            "Mode",
+            "text",
+            "items",
+            "conn",
+            "project_id",
+            "inner",
+            "value",
+            "index",
+            "entry",
+            "symbol",
+            "limit",
+        ] {
+            assert!(
+                !targets.contains(&noise.to_string()),
+                "{noise} is not a function: {targets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_serde_attribute_functions_are_calls_of_the_struct() {
+        let code = r#"
+#[derive(Deserialize)]
+struct Cfg {
+    #[serde(default = "default_true")]
+    on: bool,
+    #[serde(skip_serializing_if = "is_default", deserialize_with = "crate::de::lenient")]
+    n: u32,
+    /// default = "not_an_attribute"
+    note: String,
+}
+fn default_true() -> bool { true }
+"#;
+        let (_nodes, edges) = extract(code, "rs", "cfg.rs");
+        let targets = call_targets(&edges, "Cfg");
+        for want in ["default_true", "is_default", "lenient"] {
+            assert!(
+                targets.contains(&want.to_string()),
+                "missing {want}: {targets:?}"
+            );
+        }
+        assert!(
+            !targets.contains(&"not_an_attribute".to_string()),
+            "{targets:?}"
+        );
+        let lenient = edges.iter().find(|e| e.target == "lenient").unwrap();
+        assert_eq!(lenient.qualifier.as_deref(), Some("de"));
+    }
+
+    #[test]
+    fn test_extract_ruby_module_methods() {
+        // #791: the methods of a Ruby module were never indexed because the
+        // first `"module"` arm shadowed the one that extracts them.
+        let code =
+            "module Greeter\n  def hello\n    puts 'hi'\n  end\n\n  def goodbye\n  end\nend\n";
+        let (nodes, _edges) = extract(code, "rb", "greeter.rb");
+        let modules: Vec<&str> = nodes
+            .iter()
+            .filter(|n| matches!(n.kind, SymbolKind::Module))
+            .map(|n| n.name.as_str())
+            .collect();
+        let methods: Vec<(&str, Option<&str>)> = nodes
+            .iter()
+            .filter(|n| matches!(n.kind, SymbolKind::Method))
+            .map(|n| (n.name.as_str(), n.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            modules,
+            vec!["Greeter"],
+            "the module itself is indexed once"
+        );
+        assert!(
+            methods.contains(&("hello", Some("Greeter"))),
+            "got {methods:?}"
+        );
+        assert!(
+            methods.contains(&("goodbye", Some("Greeter"))),
+            "got {methods:?}"
+        );
+    }
+
+    #[test]
+    fn test_extract_ruby_nested_classes_and_modules() {
+        // #791: `module Outer; class Inner; def run` is the usual Ruby layout, but only the
+        // direct children of the file were visited, so nothing inside Outer was indexed.
+        let code = "module Outer\n  VERSION = 1\n\n  module Deep\n    class Leaf\n      def leaf_method\n      end\n    end\n  end\n\n  class Inner < Base\n    def run\n      helper\n    end\n  end\nend\n";
+        let (nodes, edges) = extract(code, "rb", "outer.rb");
+        let kinds = |k: SymbolKind| -> Vec<&str> {
+            nodes
+                .iter()
+                .filter(|n| n.kind == k)
+                .map(|n| n.name.as_str())
+                .collect()
+        };
+        let modules = kinds(SymbolKind::Module);
+        let classes = kinds(SymbolKind::Class);
+        let methods = kinds(SymbolKind::Method);
+        assert!(
+            modules.contains(&"Outer") && modules.contains(&"Deep"),
+            "{modules:?}"
+        );
+        assert!(
+            classes.contains(&"Inner") && classes.contains(&"Leaf"),
+            "{classes:?}"
+        );
+        assert!(
+            methods.contains(&"run") && methods.contains(&"leaf_method"),
+            "{methods:?}"
+        );
+        assert_eq!(
+            nodes.iter().filter(|n| n.name == "Outer").count(),
+            1,
+            "a nested class or module must not be indexed twice: {nodes:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Inherits && e.target == "Base"),
+            "the superclass edge of a nested class is kept: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn test_extract_ruby_class_methods() {
+        let code = "class Account\n  def balance\n    0\n  end\nend\n";
+        let (nodes, _edges) = extract(code, "rb", "account.rb");
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.name == "balance" && matches!(n.kind, SymbolKind::Method)),
+            "class methods must keep being indexed: {nodes:?}"
+        );
     }
 
     #[test]

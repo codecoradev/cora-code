@@ -10,8 +10,8 @@ use super::dead_filters;
 use super::symbols::{IndexedSymbol, SymbolKind};
 
 /// A directed edge in the call graph: caller → callee.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct CallEdge {
     /// Symbol that makes the call.
     pub caller: String,
@@ -24,7 +24,7 @@ pub struct CallEdge {
 }
 
 /// Store call edges in the database, scoped to a project.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn store_edges(
     conn: &Connection,
     edges: &[CallEdge],
@@ -43,60 +43,8 @@ pub fn store_edges(
     Ok(count)
 }
 
-/// A typed edge in the knowledge graph.
-#[cfg(feature = "tree-sitter")]
-#[derive(Debug, Clone)]
-pub struct KgEdge {
-    /// Source symbol.
-    pub source: String,
-    /// Edge kind: CALLS, IMPORTS, IMPLEMENTS, INHERITS, CHILD_OF.
-    pub kind: String,
-    /// Target symbol.
-    pub target: String,
-    /// File where the relationship is defined.
-    pub file: String,
-    /// Line number.
-    pub line: u32,
-}
-
-/// Store knowledge graph edges in the `edges` table.
-#[cfg(feature = "tree-sitter")]
-#[allow(dead_code)]
-pub fn store_kg_edges(
-    conn: &Connection,
-    edges: &[KgEdge],
-    project_id: i64,
-) -> anyhow::Result<usize> {
-    let tx = conn.unchecked_transaction()?;
-    let mut count = 0;
-    for edge in edges {
-        tx.execute(
-            "INSERT INTO edges (source, kind, target, file, line, project_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![edge.source, edge.kind, edge.target, edge.file, edge.line as i64, project_id],
-        )?;
-        count += 1;
-    }
-    tx.commit()?;
-    Ok(count)
-}
-
-/// Clear knowledge graph edges for a specific file.
-#[cfg(feature = "tree-sitter")]
-#[allow(dead_code)]
-pub fn clear_kg_edges_for_file(
-    conn: &Connection,
-    file: &str,
-    project_id: i64,
-) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM edges WHERE file = ?1 AND project_id = ?2",
-        rusqlite::params![file, project_id],
-    )?;
-    Ok(())
-}
-
 /// Clear call graph edges for a specific file (before re-indexing), scoped to project.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn clear_edges_for_file(conn: &Connection, file: &str, project_id: i64) -> anyhow::Result<()> {
     conn.execute(
         "DELETE FROM call_graph WHERE file = ?1 AND project_id = ?2",
@@ -234,7 +182,6 @@ pub fn find_callers_cross_project(
 /// Find all callees of a symbol (what does this call?), scoped to a project.
 ///
 /// Returns symbols that are called by the given name.
-#[allow(dead_code)]
 pub fn find_callees(
     conn: &Connection,
     project_id: i64,
@@ -297,6 +244,7 @@ pub fn impact_analysis(
             for caller in callers {
                 let node = ImpactNode {
                     symbol: caller.caller.clone(),
+                    parent: caller.caller_type.clone(),
                     file: caller.file.clone(),
                     line: caller.line,
                     depth: current_depth + 1,
@@ -350,7 +298,6 @@ pub struct CrossProjectCallerResult {
 }
 
 /// A callee result entry.
-#[allow(dead_code)]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CalleeResult {
     pub callee: String,
@@ -362,9 +309,23 @@ pub struct CalleeResult {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ImpactNode {
     pub symbol: String,
+    /// Parent scope of the symbol (the impl type, for methods), when known (#807).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub file: String,
     pub line: u32,
     pub depth: u32,
+}
+
+impl ImpactNode {
+    /// Display name with the parent scope: `Account::balance`; the bare name
+    /// when the parent is unknown (#807).
+    pub fn qualified_name(&self) -> String {
+        match &self.parent {
+            Some(p) => format!("{p}::{}", self.symbol),
+            None => self.symbol.clone(),
+        }
+    }
 }
 
 /// What the call graph knows about one call site: the type the call went
@@ -391,12 +352,12 @@ fn call_site_types(
     .unwrap_or((None, None))
 }
 
-#[allow(dead_code)]
 /// Trace the execution path from a symbol — BFS over call_graph + edges.
 ///
 /// `symbol_name` may be `Type::name`; each hop then carries the type of the
 /// node it reached (the qualifier of a call, the impl type of a calling
 /// method), so same-named methods of other types are not merged (#743).
+#[cfg(test)]
 pub fn trace_path(
     conn: &Connection,
     project_id: i64,

@@ -10,8 +10,8 @@ cora uses a layered config system with clear separation of concerns. Later sourc
 
 | File | Contents | Used by |
 |------|----------|--------|
-| `~/.cora/auth.toml` | API key only (secret, chmod 600) | Local dev |
-| `~/.cora/config.yaml` | Provider, model, base_url, focus, hook, output, etc. | Global default |
+| `~/.codecora/cora-code/auth.toml` | API key only (secret, chmod 600) | Local dev |
+| `~/.codecora/cora-code/config.yaml` | Provider, model, base_url, focus, hook, output, etc. | Global default |
 | `.cora.yaml` | Per-project config overrides | Project + CI |
 | `CORA_API_KEY` env var | API key for CI/one-shot | CI only |
 
@@ -22,7 +22,7 @@ Settings are resolved in this order (highest priority first):
 1. **CLI flags** — `--provider`, `--model`, `--base-url`, etc.
 2. **Environment variables** — `CORA_PROVIDER`, `CORA_MODEL`, `CORA_BASE_URL`
 3. **.cora.yaml** — Project root config file
-4. **~/.cora/config.yaml** — Global config
+4. **~/.codecora/cora-code/config.yaml** — Global config
 5. **Auto-detect** — Provider-specific env vars (`OPENAI_API_KEY`, `ZAI_API_KEY`, etc.)
 6. **Built-in defaults** — Sensible defaults for all settings
 
@@ -32,7 +32,7 @@ After all sources are merged, **config values are validated at load time**: out-
 
 1. `--api-key` flag (one-shot)
 2. `CORA_API_KEY` env var (CI)
-3. `~/.cora/auth.toml` (local dev)
+3. `~/.codecora/cora-code/auth.toml` (local dev)
 4. Provider-specific env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.)
 
 ## .cora.yaml Example
@@ -68,6 +68,7 @@ review:
   max_chunk_chars: 48000     # split a diff above this many characters
   exclude: []                # globs removed from the reviewed diff
   fail_on_incomplete: true   # exit 1 when part of the diff was not reviewed
+  chunk_concurrency: 1       # review up to N chunks at a time (1-4)
 
 focus: security, performance, bugs
 
@@ -76,6 +77,11 @@ hook:
   min_severity: major
   max_diff_size: 51200
   on_violation: warn           # warn | disallow (blocks commit if violations found)
+  # Opt-in (#812): run `cora review --staged --ci --no-llm --severity major`
+  # first and deny the commit on blocking deterministic findings, skipping the
+  # intelligent (LLM) review. Default false — the LLM always reviews. The
+  # pre-commit hook also honors CORA_DETERMINISTIC_FAST_FAIL=1.
+  deterministic_fast_fail: false
 
 ignore:
   defaults: true               # built-in ignores: node_modules, vendor, dist, lockfiles, *.min.js ... (see Ignore Files)
@@ -125,6 +131,9 @@ profile: clean-code        # security-first | performance | clean-code | beginne
 | `CORA_FORMAT` | Output format (pretty, json, compact, sarif) |
 | `CORA_NO_COLOR` | Disable colored output |
 | `CORA_NO_CACHE` | Skip diff-hash review cache (same as `--no-cache`) |
+| `CORA_REVIEW_TIMEOUT_SECONDS` | Wall-clock budget per review attempt in the pre-commit hook (default 900, clamped to ≥ 30) |
+| `CORA_MAX_ATTEMPTS` | Review attempts in the pre-commit hook before it fails open (default 2, clamped to 1–5) |
+| `CORA_DETERMINISTIC_FAST_FAIL` | `1` turns the opt-in deterministic pre-gate on in the pre-commit hook (same as `hook.deterministic_fast_fail: true`; default off) |
 | `GITHUB_TOKEN` | GitHub token for SARIF upload |
 | `GITHUB_REPOSITORY` | GitHub repo for SARIF upload |
 | `GITHUB_REF` | GitHub ref for SARIF upload |
@@ -614,6 +623,28 @@ output says which files were not reviewed and the exit code is 1 instead of 0
 (a blocking code, 2, is never lowered). Set `review.fail_on_incomplete: false`
 to keep the old warn-and-pass behaviour.
 
+Chunks are reviewed one after another. `review.chunk_concurrency` (1–4,
+default 1) reviews up to that many chunks at the same time, to cut wall-clock
+time when every request waits on the provider. Chunks are dispatched in
+bounded waves and merged in chunk order, so findings, summaries, the
+retry/split behaviour on failures and the exit codes are the same as with
+sequential review; `1` keeps the fully sequential behaviour. A run that
+actually split the diff ends with a `Chunk timing:` table — per chunk, its
+duration and token cost — appended to the pretty output; with `json`, `sarif`
+and `compact` it goes to stderr so stdout stays parseable. With `--progress`,
+each chunk's `llm_response` event carries `chunk_index`/`chunk_total` and its
+own `duration_ms`.
+
+**Test-tree damping** (`review.test_tree_damping`, default `true`, #829):
+when the diff is split, files that look like test or fixture code —
+`tests/**`, `crates/*/tests/**`, `**/fixtures/**`, `**/test/**`,
+`**/__tests__/**`, `*_test.go`, `*_test.rs`, `test_*.py`, `*_spec.ts`,
+`*_test.dart` — are damped, not ignored: they keep their diff bytes but are
+ordered behind the product files, so the first chunks hold the code that
+matters and the test files land in the last chunks. They are still reviewed, still produce
+findings, and nothing is excluded. Set `test_tree_damping: false` under
+`review:` to review the diff in its original order.
+
 ### When the model cannot answer a whole request
 
 A reasoning model can spend its entire output budget on thinking and return an
@@ -654,16 +685,33 @@ Files and directories that are out of scope for cora. Ignoring is the first thin
 
 ### Built-in ignores
 
-Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora index`. Only names that are almost always third-party or generated are on the list; names that are often a project's own code are **not**:
+Cora ignores these by default in `cora review` (the diff), `cora scan` and `cora index`. Only names that are almost always third-party or generated are on the list; names that are still often a project's own code are **not**:
 
 | Kind | Patterns |
 |---|---|
-| Dependencies | `node_modules`, `vendor`, `bower_components`, `__pycache__`, `site-packages`, `.venv`, `Pods` (at any depth, so a monorepo's `packages/app/node_modules` too) |
-| Output | `dist`, `target` and `.git` at the project root; `.next`, `.nuxt`, `.gradle` at any depth |
+| Generated code | `*.pb.go`, `*_pb2.py`, `*.pb.cc`, `*.pb.h`, `*.g.cs`, `*.generated.*`, `*_pb.json`, and the Dart protobuf outputs `*.pb.dart`, `*.pbgrpc.dart`, `*.pbenum.dart`, `*.pbjson.dart` (at any depth) |
+| Dependencies and vendored trees | `node_modules`, `vendor`, `venv`, `.venv`, `__pycache__`, `site-packages`, `bower_components`, `Pods`, `Carthage`, `packages` (at any depth, so a monorepo's `packages/app/node_modules` too) |
+| Output | `dist`, `target` and `.git` at the project root; `build`, `out`, `bin`, `obj`, `.tox`, `*.egg-info`, `.next`, `.nuxt`, `.gradle`, `.dart_tool`, `ephemeral` at any depth |
 | Minified files and source maps | `*.min.js`, `*.min.css`, `*.js.map`, `*.css.map` |
-| Lockfiles | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock` |
+| Lockfiles | `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock`, `.flutter-plugins`, `.flutter-plugins-dependencies` |
 
-**Not ignored on purpose:** `build`, `out`, `coverage`, `venv`, `docs/_build` and similar. They are often real source or scripts (coveragepy's `coverage/` package is its whole source; a Go `build/` holds scripts). Build and coverage output is normally in `.gitignore`, which `cora scan` and `cora index` follow; list the rest yourself in `ignore.files`. The list was checked against real repositories (Django, Rails, React, Flask, Express, coveragepy, ripgrep, cobra): it hid only vendored libraries, minified files, source maps and lockfiles.
+Deliberately not on the list: `*.g.dart` (#833) — build_runner output (freezed, json_serializable) is generated too, but Flutter repos commit it as a build contract, and ignoring it would blind the reviewer to code the project must keep compiling.
+
+**Language markers (#829).** The ecosystem-specific patterns above are only in the effective set when a matching marker file sits at the project root (never deeper or higher). Everything else on the list — `node_modules`, `vendor`, `target`, the minified files, the lockfiles — is always active:
+
+| Marker at the project root | Patterns it activates |
+|---|---|
+| `go.mod` or `go.sum` | `**/*.pb.go`, `**/*_pb.json` |
+| `pyproject.toml`, `requirements*.txt` or `setup.py` | `**/__pycache__/**`, `**/*.egg-info/**`, `**/.venv/**`, `**/venv/**` |
+| `*.csproj` or `*.sln` | `**/*.g.cs`, `**/bin/**`, `**/obj/**` |
+| `Podfile` | `**/Pods/**` |
+| `*.gradle` or `gradlew` | `**/.gradle/**` |
+| `pubspec.yaml` or `pubspec.lock` | `**/*.pb.dart`, `**/*.pbgrpc.dart`, `**/*.pbenum.dart`, `**/*.pbjson.dart` |
+| `package.json`, `Cargo.toml` | (nothing new — `node_modules/**` and `target/**` are always active) |
+
+Without the marker the pattern is dropped, so it can never match a surprising path in a project that is not of that ecosystem (`**/venv/**` no longer hides a Ruby project's own `venv` directory). With the marker everything behaves as before. `ignore.keep` still turns a marker-activated pattern off, and `ignore.defaults: false` still turns the whole list off.
+
+**Still not ignored on purpose:** `coverage`, `docs/_build` and similar. They are often a project's own code (coveragepy's `coverage/` package is its whole source). Coverage output is normally in `.gitignore`, which `cora scan` and `cora index` follow; list the rest yourself in `ignore.files`. The list was checked against real repositories (Django, Rails, React, Flask, Express, coveragepy, ripgrep, cobra): it hid only vendored libraries, generated code, minified files, source maps and lockfiles. A directory of your own under a built-in name (a `build/` of scripts, a maintained `packages/`) is what `ignore.keep` is for.
 
 `cora review` says how many files of the diff the built-ins skipped, and which. See the effective list with `cora config show`. Turn built-ins off when one of them is wrong for your project:
 
@@ -681,7 +729,7 @@ ignore:
 ignore:
   files:
     - "src/generated/**"
-    - "**/*.pb.go"
+    - "**/autogen/**"
     - "*.generated.ts"
 ```
 
@@ -730,7 +778,7 @@ review:
 
 ## Bundling
 
-> **Deprecation notice:** as of the current release, `cora scan` does **not** read this section — batch sizing is governed by `--batch-files` (default 20) and an internal ~60,000-character batch budget. These keys are parsed but have no effect on `cora scan`. They are kept for backward compatibility; do not rely on them.
+> **Deprecated, no effect:** the file grouping engine these keys configured was never called by `cora review` or `cora scan` and has been removed (#792). The keys are still accepted so an existing `.cora.yaml` keeps loading. Large diffs are split by a character budget (`review.max_chunk_chars`, see [Large Diffs](#large-diffs)); `cora scan` batches by `--batch-files` (default 20) and an internal ~60,000-character budget.
 
 ```yaml
 bundling:

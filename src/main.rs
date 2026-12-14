@@ -226,6 +226,29 @@ enum Command {
         json: bool,
     },
 
+    /// Search raw file contents (grep-style): literal strings, config keys,
+    /// TODOs. Prints `file:line:text` per hit; exits 1 when nothing matches.
+    Grep {
+        /// Pattern to search for (literal text unless --regex)
+        pattern: String,
+
+        /// Interpret the pattern as a regular expression
+        #[clap(long)]
+        regex: bool,
+
+        /// Match case-insensitively
+        #[clap(short = 'i', long)]
+        ignore_case: bool,
+
+        /// Only search files matching this glob (repeatable)
+        #[clap(long = "glob")]
+        glob: Vec<String>,
+
+        /// Stop after this many matches
+        #[clap(long, default_value = "200")]
+        max_results: usize,
+    },
+
     /// Find tests affected by changed files
     Affected {
         /// Changed files (space-separated). If empty, reads from git diff.
@@ -562,7 +585,7 @@ enum Command {
         /// Overwrite existing cora entry
         #[clap(long)]
         force: bool,
-        /// Install ALL detected agents (non-interactive)
+        /// Accepted for compatibility: `cora install` never asks questions
         #[clap(long, short)]
         yes: bool,
         /// Remove cora MCP entry from detected agents (uninstall)
@@ -939,6 +962,7 @@ async fn main() -> Result<()> {
                             "line": r.symbol.line,
                             "signature": r.symbol.signature,
                             "language": r.symbol.language,
+                            "parent": r.symbol.parent,
                             "score": r.score,
                             "via": "keyword",
                         })
@@ -978,7 +1002,7 @@ async fn main() -> Result<()> {
                         println!(
                             "  {} {} {}:{}",
                             r.symbol.kind.as_str().blue(),
-                            r.symbol.name.white().bold(),
+                            r.symbol.qualified_name().white().bold(),
                             r.symbol.file.dimmed(),
                             r.symbol.line
                         );
@@ -1077,12 +1101,13 @@ async fn main() -> Result<()> {
                 );
                 println!("{}", "─".repeat(50).dimmed());
                 for c in &callers {
-                    println!(
-                        "  {} {}:{}",
-                        c.caller.white().bold(),
-                        c.file.dimmed(),
-                        c.line
-                    );
+                    // The caller's parent scope (impl type for methods), so two
+                    // same-named callers are told apart (#807).
+                    let name = match &c.caller_type {
+                        Some(t) => format!("{t}::{}", c.caller),
+                        None => c.caller.clone(),
+                    };
+                    println!("  {} {}:{}", name.white().bold(), c.file.dimmed(), c.line);
                 }
             }
             0
@@ -1119,7 +1144,7 @@ async fn main() -> Result<()> {
                     }
                     println!(
                         "    {} {}:{}",
-                        node.symbol.white(),
+                        node.qualified_name().white(),
                         node.file.dimmed(),
                         node.line
                     );
@@ -1271,6 +1296,20 @@ async fn main() -> Result<()> {
             }
             0
         }
+
+        Command::Grep {
+            pattern,
+            regex,
+            ignore_case,
+            glob,
+            max_results,
+        } => commands::grep_cmd::run(&commands::grep_cmd::GrepOptions {
+            pattern,
+            is_regex: regex,
+            ignore_case,
+            globs: glob,
+            max_results,
+        })?,
 
         Command::Affected {
             files,
@@ -1615,7 +1654,7 @@ async fn main() -> Result<()> {
             agents,
             dry_run,
             force,
-            yes,
+            yes: _,
             remove,
             validate,
             no_instructions,
@@ -1630,7 +1669,6 @@ async fn main() -> Result<()> {
                 agents,
                 dry_run,
                 force,
-                yes,
                 remove,
                 validate,
             };

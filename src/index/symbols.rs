@@ -103,6 +103,20 @@ pub struct IndexedSymbol {
     pub line: u32,
     pub signature: String,
     pub language: String,
+    /// Enclosing scope (`Account` for the method `balance`), `None` for
+    /// top-level items and rows written before the column existed (#807).
+    pub parent: Option<String>,
+}
+
+impl IndexedSymbol {
+    /// Display name with the parent scope: `Account#balance`; the bare name
+    /// when there is no parent scope (#807).
+    pub fn qualified_name(&self) -> String {
+        match &self.parent {
+            Some(p) => format!("{p}#{}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// Query parameters for searching the index.
@@ -124,7 +138,6 @@ pub struct SymbolQuery {
 
 impl SymbolQuery {
     /// Create a text search query.
-    #[allow(dead_code)]
     pub fn text(text: &str) -> Self {
         Self {
             text: Some(text.to_string()),
@@ -136,7 +149,7 @@ impl SymbolQuery {
     }
 
     /// Create a kind-filtered query.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn kind(kind: SymbolKind) -> Self {
         Self {
             kind: Some(kind),
@@ -225,6 +238,7 @@ fn map_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedSymbol> {
         line: row.get::<_, i64>(4)? as u32,
         signature: row.get(5)?,
         language: row.get(6)?,
+        parent: row.get(7)?,
     })
 }
 
@@ -260,7 +274,7 @@ pub fn search_with_total(
             format!("name : ({fts_query})")
         };
         let mut sql = String::from(
-            "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.language,
+            "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.language, s.parent,
                     bm25(symbols_fts)
              FROM symbols_fts
              JOIN symbols s ON s.id = symbols_fts.rowid
@@ -273,7 +287,7 @@ pub fn search_with_total(
         let mut stmt = conn.prepare(&sql)?;
         let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
         let rows = stmt.query_map(refs.as_slice(), |row| {
-            Ok((map_symbol(row)?, row.get::<_, f64>(7)?))
+            Ok((map_symbol(row)?, row.get::<_, f64>(8)?))
         })?;
         for (sym, raw) in rows.flatten() {
             candidates.insert(sym.id, (sym, raw));
@@ -282,7 +296,7 @@ pub fn search_with_total(
 
     // Pass 2: substring matches on the name (FTS only matches whole tokens).
     let mut sql = String::from(
-        "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.language
+        "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.language, s.parent
          FROM symbols s WHERE s.name LIKE ?1 ESCAPE '\\' AND s.project_id = ?2",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
@@ -342,7 +356,7 @@ fn filter_search(
     )?;
 
     let sql = format!(
-        "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.language
+        "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.language, s.parent
          FROM symbols s{where_sql} ORDER BY s.name, s.file, s.line LIMIT {limit}"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -570,6 +584,23 @@ mod tests {
         assert_eq!(match_tier("search_symbols", "search"), 1);
         assert_eq!(match_tier("brain_search", "search"), 2);
         assert_eq!(match_tier("lookup", "search"), 3);
+    }
+
+    /// #807: the display name carries the parent scope.
+    #[test]
+    fn test_qualified_name_includes_parent() {
+        let sym = |parent: Option<&str>| IndexedSymbol {
+            id: 0,
+            name: "balance".to_string(),
+            kind: SymbolKind::Method,
+            file: "src/a.rs".to_string(),
+            line: 1,
+            signature: String::new(),
+            language: "rust".to_string(),
+            parent: parent.map(str::to_string),
+        };
+        assert_eq!(sym(Some("Account")).qualified_name(), "Account#balance");
+        assert_eq!(sym(None).qualified_name(), "balance");
     }
 
     #[test]

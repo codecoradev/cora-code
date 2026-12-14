@@ -7,23 +7,7 @@
 
 pub mod agent_tools;
 pub mod protocol;
+pub mod resources;
 pub mod server;
+pub mod skills;
 pub mod tools;
-
-use serde::{Deserialize, Serialize};
-
-/// MCP server configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct McpConfig {
-    /// Enable MCP server.
-    #[serde(default)]
-    pub enabled: bool,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for McpConfig {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
-}

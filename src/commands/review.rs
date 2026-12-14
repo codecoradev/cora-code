@@ -486,8 +486,9 @@ fn get_diff(opts: &ReviewOptions, _config: &Config) -> Result<String> {
 
 /// Execute a chunked review for large diffs.
 ///
-/// Splits the diff into chunks, reviews each independently, then
-/// merges and deduplicates findings.
+/// Splits the diff into chunks, reviews each independently — up to
+/// `review.chunk_concurrency` chunks in flight at once (#811) — then
+/// merges and deduplicates findings in chunk order.
 #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 async fn execute_chunked_review(
     config: &Config,
@@ -500,7 +501,17 @@ async fn execute_chunked_review(
     excluded: &[String],
     memory_context: Option<&str>,
 ) -> Result<ReviewResult> {
-    let chunks = chunker::chunk_diff(diff, max_size);
+    // #829: test-tree damping — a re-rank, not an exclusion. With
+    // `review.test_tree_damping` (default on), test and fixture files keep
+    // their diff bytes but move behind the product files, so chunk assembly
+    // packs product code into the first chunks and the test files into the
+    // last ones. Coverage is unchanged; only the order is.
+    let diff = if config.review.test_tree_damping {
+        std::borrow::Cow::Owned(chunker::damp_test_files(diff))
+    } else {
+        std::borrow::Cow::Borrowed(diff)
+    };
+    let chunks = chunker::chunk_diff(&diff, max_size);
 
     if chunks.is_empty() {
         let output = format!("{}\n", "No changes to review.".yellow());
@@ -535,134 +546,183 @@ async fn execute_chunked_review(
     let mut any_success = false;
     let mut should_block = false;
     let mut dropped_findings = 0usize;
+    // Per-chunk durations and token counts for the end-of-run table (#811).
+    let mut chunk_timings: Vec<ChunkTiming> = Vec::new();
+
+    // How many chunk reviews may run at the same time (#811). The `.max(1)`
+    // keeps a programmatically-built (never validated) config from stalling
+    // the loop below on an empty wave.
+    let parallel = config.review.chunk_concurrency.max(1);
 
     let mut queue: std::collections::VecDeque<(chunker::DiffChunk, u8)> =
         chunks.iter().cloned().map(|c| (c, 0)).collect();
-    while let Some((chunk, depth)) = queue.pop_front() {
-        let chunk = &chunk;
-        if !opts.quiet {
-            eprintln!(
-                "{}",
-                format!(
-                    "  → Reviewing chunk {}/{} ({}, {} files)…",
-                    chunk.index + 1,
-                    chunk.total,
-                    chunk.label,
-                    chunk.file_count
-                )
-                .dimmed()
-            );
-        }
+    // Invariant: reviews are started only in bounded waves of at most
+    // `parallel` chunks taken from the front of the queue, while every
+    // retry/split decision and every merge (issues, summaries, tokens,
+    // failures) happens here on the main task after a whole wave has
+    // completed, in wave order. A run's output therefore depends only on the
+    // per-chunk results, never on how their reviews interleaved — and with
+    // `chunk_concurrency: 1` each wave is a single chunk, which is exactly the
+    // sequential review this replaced, decisions and ordering included.
+    while !queue.is_empty() {
+        let wave_size = queue.len().min(parallel);
+        let wave: Vec<(chunker::DiffChunk, u8)> = queue.drain(..wave_size).collect();
 
-        if progress.is_enabled() {
-            if let JudgeChoice::Llm(llm_config) = judge {
-                progress.calling_llm(&llm_config.provider, &llm_config.model);
-            }
-        }
-
-        let chunk_start = std::time::Instant::now();
-
-        match crate::engine::review::review_diff_with_judge(
-            config,
-            judge,
-            &chunk.diff,
-            opts.stream,
-            !opts.no_cache,
-            opts.quiet,
-            memory_context,
-        )
-        .await
-        {
-            Ok(resp) => {
-                if progress.is_enabled() {
-                    let duration_ms = chunk_start.elapsed().as_millis() as u64;
-                    let tokens = resp
-                        .tokens_used
-                        .as_ref()
-                        .map_or_else(TokenInfo::zero, TokenInfo::from_usage);
-                    progress.llm_response(&tokens, duration_ms);
-                }
-
-                // Accumulate tokens
-                if let Some(usage) = &resp.tokens_used {
-                    total_tokens.input_tokens += usage.input_tokens;
-                    total_tokens.output_tokens += usage.output_tokens;
-                    total_tokens.estimated_cost_usd += usage.estimated_cost_usd;
-                }
-
-                // The judge fell back to deterministic findings. Try the chunk
-                // again in two halves before giving up on it (#718); the pieces
-                // re-run the deterministic checks, so this attempt is dropped.
-                if resp.judge_failure.is_some() && depth < MAX_RETRY_DEPTH {
-                    if let Some(parts) = split_for_retry(chunk) {
-                        retry_note(opts, chunk, parts.len());
-                        for part in parts.into_iter().rev() {
-                            queue.push_front((part, depth + 1));
-                        }
-                        continue;
-                    }
-                }
-                // Only a chunk that is kept speaks in the merged summary; the
-                // "LLM review failed" text of a chunk that was split and
-                // retried must not survive into a run that then succeeded.
-                if !resp.summary.is_empty() {
-                    summaries.push(format!(
-                        "[Chunk {}/{} — {}] {}",
+        for (chunk, _) in &wave {
+            if !opts.quiet {
+                eprintln!(
+                    "{}",
+                    format!(
+                        "  → Reviewing chunk {}/{} ({}, {} files)…",
                         chunk.index + 1,
                         chunk.total,
                         chunk.label,
-                        resp.summary
-                    ));
+                        chunk.file_count
+                    )
+                    .dimmed()
+                );
+            }
+
+            if progress.is_enabled() {
+                if let JudgeChoice::Llm(llm_config) = judge {
+                    progress.calling_llm(&llm_config.provider, &llm_config.model);
                 }
-                dropped_findings += resp.dropped_findings;
-                // The judge fell back to deterministic findings: keep them, but
-                // the chunk was not reviewed by the model (#720).
-                if let Some(reason) = &resp.judge_failure {
+            }
+        }
+
+        // The reviews of one wave run concurrently; their results are handled
+        // below in wave order, not completion order, so merging stays
+        // deterministic. Streaming stays sequential: token streams from
+        // parallel chunks would interleave into garbled stdout.
+        let stream = opts.stream && parallel == 1;
+        let reviews = futures_util::future::join_all(wave.iter().map(|(chunk, _)| {
+            let chunk_start = std::time::Instant::now();
+            async move {
+                let resp = crate::engine::review::review_diff_with_judge(
+                    config,
+                    judge,
+                    &chunk.diff,
+                    stream,
+                    !opts.no_cache,
+                    opts.quiet,
+                    memory_context,
+                )
+                .await;
+                (resp, chunk_start.elapsed())
+            }
+        }))
+        .await;
+
+        for ((chunk, depth), (outcome, elapsed)) in wave.into_iter().zip(reviews) {
+            match outcome {
+                Ok(resp) => {
+                    if progress.is_enabled() {
+                        // SAFETY: elapsed ms fits u64 for any reasonable review duration
+                        let duration_ms = elapsed.as_millis() as u64;
+                        let tokens = resp
+                            .tokens_used
+                            .as_ref()
+                            .map_or_else(TokenInfo::zero, TokenInfo::from_usage);
+                        progress.llm_response_chunk(&tokens, duration_ms, chunk.index, chunk.total);
+                    }
+
+                    // Accumulate tokens
+                    if let Some(usage) = &resp.tokens_used {
+                        total_tokens.input_tokens += usage.input_tokens;
+                        total_tokens.output_tokens += usage.output_tokens;
+                        total_tokens.estimated_cost_usd += usage.estimated_cost_usd;
+                    }
+
+                    // The judge fell back to deterministic findings. Try the chunk
+                    // again in two halves before giving up on it (#718); the pieces
+                    // re-run the deterministic checks, so this attempt is dropped.
+                    if resp.judge_failure.is_some() && depth < MAX_RETRY_DEPTH {
+                        if let Some(parts) = split_for_retry(&chunk) {
+                            retry_note(opts, &chunk, parts.len());
+                            for part in parts.into_iter().rev() {
+                                queue.push_front((part, depth + 1));
+                            }
+                            continue;
+                        }
+                    }
+                    // Only a chunk that is kept speaks in the merged summary; the
+                    // "LLM review failed" text of a chunk that was split and
+                    // retried must not survive into a run that then succeeded.
+                    if !resp.summary.is_empty() {
+                        summaries.push(format!(
+                            "[Chunk {}/{} — {}] {}",
+                            chunk.index + 1,
+                            chunk.total,
+                            chunk.label,
+                            resp.summary
+                        ));
+                    }
+                    dropped_findings += resp.dropped_findings;
+                    // The judge fell back to deterministic findings: keep them, but
+                    // the chunk was not reviewed by the model (#720).
+                    if let Some(reason) = &resp.judge_failure {
+                        any_error = true;
+                        failures.push(ChunkFailure {
+                            index: chunk.index,
+                            total: chunk.total,
+                            files: chunk.files.clone(),
+                            error: reason.clone(),
+                        });
+                    }
+                    chunk_timings.push(ChunkTiming {
+                        index: chunk.index,
+                        total: chunk.total,
+                        label: chunk.label.clone(),
+                        files: chunk.file_count,
+                        duration: elapsed,
+                        tokens: resp.tokens_used.clone(),
+                    });
+                    all_issues.extend(resp.issues);
+                    if resp.should_block {
+                        should_block = true;
+                    }
+                    any_success = true;
+                }
+                Err(e) => {
+                    if progress.is_enabled() {
+                        progress.error(&e.to_string(), "chunked_review");
+                    }
+                    if depth < MAX_RETRY_DEPTH {
+                        if let Some(parts) = split_for_retry(&chunk) {
+                            retry_note(opts, &chunk, parts.len());
+                            for part in parts.into_iter().rev() {
+                                queue.push_front((part, depth + 1));
+                            }
+                            continue;
+                        }
+                    }
+                    chunk_timings.push(ChunkTiming {
+                        index: chunk.index,
+                        total: chunk.total,
+                        label: chunk.label.clone(),
+                        files: chunk.file_count,
+                        duration: elapsed,
+                        tokens: None,
+                    });
                     any_error = true;
                     failures.push(ChunkFailure {
                         index: chunk.index,
                         total: chunk.total,
                         files: chunk.files.clone(),
-                        error: reason.clone(),
+                        error: e.to_string(),
                     });
-                }
-                all_issues.extend(resp.issues);
-                if resp.should_block {
-                    should_block = true;
-                }
-                any_success = true;
-            }
-            Err(e) => {
-                if progress.is_enabled() {
-                    progress.error(&e.to_string(), "chunked_review");
-                }
-                if depth < MAX_RETRY_DEPTH {
-                    if let Some(parts) = split_for_retry(chunk) {
-                        retry_note(opts, chunk, parts.len());
-                        for part in parts.into_iter().rev() {
-                            queue.push_front((part, depth + 1));
-                        }
-                        continue;
+                    if !opts.quiet {
+                        eprintln!(
+                            "  {}",
+                            format!(
+                                "⚠️  Chunk {}/{} failed: {}",
+                                chunk.index + 1,
+                                chunk.total,
+                                e
+                            )
+                            .yellow()
+                        );
                     }
-                }
-                any_error = true;
-                failures.push(ChunkFailure {
-                    index: chunk.index,
-                    total: chunk.total,
-                    files: chunk.files.clone(),
-                    error: e.to_string(),
-                });
-                if !opts.quiet {
-                    eprintln!(
-                        "  {}",
-                        format!(
-                            "⚠️  Chunk {}/{} failed: {}",
-                            chunk.index + 1,
-                            chunk.total,
-                            e
-                        )
-                        .yellow()
-                    );
                 }
             }
         }
@@ -750,6 +810,10 @@ async fn execute_chunked_review(
     // 8. Quality gate output, debt snapshot, review history (best-effort)
     if let Some(gate) = &shaped.gate {
         output.push_str(&quality_gate::format_gate_output(gate));
+    }
+    // Per-chunk timing, only for runs that actually split the diff (#811).
+    if total_chunks > 1 {
+        append_chunk_timings(&mut output, format, &chunk_timings, opts.quiet);
     }
     finalize::save_history(
         config,
@@ -926,6 +990,61 @@ fn warn_dropped(dropped: usize, config: &Config, quiet: bool) {
     }
 }
 
+/// One finished chunk review, feeding the end-of-run timing table (#811).
+/// Retry pieces that were themselves split again are not recorded: only the
+/// attempts that make up the final result are.
+struct ChunkTiming {
+    index: usize,
+    total: usize,
+    label: String,
+    files: usize,
+    duration: std::time::Duration,
+    tokens: Option<crate::engine::types::TokenUsage>,
+}
+
+/// The `Chunk timing:` table body (#811): one line per reviewed chunk with
+/// duration in seconds and the tokens that chunk cost.
+fn format_chunk_timings(timings: &[ChunkTiming]) -> String {
+    let mut table = String::from("📊 Chunk timing:\n");
+    for t in timings {
+        let tokens = t.tokens.as_ref().map_or_else(
+            || "—".to_string(),
+            |u| format!("{} tok", u.input_tokens + u.output_tokens),
+        );
+        table.push_str(&format!(
+            "  chunk {}/{} — {} ({} file(s)): {:.1}s, {}\n",
+            t.index + 1,
+            t.total,
+            t.label,
+            t.files,
+            t.duration.as_secs_f32(),
+            tokens
+        ));
+    }
+    table
+}
+
+/// Add the per-chunk timing table to the output (#811). Machine formats
+/// (JSON, SARIF, compact) must stay parseable, so there it goes to stderr
+/// instead — the same rule as [`append_coverage`].
+fn append_chunk_timings(
+    output: &mut String,
+    format: OutputFormat,
+    timings: &[ChunkTiming],
+    quiet: bool,
+) {
+    if timings.is_empty() {
+        return;
+    }
+    let table = format_chunk_timings(timings);
+    if format == OutputFormat::Pretty {
+        output.push('\n');
+        output.push_str(&table);
+    } else if !quiet {
+        eprint!("{table}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,5 +1193,137 @@ mod tests {
     fn retry_budget_is_half_the_diff() {
         let diff = hunky(200);
         assert_eq!(retry_budget(&diff), Some(diff.len() / 2));
+    }
+
+    // ─── #811: bounded-parallel chunk review + timing table ───
+
+    fn review_opts() -> ReviewOptions {
+        ReviewOptions {
+            staged: false,
+            unpushed: false,
+            base: None,
+            commit: None,
+            diff_file: None,
+            unstaged: false,
+            max_diff_size: None,
+            stream: false,
+            quiet: true,
+            severity: None,
+            no_cache: true,
+            ci: false,
+            auto_chunk: true,
+        }
+    }
+
+    /// hunky() plus a planted secret, so the deterministic scanner reports
+    /// findings: parity is checked on a non-empty result set, not a vacuous
+    /// "no issues" run.
+    fn secret_hunky(n: usize) -> String {
+        let mut d = hunky(n);
+        d.push_str("@@ -99999,1 +99999,2 @@\n-let x = 0;\n+let x = 1;\n+const key = 'AKIAIOSFODNN7EXAMPLE';\n");
+        d
+    }
+
+    async fn chunked_run(concurrency: usize, diff: &str, max_size: usize) -> ReviewResult {
+        let mut config = Config::default();
+        config.review.chunk_concurrency = concurrency;
+        execute_chunked_review(
+            &config,
+            &JudgeChoice::Deterministic,
+            &review_opts(),
+            OutputFormat::Pretty,
+            &ProgressReporter::disabled(),
+            diff,
+            max_size,
+            &[],
+            None,
+        )
+        .await
+        .expect("chunked review runs")
+    }
+
+    /// Output without the trailing per-chunk timing table, whose durations
+    /// legitimately differ between runs.
+    fn strip_chunk_timing(output: &str) -> &str {
+        match output.split_once("\n📊 Chunk timing:") {
+            Some((body, _)) => body,
+            None => output,
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_chunk_review_merges_like_sequential() {
+        let diff = secret_hunky(200);
+        let max_size = 4_000; // the fixture splits into several chunks
+        let sequential = chunked_run(1, &diff, max_size).await;
+        let parallel = chunked_run(4, &diff, max_size).await;
+
+        assert_eq!(sequential.exit_code, parallel.exit_code);
+        assert_eq!(sequential.total_issues, parallel.total_issues);
+        assert!(sequential.total_issues > 0, "fixture must yield findings");
+        assert_eq!(sequential.severity_summary, parallel.severity_summary);
+        assert_eq!(
+            strip_chunk_timing(&sequential.output),
+            strip_chunk_timing(&parallel.output)
+        );
+
+        // A repeated parallel run merges to the same body: no completion-order
+        // dependence.
+        let again = chunked_run(4, &diff, max_size).await;
+        assert_eq!(
+            strip_chunk_timing(&parallel.output),
+            strip_chunk_timing(&again.output)
+        );
+    }
+
+    #[tokio::test]
+    async fn timing_table_only_when_the_diff_was_chunked() {
+        let multi = chunked_run(2, &hunky(200), 4_000).await;
+        assert!(
+            multi.output.contains("📊 Chunk timing:"),
+            "{}",
+            multi.output
+        );
+
+        // The whole diff fits one request: no chunking happened, so no timing.
+        let single = chunked_run(1, &hunky(2), 48_000).await;
+        assert!(!single.output.contains("Chunk timing"), "{}", single.output);
+    }
+
+    #[test]
+    fn chunk_timing_rows_carry_duration_and_tokens() {
+        let timings = vec![
+            ChunkTiming {
+                index: 0,
+                total: 2,
+                label: "src/a.rs".into(),
+                files: 1,
+                duration: std::time::Duration::from_millis(1250),
+                tokens: Some(crate::engine::types::TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 25,
+                    estimated_cost_usd: 0.0,
+                }),
+            },
+            ChunkTiming {
+                index: 1,
+                total: 2,
+                label: "src/b.rs".into(),
+                files: 2,
+                duration: std::time::Duration::from_millis(400),
+                tokens: None,
+            },
+        ];
+        let table = format_chunk_timings(&timings);
+        assert!(table.contains("📊 Chunk timing:"), "{table}");
+        assert!(
+            table.contains("chunk 1/2 — src/a.rs (1 file(s)): 1.2s, 125 tok"),
+            "{table}"
+        );
+        assert!(
+            table.contains("chunk 2/2 — src/b.rs (2 file(s)): 0.4s, —"),
+            "{table}"
+        );
+        assert_eq!(format_chunk_timings(&[]), "📊 Chunk timing:\n");
     }
 }

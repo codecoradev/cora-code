@@ -131,15 +131,16 @@ impl std::fmt::Display for SymbolKind {
 
 /// A single symbol extracted from a changed line, with source location.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // fields consumed in v0.5 when bundling wired
 pub struct ExtractedSymbol {
     /// What kind of symbol this is.
     pub kind: SymbolKind,
     /// The file path where the symbol was found.
     pub file: String,
     /// Line number in the file (1-indexed).
+    #[allow(dead_code)] // debugging information, not read yet
     pub line: u32,
     /// The raw text that matched (for debugging).
+    #[allow(dead_code)] // debugging information, not read yet
     pub raw: String,
 }
 
@@ -210,11 +211,11 @@ pub struct ContextStats {
 
 /// The fully assembled context chain, ready for prompt injection.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // stats consumed in v0.5 when bundling wired
 pub struct ContextChain {
     /// Formatted text to inject into the prompt.
     pub text: String,
     /// Build statistics.
+    #[allow(dead_code)] // build statistics for debugging, not read yet
     pub stats: ContextStats,
 }
 

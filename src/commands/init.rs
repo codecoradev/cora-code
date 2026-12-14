@@ -5,7 +5,10 @@ use tracing::debug;
 use crate::hook;
 
 /// Example .cora.yaml template content.
-const CONFIG_TEMPLATE: &str = r#"# Cora Code Review Configuration
+///
+/// `pub(crate)` because the MCP server serves it verbatim as the
+/// `cora://config/schema` resource.
+pub(crate) const CONFIG_TEMPLATE: &str = r#"# Cora Code Review Configuration
 # See: https://github.com/codecoradev/cora-code
 
 # Provider settings
@@ -43,6 +46,7 @@ hook:
   mode: warn          # "warn" (print but allow) or "block" (fail commit)
   min_severity: major # minimum severity to trigger hook action
   max_diff_size: 5242880 # max 5MB diff chars before refusing
+  deterministic_fast_fail: false # opt-in: deny on no-LLM findings before the intelligent review
 
 # Output settings
 output:

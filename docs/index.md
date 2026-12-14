@@ -34,16 +34,16 @@ features:
     details: Upload findings to GitHub Code Scanning. Native SARIF support for CI integration.
   - icon: 🛡️
     title: Deterministic Scanners
-    details: 12 built-in rules + 13 security patterns + 15 secret detection patterns — run without LLM, zero cost.
+    details: Built-in rules, security patterns and secret detection — run without an LLM, zero cost.
   - icon: 🧠
     title: Code Intelligence
-    details: Index symbols across 15 languages. Call graph, trace, impact analysis. FTS5 + vector KNN + graph hybrid search.
+    details: Index symbols across 18 languages. Call graph, trace, impact analysis. FTS5 + vector KNN + graph hybrid search.
   - icon: 🌳
     title: Tree-sitter
     details: "AST-based symbol extraction for 13 languages: Rust, Go, Python, TypeScript/TSX, Java, C, C++, C#, Ruby, PHP, Scala, JavaScript, Svelte."
   - icon: 🔌
     title: MCP Server
-    details: 22 tools for AI coding agents — review, search, brain, debt, trace, dead code, graph query, agent-as-reviewer. Works with Claude, Cursor, Windsurf, and other MCP clients.
+    details: 23 tools for AI coding agents — review, search, brain, debt, trace, dead code, graph query, agent-as-reviewer. Works with Claude, Cursor, Windsurf, and other MCP clients.
   - icon: 📐
     title: Quality Profiles
     details: Strict, balanced, or lax presets. Configurable quality gate with pass/fail thresholds for CI enforcement.
@@ -55,5 +55,5 @@ features:
     details: Configurable pass/fail thresholds for CI enforcement. Max critical, max security findings, per-category actions.
   - icon: 🔧
     title: Configurable
-    details: Per-project .cora.yaml, global ~/.cora/config.yaml, or env vars. Custom regex rules in config.
+    details: Per-project .cora.yaml, global ~/.codecora/cora-code/config.yaml, or env vars. Custom regex rules in config.
 ---

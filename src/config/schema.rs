@@ -101,13 +101,16 @@ fn default_true() -> bool {
 /// dependencies, generated output, minified files, lockfiles. They are the main
 /// source of noise and of untrusted text in a prompt.
 ///
-/// Only names that are almost always third-party or generated are in it.
-/// Names that are often a project's own code (`coverage`, `venv`, `build`, `out`,
-/// `docs/_build`) are left out on purpose, even at the project root: a pattern
-/// that hides real code is worse than one that lets noise through (checked
-/// against real repositories: coveragepy's `coverage/` is its whole source).
-/// Those directories are normally in `.gitignore`, which scan and index follow. `ignore.defaults: false` turns the list off, `ignore.keep`
-/// turns single entries off, `ignore.files` adds to it.
+/// Only names that are almost always third-party or generated are in it. Since
+/// #818 the common generated-code suffixes and the vendored and build directory
+/// names (`venv`, `build`, `out`, `bin`, `obj`, `packages`) are built-ins too,
+/// at any depth. Names that are still often a project's own code (`coverage`,
+/// `docs/_build`) are left out on purpose: a pattern that hides real code is
+/// worse than one that lets noise through (checked against real repositories:
+/// coveragepy's `coverage/` is its whole source). Those directories are
+/// normally in `.gitignore`, which scan and index follow. `ignore.defaults:
+/// false` turns the list off, `ignore.keep` turns single entries off,
+/// `ignore.files` adds to it.
 pub const BUILTIN_IGNORE: &[&str] = &[
     // The original four, kept for configs and tests that name them.
     "node_modules/**",
@@ -121,11 +124,40 @@ pub const BUILTIN_IGNORE: &[&str] = &[
     "**/__pycache__/**",
     "**/site-packages/**",
     "**/.venv/**",
+    "**/venv/**",
     "**/Pods/**",
+    "**/Carthage/**",
+    "**/packages/**",
     // Framework caches.
     "**/.next/**",
     "**/.nuxt/**",
     "**/.gradle/**",
+    // Generated code, at any depth (#818): protobuf (Go, C++, Python, JSON),
+    // C# and TypeScript generators.
+    "**/*.pb.go",
+    "**/*_pb2.py",
+    "**/*.pb.cc",
+    "**/*.pb.h",
+    "**/*.g.cs",
+    "**/*.generated.*",
+    "**/*_pb.json",
+    // Dart protobuf output (#833), gated on a pubspec marker at the project
+    // root (see config::markers).
+    "**/*.pb.dart",
+    "**/*.pbgrpc.dart",
+    "**/*.pbenum.dart",
+    "**/*.pbjson.dart",
+    // Build outputs, at any depth (#818).
+    "**/build/**",
+    "**/out/**",
+    "**/bin/**",
+    "**/obj/**",
+    "**/.tox/**",
+    "**/*.egg-info/**",
+    // Dart/Flutter build artifacts and generated plugin state (#833); always
+    // on — harmless no-ops where no Flutter project is in the tree.
+    "**/.dart_tool/**",
+    "**/ephemeral/**",
     // Minified files and source maps.
     "**/*.min.js",
     "**/*.min.css",
@@ -143,6 +175,10 @@ pub const BUILTIN_IGNORE: &[&str] = &[
     "**/composer.lock",
     "**/go.sum",
     "**/flake.lock",
+    // Flutter's generated plugin lockfiles (#833); its own template
+    // .gitignore already excludes them.
+    "**/.flutter-plugins",
+    "**/.flutter-plugins-dependencies",
 ];
 
 /// Ignore configuration.
@@ -191,6 +227,16 @@ pub const DEFAULT_MAX_CHUNK_CHARS: usize = 48_000;
 /// Smallest accepted `review.max_chunk_chars`.
 pub const MIN_MAX_CHUNK_CHARS: usize = 2_000;
 
+/// Default for `review.chunk_concurrency`: review chunks one after another.
+pub const DEFAULT_CHUNK_CONCURRENCY: usize = 1;
+
+/// Smallest accepted `review.chunk_concurrency`.
+pub const MIN_CHUNK_CONCURRENCY: usize = 1;
+
+/// Largest accepted `review.chunk_concurrency` (#811): enough parallelism to
+/// hide per-request latency, not enough to trip provider rate limits.
+pub const MAX_CHUNK_CONCURRENCY: usize = 4;
+
 /// Large-diff handling for `cora review` (#720).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewConfig {
@@ -207,6 +253,16 @@ pub struct ReviewConfig {
     /// failed, or the model call failed). Default `true`; set `false` to keep
     /// the old "warn and pass" behaviour.
     pub fail_on_incomplete: bool,
+    /// How many chunks of a large diff are reviewed at the same time (#811).
+    /// `1` (the default) reviews them one after another; at most 4 run in
+    /// parallel. Findings, summaries and exit codes are identical either way.
+    pub chunk_concurrency: usize,
+    /// Damp test and fixture files in chunk assembly (#829): when a large diff
+    /// is split, files under `tests/`, `**/fixtures/**`, `*_test.*` and the
+    /// like are still reviewed but ordered after product code, so the chunks
+    /// that matter are reviewed first. Default `true`; `false` reviews the
+    /// diff in its original order.
+    pub test_tree_damping: bool,
 }
 
 impl Default for ReviewConfig {
@@ -215,6 +271,8 @@ impl Default for ReviewConfig {
             exclude: Vec::new(),
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
             fail_on_incomplete: true,
+            chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
+            test_tree_damping: true,
         }
     }
 }
@@ -226,6 +284,14 @@ pub struct HookConfig {
     pub min_severity: String,
     pub max_diff_size: usize,
     pub on_violation: String, // "warn" | "disallow"
+    /// Opt-in deterministic pre-gate for the pre-commit hook (#812): run
+    /// `cora review --staged --ci --no-llm --severity major` before the
+    /// intelligent review and deny the commit on blocking deterministic
+    /// findings, skipping the LLM. Default `false` — the intelligent review
+    /// is never skipped unless this is turned on. The hook script resolves
+    /// it at runtime (`.cora.yaml`) or via `CORA_DETERMINISTIC_FAST_FAIL=1`.
+    #[serde(default)]
+    pub deterministic_fast_fail: bool,
 }
 
 /// Output configuration.
@@ -261,6 +327,7 @@ impl Default for Config {
                 min_severity: "major".to_string(),
                 max_diff_size: 5 * 1024 * 1024,
                 on_violation: "warn".to_string(),
+                deterministic_fast_fail: false,
             },
             quality_gate: crate::engine::quality_gate::QualityGateConfig::default(),
             output: OutputConfig {
@@ -368,6 +435,15 @@ impl Config {
             errs.push(format!(
                 "review.max_chunk_chars must be at least {MIN_MAX_CHUNK_CHARS}, got: {}",
                 self.review.max_chunk_chars
+            ));
+        }
+        if self.review.chunk_concurrency < MIN_CHUNK_CONCURRENCY
+            || self.review.chunk_concurrency > MAX_CHUNK_CONCURRENCY
+        {
+            errs.push(format!(
+                "review.chunk_concurrency must be between {MIN_CHUNK_CONCURRENCY} and \
+                 {MAX_CHUNK_CONCURRENCY}, got: {}",
+                self.review.chunk_concurrency
             ));
         }
 
@@ -581,6 +657,12 @@ pub struct HookSection {
     pub max_diff_size: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_violation: Option<String>,
+    /// Opt-in deterministic pre-gate for the pre-commit hook (#812), default
+    /// `false`: deny early on blocking deterministic findings and skip the
+    /// intelligent review. The hook script also honors the
+    /// `CORA_DETERMINISTIC_FAST_FAIL=1` environment variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deterministic_fast_fail: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -621,6 +703,12 @@ pub struct ReviewSection {
     /// Exit non-zero when the review did not cover the whole diff.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_on_incomplete: Option<bool>,
+    /// How many chunks of a large diff are reviewed in parallel (1–4) (#811).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_concurrency: Option<usize>,
+    /// Damp test and fixture files in chunk assembly (#829); default `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_tree_damping: Option<bool>,
 }
 
 /// Static analysis configuration — inject linter/compiler output as review context.
@@ -938,6 +1026,9 @@ impl CoraFile {
             if let Some(v) = &h.on_violation {
                 config.hook.on_violation.clone_from(v);
             }
+            if let Some(v) = h.deterministic_fast_fail {
+                config.hook.deterministic_fast_fail = v;
+            }
         }
         if let Some(qg) = &self.quality_gate {
             config.quality_gate = qg.clone();
@@ -977,6 +1068,12 @@ impl CoraFile {
             }
             if let Some(v) = r.fail_on_incomplete {
                 config.review.fail_on_incomplete = v;
+            }
+            if let Some(v) = r.chunk_concurrency {
+                config.review.chunk_concurrency = v;
+            }
+            if let Some(v) = r.test_tree_damping {
+                config.review.test_tree_damping = v;
             }
         }
         if let Some(s) = &self.scan {
@@ -1320,15 +1417,14 @@ provider: zai
         assert_eq!(cfg.ignore.rules, vec!["skip-rule-1"]);
     }
 
-    /// Names that are often a project's own code must never be built-in ignores:
-    /// a pattern that hides real code is worse than noise (coveragepy's
-    /// `coverage/` package, a Go `build/` of scripts, a Python `venv` module).
+    /// Names that are still often a project's own code must never be built-in
+    /// ignores: a pattern that hides real code is worse than noise (coveragepy's
+    /// `coverage/` package is its whole source). `venv`, `build`, `out`, `bin`,
+    /// `obj` and `packages` joined the list with #818; everything else stays out.
     #[test]
     fn built_in_ignores_never_name_directories_that_often_hold_real_code() {
         for pattern in BUILTIN_IGNORE {
-            for risky in [
-                "coverage", "venv", "build", "out", "src", "lib", "test", "docs", "bin", "scripts",
-            ] {
+            for risky in ["coverage", "src", "lib", "test", "docs", "scripts"] {
                 assert!(
                     !pattern.split('/').any(|segment| segment == risky),
                     "built-in ignore `{pattern}` names `{risky}`, which is often real source"
@@ -1341,6 +1437,63 @@ provider: zai
         }
     }
 
+    /// A source path must never be swallowed by the #818 patterns: `gen/api.go`
+    /// (no `.pb` suffix) and `docs/` (opt-in) stay visible.
+    #[test]
+    fn builtin_818_patterns_ignore_generated_vendored_and_build_paths() {
+        let paths: Vec<String> = BUILTIN_IGNORE.iter().map(|s| (*s).to_string()).collect();
+        let matcher = crate::engine::path_match::PathMatcher::new(&paths);
+        for path in [
+            // Generated code.
+            "gen/api.pb.go",
+            "internal/pb/hello_pb2.py",
+            "proto/foo.pb.cc",
+            "proto/foo.pb.h",
+            "Ref/Model.g.cs",
+            "web/app.generated.ts",
+            "schema/user_pb.json",
+            // Dart/Flutter (#833).
+            ".dart_tool/package_config.json",
+            "windows/flutter/ephemeral/inputs.json",
+            ".flutter-plugins",
+            ".flutter-plugins-dependencies",
+            "lib/api.pb.dart",
+            // Vendored and dependency trees.
+            "third_party/grpc/vendor/x/y.go",
+            "venv/lib/site.py",
+            ".venv/lib/python3.12/site.py",
+            "__pycache__/mod.cpython-312.pyc",
+            "ios/Pods/Alamofire/Source.swift",
+            "Carthage/Checkouts/Alamofire/Source.swift",
+            "packages/app/lib/main.dart",
+            ".gradle/8.0/checksums.lock",
+            // Build outputs.
+            "build/out.rs",
+            "out/prod.js",
+            "bin/app",
+            "obj/Debug/app.cs",
+            ".tox/py312/lib/site.py",
+            "cora.egg-info/PKG-INFO",
+        ] {
+            assert!(
+                matcher.is_match(path),
+                "`{path}` must be ignored by default"
+            );
+        }
+        for path in [
+            "src/main.rs",
+            "internal/service/user.go",
+            "cmd/cora/main.go",
+            "gen/api.go",
+            "docs/guide.md",
+        ] {
+            assert!(
+                !matcher.is_match(path),
+                "`{path}` is real source and must not be ignored by default"
+            );
+        }
+    }
+
     #[test]
     fn ignore_keep_removes_single_built_ins_and_defaults_false_removes_all() {
         let mut config = Config::default();
@@ -1349,13 +1502,16 @@ provider: zai
             ignore: Some(IgnoreSection {
                 files: Some(vec!["mine/**".into()]),
                 defaults: None,
-                keep: Some(vec!["**/Cargo.lock".into()]),
+                keep: Some(vec!["**/Cargo.lock".into(), "**/build/**".into()]),
                 rules: None,
             }),
             ..Default::default()
         };
         cora.merge_into(&mut config).unwrap();
         assert!(!config.ignore.files.contains(&"**/Cargo.lock".to_string()));
+        // A #818 built-in is un-ignored the same way: the repo keeps winning.
+        assert!(!config.ignore.files.contains(&"**/build/**".to_string()));
+        assert!(config.ignore.files.contains(&"**/out/**".to_string()));
         assert!(config.ignore.files.contains(&"**/yarn.lock".to_string()));
         assert!(config.ignore.files.contains(&"mine/**".to_string()));
 
@@ -1474,6 +1630,7 @@ provider: zai
                 min_severity: Some("critical".to_string()),
                 max_diff_size: Some(1024),
                 on_violation: Some("disallow".to_string()),
+                deterministic_fast_fail: Some(true),
             }),
             ..Default::default()
         };
@@ -1482,6 +1639,27 @@ provider: zai
         assert_eq!(cfg.hook.min_severity, "critical");
         assert_eq!(cfg.hook.max_diff_size, 1024);
         assert_eq!(cfg.hook.on_violation, "disallow");
+        assert!(cfg.hook.deterministic_fast_fail);
+    }
+
+    #[test]
+    fn deterministic_fast_fail_defaults_off_and_overlay_turns_it_on() {
+        // Default: the intelligent review is never skipped (#812).
+        assert!(!Config::default().hook.deterministic_fast_fail);
+        // An absent key leaves the default; an explicit true turns it on.
+        let mut cfg = Config::default();
+        CoraFile::from_str("hook:\n  deterministic_fast_fail: true\n")
+            .unwrap()
+            .merge_into(&mut cfg)
+            .unwrap();
+        assert!(cfg.hook.deterministic_fast_fail);
+        // An explicit false stays off.
+        let mut cfg = Config::default();
+        CoraFile::from_str("hook:\n  deterministic_fast_fail: false\n")
+            .unwrap()
+            .merge_into(&mut cfg)
+            .unwrap();
+        assert!(!cfg.hook.deterministic_fast_fail);
     }
 
     #[test]
@@ -1553,6 +1731,7 @@ output:
             min_severity: "critical".to_string(),
             max_diff_size: 1024,
             on_violation: "warn".to_string(),
+            deterministic_fast_fail: false,
         };
         assert_eq!(cfg.min_severity_level(), Severity::Critical);
     }
@@ -1564,6 +1743,7 @@ output:
             min_severity: "whatever".to_string(),
             max_diff_size: 1024,
             on_violation: "warn".to_string(),
+            deterministic_fast_fail: false,
         };
         assert_eq!(cfg.min_severity_level(), Severity::Info);
     }
@@ -2313,6 +2493,57 @@ ignore:
         cfg.review.max_chunk_chars = 10;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("review.max_chunk_chars"), "err: {err}");
+    }
+
+    // ─── #811: review.chunk_concurrency ───
+
+    #[test]
+    fn chunk_concurrency_defaults_to_sequential() {
+        let cfg = Config::default();
+        assert_eq!(cfg.review.chunk_concurrency, DEFAULT_CHUNK_CONCURRENCY);
+        assert_eq!(cfg.review.chunk_concurrency, 1);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn chunk_concurrency_merges_from_yaml() {
+        let cora: CoraFile = serde_yaml_ng::from_str("review:\n  chunk_concurrency: 4\n").unwrap();
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert_eq!(cfg.review.chunk_concurrency, 4);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_chunk_concurrency_outside_1_to_4() {
+        for bad in [0usize, 5, 100] {
+            let mut cfg = Config::default();
+            cfg.review.chunk_concurrency = bad;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("review.chunk_concurrency"), "{bad}: {err}");
+        }
+        for good in [1usize, 2, 3, 4] {
+            let mut cfg = Config::default();
+            cfg.review.chunk_concurrency = good;
+            assert!(cfg.validate().is_ok(), "{good}");
+        }
+    }
+
+    // ─── #829: review.test_tree_damping ───
+
+    #[test]
+    fn test_tree_damping_defaults_on_and_opts_out() {
+        assert!(Config::default().review.test_tree_damping);
+        let cora: CoraFile =
+            serde_yaml_ng::from_str("review:\n  test_tree_damping: false\n").unwrap();
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert!(!cfg.review.test_tree_damping);
+        let cora: CoraFile =
+            serde_yaml_ng::from_str("review:\n  test_tree_damping: true\n").unwrap();
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert!(cfg.review.test_tree_damping);
     }
 
     // ─── #718: llm.reasoning_effort ───

@@ -112,6 +112,18 @@ src/
     └── template.rs      # Hook script templates
 ```
 
+### Dependency rules
+
+```
+config/ → engine/ → formatters/
+main.rs → commands/ → output
+commands/, mcp/ → engine/*   (rules, scanners, profiles, diff_parser, index_bridge)
+git/, hook/ are leaf helpers
+```
+
+Engine modules must not depend on `commands/` or on `config/loader` directly; `mcp/tools`
+reaches the engine through `crate::engine::*`.
+
 ## Key Files
 
 | File | Purpose |
@@ -129,25 +141,37 @@ src/
 ## Testing
 
 ```bash
-cargo test               # 934 tests (default) / 934 (tree-sitter)
-                         #   637 unit tests
-                         #    16 CLI integration tests
-                         #     6 config tests
-                         #    49 tree-sitter tests (opt-in)
-cargo test --no-verify   # Skip pre-commit hooks (avoids timeout in hooks)
+cargo build
+cargo test --features tree-sitter          # the suite CI runs (1500+ tests: unit, CLI, MCP stdio, docs drift)
+cargo fmt --all -- --check                 # CI gate
+cargo clippy --all-targets --features tree-sitter -- -D warnings   # CI gate
 ```
 
-Use `--no-verify` when running tests through pre-commit hooks to prevent nested
-hook execution and timeouts.
+`tests/docs_drift.rs` keeps the README and docs true to the code (license, config path, version pins, tool and language counts, links). When a test there fails, fix the document, not the test.
+
+The pre-commit hook runs the installed `cora` binary on the staged diff. Never skip it with
+`--no-verify`: fix the finding, or suppress a proven false positive with a reason.
 
 ## CI/CD
 
-Three GitHub Actions workflows in `.github/workflows/`:
+The workflows in `.github/workflows/`:
 
-1. **ci.yml** — PR checks: build, test, clippy, fmt on push to `develop` and PRs
-2. **release.yml** — Triggered by `v*` tags; builds for 4 platforms (Linux x86_64,
-   macOS x86_64, macOS ARM64, Windows x86_64), publishes to crates.io
-3. **deploy-website.yml** — Deploys project website/docs
+1. **ci.yml** — Check, Format, Clippy, Test, Build, Security Audit (CVE), Website Build,
+   NPM Audit and Cargo Outdated on every PR and on pushes to `develop` and `main`. The
+   push to `develop` exists to fill the Rust build cache that PRs restore (a cache
+   written inside a PR is visible to that PR only); docs-only pushes are skipped.
+2. **cora-review.yml** — Cora Review on every PR (`pull_request_target`; the config comes
+   from the base branch, never from the PR).
+3. **pr-checks.yml** — Branch Naming, Conventional Commits and PR Description.
+4. **release.yml** — Triggered by `v*` tags; builds the 4 platform binaries with the code
+   model bundled, publishes to crates.io, signs the checksums and creates the GitHub Release.
+5. **deploy-website.yml** — Deploys the project website and docs.
+6. **project-sync.yml** — Moves linked issues to Done on the roadmap board.
+7. **anthropic-wif-smoke.yml** — Smoke test of the Anthropic workload identity federation.
+
+Required checks on a PR (13): Check, Format, Clippy, Test, Build, Security Audit (CVE),
+Website Build, NPM Audit, Cargo Outdated, Cora Review, Branch Naming, Conventional
+Commits, PR Description.
 
 ## Config System
 
@@ -156,16 +180,21 @@ Three GitHub Actions workflows in `.github/workflows/`:
 1. **CLI flags** (`--provider`, `--model`, etc.)
 2. **Environment variables** (`CORA_PROVIDER`, `CORA_MODEL`, etc.)
 3. **Project config** (`.cora.yaml` in repo root)
-4. **Global config** (`~/.cora/config.yaml`)
+4. **Global config** (`~/.codecora/cora-code/config.yaml`)
 5. **Built-in defaults** (defined in `config/schema.rs`)
 
 ### Auth Separation
 
-API keys live in a separate `auth.toml` file (`~/.cora/auth.toml`), not in
+API keys live in a separate `auth.toml` file (`~/.codecora/cora-code/auth.toml`), not in
 `.cora.yaml`. This prevents accidental key leakage via committed config files.
 
 ## Design Decisions
 
+- **Exit codes:** 0 success, 1 error, 2 quality gate failed.
+- **`CORA_API_KEY`** is for CI; local use keeps the key in `~/.codecora/cora-code/auth.toml`.
+- **The Marketplace action** lives in its own repository, `codecoradev/cora-review-action`,
+  not in this tree.
+- **`merge_into()`** returns `Result<(), CoraError>`: an invalid profile config fails fast.
 - **Severity comparison uses `<=` not `>=`**: Severity filtering uses `<=` because
   the ordinal maps info=1, warning=2, error=3 — so `--severity warning` means
   "include warning and below (info)", not "warning and above (error)". This is
@@ -295,9 +324,9 @@ reality BEFORE version bump.
 
 | File | What to check |
 |------|---------------|
-| `README.md` | "Why Cora" bullets match all features. Commands table includes all subcommands. Config example shows latest features. All links point to `codecora.dev` |
+| `README.md` | "Why Cora" bullets match all features. Commands table lists the everyday commands and the line below it names the rest; `docs/cli-reference.md` documents all of them. Config example shows latest features. All links point to `codecora.dev` |
 | `CHANGELOG.md` | New version entry with ALL changes (Added, Changed, Fixed, Removed). Link references at bottom include new version |
-| `docs/changelog.md` | Mirrors `CHANGELOG.md` exactly — same content, same links |
+| `docs/changelog.md` | Generated from `CHANGELOG.md` by the docs build (`predocs:build`) and git-ignored; never edit or commit it |
 | `docs/roadmap.md` | Completed items marked ✓ Done (not ◎ Planned). Future items accurate |
 | `docs/getting-started.md` | Quick start still works. Next steps links valid. New major features mentioned |
 | `docs/configuration.md` | All config keys documented with examples. New sections (quality gate, security scanner, MCP, profiles, custom rules, language analyzers) present |
@@ -308,7 +337,6 @@ reality BEFORE version bump.
 | `docs/code-intelligence.md` | Index, brain, trace, arch, multi-project DB, data directory |
 | `docs/installation.md` | Version pin example uses latest. Platforms list accurate |
 | `AGENT.md` | Code structure tree current. Test count current. Key files table current |
-| `.agent.md` | Pre-release checklist current. CI checks count current. Module dependencies current |
 
 ### 3. Cross-Check
 
@@ -320,7 +348,7 @@ reality BEFORE version bump.
 
 ### 4. CI & Scanning
 
-- [ ] CI: 10/10 checks green on develop branch
+- [ ] CI: 13/13 checks green on the release PR
 - [ ] Code Scanning: 0 open alerts (fix or dismiss each with reason)
 - [ ] No open PRs blocking the release
 
@@ -360,7 +388,7 @@ Generate a comprehensive pre-release report covering:
 ✅ TESTS:        N pass (unit + CLI + config)
 ✅ CLIPPY:       Clean
 ✅ FORMAT:       Clean
-✅ CI:           10/10 green
+✅ CI:           13/13 green
 ✅ CODE SCANNING: 0 open
 ✅ OPEN PRs:      0
 ✅ OPEN ISSUES:   N (all post-release scope)
@@ -470,16 +498,16 @@ When submitting cora to directories, aggregators, or showcases (Trendshift, etc.
 >
 > Features: diff-based AI code review, static security scanning, quality gate,
 > language-specific analyzers, secret detection, custom rule engine, code intelligence
-> (symbol index, call graph, semantic search via Brain Mode), MCP server with 22 tools,
+> (symbol index, call graph, semantic search via Brain Mode), MCP server with 23 tools,
 > SARIF output, and multi-project global database.
 
 ### Key Metrics to Mention
 
-- Test count (708+)
-- Lines of Rust code (26,400+)
-- CI checks (10)
+- Test count (1,500+)
+- Lines of Rust code (67,000+)
+- CI checks (13)
 - GitHub Marketplace action published
-- MCP server with 22 tools
+- MCP server with 23 tools
 - Apache-2.0 license
 - Active development cadence
 

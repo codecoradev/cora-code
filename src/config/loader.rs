@@ -304,6 +304,7 @@ pub fn load_config(
     }
 
     // 2. Load project config (.cora.yaml)
+    let mut config_dir: Option<PathBuf> = None;
     if let Some(path) = cli_config_path {
         let path = Path::new(path);
         let content = std::fs::read_to_string(path)
@@ -315,6 +316,7 @@ pub fn load_config(
                 path.display()
             ))
         })?;
+        config_dir = Some(path.parent().unwrap_or(path).to_path_buf());
         cora.merge_into(&mut config)?;
         debug!(path = %path.display(), "loaded explicit config");
     } else if let Some((path, mut cora)) = find_cora_file(&std::env::current_dir()?)? {
@@ -327,6 +329,7 @@ pub fn load_config(
             &config.provider.base_url,
             project_config_trusted(),
         );
+        config_dir = Some(path.parent().map(Path::to_path_buf).unwrap_or(path.clone()));
         cora.merge_into(&mut config)?;
         debug!(path = %path.display(), "loaded discovered config");
     } else {
@@ -353,6 +356,15 @@ pub fn load_config(
     // #94: validate semantic constraints after all sources are merged so typos
     // and out-of-range values fail loudly at load instead of at runtime.
     config.validate()?;
+
+    // #829: ecosystem markers at the project root decide which language
+    // built-in ignores are in force. Runs after every source is merged, so
+    // `ignore.defaults`/`ignore.keep` keep exactly their documented effect.
+    // The root is the directory holding the effective .cora.yaml, else cwd.
+    let root = config_dir.or_else(|| std::env::current_dir().ok());
+    if let Some(root) = root {
+        crate::config::markers::drop_inactive_marker_gated(&mut config, &root);
+    }
 
     Ok(config)
 }
