@@ -333,10 +333,153 @@ fn derive_label(group: &[&FileDiff]) -> String {
     }
 }
 
+/// Test and fixture trees (#829). Damped in chunk assembly, not ignored: the
+/// files are still reviewed, they just go last. `tests/**` and
+/// `crates/*/tests/**` are the conventional Rust layouts, the `**` patterns
+/// cover the rest of the tree, the suffix patterns the per-file conventions.
+pub const TEST_TREE_PATTERNS: &[&str] = &[
+    "tests/**",
+    "crates/*/tests/**",
+    "**/fixtures/**",
+    "**/test/**",
+    "**/__tests__/**",
+    "*_test.go",
+    "*_test.rs",
+    "test_*.py",
+    "*_spec.ts",
+];
+
+/// Stable re-rank of a whole diff (#829): files that look like test or fixture
+/// code move behind the product files, each group keeping its original order.
+/// Lossless — every file's diff bytes are kept, only the order changes — so
+/// chunk assembly packs product code into the first chunks and test files into
+/// the last ones, where they still get reviewed.
+pub fn damp_test_files(diff: &str) -> String {
+    let patterns: Vec<String> = TEST_TREE_PATTERNS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let matcher = PathMatcher::new(&patterns);
+    let mut product = String::with_capacity(diff.len());
+    let mut tests = String::with_capacity(diff.len() / 8);
+    for fd in split_by_file(diff) {
+        if matcher.is_match(&fd.path) {
+            tests.push_str(&fd.diff);
+        } else {
+            product.push_str(&fd.diff);
+        }
+    }
+    product.push_str(&tests);
+    product
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::diff_parser;
+
+    /// A diff with product files first and test-tree files in between.
+    fn damped_sample() -> String {
+        let mut d = String::new();
+        for path in [
+            "src/main.rs",
+            "tests/it_works.rs",
+            "src/engine/core.rs",
+            "web/__tests__/app.spec.ts",
+            "utils_test.go",
+            "docs/guide.md",
+        ] {
+            d.push_str(&format!(
+                "diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n",
+                p = path
+            ));
+        }
+        d
+    }
+
+    #[test]
+    fn damped_files_move_last_keep_order_and_stay_complete() {
+        let d = damped_sample();
+        let out = damp_test_files(&d);
+        // Lossless: same files, same bytes.
+        let split = |s: &str| {
+            split_by_file(s)
+                .into_iter()
+                .map(|f| f.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            split(&out),
+            vec![
+                "src/main.rs",
+                "src/engine/core.rs",
+                "docs/guide.md",
+                "tests/it_works.rs",
+                "web/__tests__/app.spec.ts",
+                "utils_test.go",
+            ],
+            "product files first (original order), test files after (original order)"
+        );
+        assert_eq!(out.len(), d.len());
+        for fd in split_by_file(&d) {
+            assert!(out.contains(&fd.diff), "diff bytes of {} lost", fd.path);
+        }
+        // Chunk assembly on the damped diff packs the product files into the
+        // first chunk and the test files into the last one.
+        let chunks = chunk_diff(&out, 200);
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks
+                .first()
+                .unwrap()
+                .files
+                .contains(&"src/main.rs".to_string())
+        );
+        let last = chunks.last().unwrap();
+        assert!(
+            last.files.iter().any(|f| f == "utils_test.go"),
+            "{:?}",
+            last.files
+        );
+    }
+
+    #[test]
+    fn per_file_test_suffixes_damp_and_root_tests_dir_too() {
+        for path in [
+            "pkg/api_test.go",
+            "src/util_test.rs",
+            "tests/cli.rs",
+            "crates/engine/tests/parse.rs",
+            "test_main.py",
+            "a/test/helper.py",
+            "b/fixtures/data.json",
+            "web/__tests__/x.spec.ts",
+        ] {
+            let d = format!(
+                "diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n",
+                p = path
+            );
+            let product = format!(
+                "diff --git a/{}.keep b/{}.keep\n--- a/{}.keep\n+++ b/{}.keep\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n",
+                path, path, path, path
+            );
+            let out = damp_test_files(&(product.clone() + &d));
+            let paths = split_by_file(&out)
+                .into_iter()
+                .map(|f| f.path)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec![format!("{}.keep", path), path.to_string()],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn damping_a_diff_without_test_files_is_identity() {
+        assert_eq!(damp_test_files(sample_diff()), sample_diff());
+    }
 
     fn sample_diff() -> &'static str {
         "\

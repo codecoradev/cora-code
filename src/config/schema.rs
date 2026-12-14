@@ -243,6 +243,12 @@ pub struct ReviewConfig {
     /// `1` (the default) reviews them one after another; at most 4 run in
     /// parallel. Findings, summaries and exit codes are identical either way.
     pub chunk_concurrency: usize,
+    /// Damp test and fixture files in chunk assembly (#829): when a large diff
+    /// is split, files under `tests/`, `**/fixtures/**`, `*_test.*` and the
+    /// like are still reviewed but ordered after product code, so the chunks
+    /// that matter are reviewed first. Default `true`; `false` reviews the
+    /// diff in its original order.
+    pub test_tree_damping: bool,
 }
 
 impl Default for ReviewConfig {
@@ -252,6 +258,7 @@ impl Default for ReviewConfig {
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
             fail_on_incomplete: true,
             chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
+            test_tree_damping: true,
         }
     }
 }
@@ -685,6 +692,9 @@ pub struct ReviewSection {
     /// How many chunks of a large diff are reviewed in parallel (1–4) (#811).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_concurrency: Option<usize>,
+    /// Damp test and fixture files in chunk assembly (#829); default `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_tree_damping: Option<bool>,
 }
 
 /// Static analysis configuration — inject linter/compiler output as review context.
@@ -1047,6 +1057,9 @@ impl CoraFile {
             }
             if let Some(v) = r.chunk_concurrency {
                 config.review.chunk_concurrency = v;
+            }
+            if let Some(v) = r.test_tree_damping {
+                config.review.test_tree_damping = v;
             }
         }
         if let Some(s) = &self.scan {
@@ -2494,6 +2507,23 @@ ignore:
             cfg.review.chunk_concurrency = good;
             assert!(cfg.validate().is_ok(), "{good}");
         }
+    }
+
+    // ─── #829: review.test_tree_damping ───
+
+    #[test]
+    fn test_tree_damping_defaults_on_and_opts_out() {
+        assert!(Config::default().review.test_tree_damping);
+        let cora: CoraFile =
+            serde_yaml_ng::from_str("review:\n  test_tree_damping: false\n").unwrap();
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert!(!cfg.review.test_tree_damping);
+        let cora: CoraFile =
+            serde_yaml_ng::from_str("review:\n  test_tree_damping: true\n").unwrap();
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert!(cfg.review.test_tree_damping);
     }
 
     // ─── #718: llm.reasoning_effort ───
