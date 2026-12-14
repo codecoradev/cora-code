@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::LlmEvents;
@@ -286,6 +287,47 @@ fn rejects_temperature(body: &str) -> bool {
     body.to_ascii_lowercase().contains("temperature")
 }
 
+/// Extra attempts for retryable failures: 3 retries, 4 requests total.
+const RETRIES: u32 = 3;
+
+/// Base delay between retries; doubled each retry (2s → 4s → 8s). Test builds
+/// shrink it so the retry loop doesn't slow the suite.
+#[cfg(not(test))]
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(5);
+
+/// Wait before retry `attempt` (1-based): the server's `Retry-After` seconds
+/// when present, otherwise exponential backoff from [`RETRY_BASE_DELAY`].
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    retry_after.unwrap_or_else(|| match attempt {
+        1 => RETRY_BASE_DELAY,
+        2 => RETRY_BASE_DELAY * 2,
+        _ => RETRY_BASE_DELAY * 4,
+    })
+}
+
+/// Parse a `Retry-After` header as whole seconds, capped at
+/// [`MAX_RETRY_AFTER_SECS`] so a broken or hostile server cannot stall the
+/// CLI on a single retry for hours. HTTP-date values are not supported and
+/// yield `None` (fall back to exponential backoff).
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.min(MAX_RETRY_AFTER_SECS)))
+}
+
+/// Upper bound (seconds) on an honored `Retry-After`.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+/// Statuses worth another attempt: rate limiting and transient upstream
+/// failures. Everything else (bad request, auth, not found, …) fails fast.
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
 /// Build the JSON request body for `/chat/completions`.
 #[cfg(test)]
 pub(crate) fn build_request_body(
@@ -367,15 +409,47 @@ impl HttpTransport<'_> {
     }
 
     async fn post(&self, body: &Value) -> Result<reqwest::Response, CoraError> {
-        shared_client()
-            .post(self.url())
-            .header("Authorization", format!("Bearer {}", self.config.api_key))
-            .header("Content-Type", "application/json")
-            .json(body)
-            .timeout(std::time::Duration::from_secs(self.config.timeout))
-            .send()
-            .await
-            .map_err(CoraError::LlmRequest)
+        let url = self.url();
+        let mut attempt = 1u32;
+        loop {
+            let response = match shared_client()
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.config.api_key))
+                .header("Content-Type", "application/json")
+                .json(body)
+                .timeout(Duration::from_secs(self.config.timeout))
+                .send()
+                .await
+            {
+                // Transient transport failures (connect refused, timeout) get
+                // the same treatment as retryable statuses.
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    if attempt > RETRIES {
+                        return Err(e.into());
+                    }
+                    let delay = retry_delay(attempt, None);
+                    warn!(attempt, delay_ms = delay.as_millis() as u64, error = %e, "retryable LLM request error — retrying");
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(response) => response,
+            };
+            let status = response.status().as_u16();
+            if !is_retryable_status(status) || attempt > RETRIES {
+                return Ok(response);
+            }
+            let delay = retry_delay(attempt, retry_after(response.headers()));
+            warn!(
+                status,
+                attempt,
+                delay_ms = delay.as_millis() as u64,
+                "retryable LLM API error — retrying"
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
     }
 
     /// Send one turn. A 400 that names `temperature` is retried once without it
@@ -729,6 +803,107 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    // ─── transport-level retry of retryable statuses (#830) ───
+
+    fn local_cfg(port: u16, model: &str) -> LLMConfig {
+        LLMConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            model: model.to_string(),
+            api_key: "k".to_string(),
+            ..LLMConfig::default()
+        }
+    }
+
+    fn transport_at(cfg: &LLMConfig) -> HttpTransport<'_> {
+        HttpTransport {
+            config: cfg,
+            response_format: "none",
+            stream: false,
+            events: &NoEvents,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_429_is_retried_until_it_succeeds() {
+        let limited = r#"{"error":{"message":"rate limited"}}"#;
+        let ok = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+        let (port, server) = fake_server(vec![
+            ("429 Too Many Requests", limited),
+            ("429 Too Many Requests", limited),
+            ("200 OK", ok),
+        ]);
+        let cfg = local_cfg(port, "test-model-retry-429");
+        let transport = transport_at(&cfg);
+        let done = transport
+            .complete(&turn(100))
+            .await
+            .expect("third attempt succeeds");
+        assert_eq!(done.content, "ok");
+        assert_eq!(server.join().unwrap().len(), 3, "three requests made");
+    }
+
+    #[tokio::test]
+    async fn a_429_that_never_clears_gives_up_after_four_attempts() {
+        let limited = r#"{"error":{"message":"rate limited"}}"#;
+        let (port, server) = fake_server(vec![("429 Too Many Requests", limited); 4]);
+        let cfg = local_cfg(port, "test-model-retry-429-gives-up");
+        let transport = transport_at(&cfg);
+        let err = transport.complete(&turn(100)).await.unwrap_err();
+        assert!(
+            matches!(err, CoraError::LlmStatus { status: 429, .. }),
+            "{err:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 4, "4 attempts, 3 retries");
+    }
+
+    #[tokio::test]
+    async fn a_403_fails_fast_without_retry() {
+        let forbidden = r#"{"error":{"message":"invalid api key"}}"#;
+        let (port, server) = fake_server(vec![("403 Forbidden", forbidden)]);
+        let cfg = local_cfg(port, "test-model-403");
+        let transport = transport_at(&cfg);
+        let err = transport.complete(&turn(100)).await.unwrap_err();
+        assert!(
+            matches!(err, CoraError::LlmStatus { status: 403, .. }),
+            "{err:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1, "no retry on 403");
+    }
+
+    #[test]
+    fn retry_delay_is_exponential_and_retry_after_wins() {
+        let base = retry_delay(1, None);
+        assert_eq!(retry_delay(2, None), base * 2);
+        assert_eq!(retry_delay(3, None), base * 4);
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(7))),
+            Duration::from_secs(7)
+        );
+    }
+
+    #[test]
+    fn retry_after_header_is_parsed_as_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "7".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(7)));
+        headers.insert("retry-after", "9000".parse().unwrap());
+        assert_eq!(
+            retry_after(&headers),
+            Some(Duration::from_secs(60)),
+            "capped: a hostile server cannot stall the CLI"
+        );
+        headers.insert(
+            "retry-after",
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            retry_after(&headers),
+            None,
+            "HTTP dates fall back to exponential backoff"
+        );
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
     }
 
     #[test]
