@@ -48,7 +48,7 @@ Complete command reference for the cora CLI.
 | `cora install --dry-run` | Show what would be changed |
 | `cora install --force` | Overwrite existing cora entry |
 | `cora install --yes` | Accepted for compatibility: `cora install` already installs every detected agent without asking |
-| `cora mcp` | Start the MCP server (22 tools, incl. agent-as-reviewer: `cora.review_prepare`/`review_finalize`, `cora.scan_prepare`/`scan_finalize`; no LLM key needed in cora). See [Review with your agent](./usage#review-with-your-agent-no-llm-setup) |
+| `cora mcp` | Start the MCP server (23 tools, incl. agent-as-reviewer: `cora.review_prepare`/`review_finalize`, `cora.scan_prepare`/`scan_finalize`; no LLM key needed in cora). See [Review with your agent](./usage#review-with-your-agent-no-llm-setup) |
 | `claude mcp add cora -- cora mcp` | Register the MCP server with Claude Code (`cora install` only adds its `/cora-review` skill) |
 | `cora hook install` | Install pre-commit hook |
 | `cora hook uninstall` | Remove pre-commit hook |
@@ -131,6 +131,10 @@ See [Code Intelligence](./code-intelligence) for detailed usage.
 | `cora explore --docs` | Also match signature / doc words (default: names only) |
 | `cora brain` `<query>` | Hybrid search: FTS5 + vector + graph → RRF fusion |
 | `cora brain --limit N` | Max results (default: 20) |
+| `cora grep` `<pattern>` | Raw-content search (grep-style): literal text by default, `--regex` for a regular expression; prints `file:line:text` per hit, exit 1 when nothing matches |
+| `cora grep -i` / `--ignore-case` | Match case-insensitively |
+| `cora grep --glob` `"*.rs"` | Only search files matching the glob (repeatable) |
+| `cora grep --max-results N` | Stop after N matches (default: 200) |
 | `cora callers` `<symbol>` | Find all callers of a symbol (reverse call graph) |
 | `cora callers --limit N` | Max callers to return (default: 50) |
 | `cora impact` `<symbol>` | Analyze blast radius of changing a symbol |

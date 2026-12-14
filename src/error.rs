@@ -39,6 +39,10 @@ pub enum CoraError {
     #[error("invalid ref: {0}")]
     InvalidRef(String),
 
+    /// Invalid search pattern (regex compile failed).
+    #[error("invalid pattern: {0}")]
+    InvalidPattern(String),
+
     /// Git command execution failed.
     #[error("git command `{command}` failed: {stderr}")]
     GitCommand { command: String, stderr: String },

@@ -241,6 +241,14 @@ pub struct HookConfig {
     pub min_severity: String,
     pub max_diff_size: usize,
     pub on_violation: String, // "warn" | "disallow"
+    /// Opt-in deterministic pre-gate for the pre-commit hook (#812): run
+    /// `cora review --staged --ci --no-llm --severity major` before the
+    /// intelligent review and deny the commit on blocking deterministic
+    /// findings, skipping the LLM. Default `false` — the intelligent review
+    /// is never skipped unless this is turned on. The hook script resolves
+    /// it at runtime (`.cora.yaml`) or via `CORA_DETERMINISTIC_FAST_FAIL=1`.
+    #[serde(default)]
+    pub deterministic_fast_fail: bool,
 }
 
 /// Output configuration.
@@ -276,6 +284,7 @@ impl Default for Config {
                 min_severity: "major".to_string(),
                 max_diff_size: 5 * 1024 * 1024,
                 on_violation: "warn".to_string(),
+                deterministic_fast_fail: false,
             },
             quality_gate: crate::engine::quality_gate::QualityGateConfig::default(),
             output: OutputConfig {
@@ -605,6 +614,12 @@ pub struct HookSection {
     pub max_diff_size: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_violation: Option<String>,
+    /// Opt-in deterministic pre-gate for the pre-commit hook (#812), default
+    /// `false`: deny early on blocking deterministic findings and skip the
+    /// intelligent review. The hook script also honors the
+    /// `CORA_DETERMINISTIC_FAST_FAIL=1` environment variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deterministic_fast_fail: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -964,6 +979,9 @@ impl CoraFile {
             }
             if let Some(v) = &h.on_violation {
                 config.hook.on_violation.clone_from(v);
+            }
+            if let Some(v) = h.deterministic_fast_fail {
+                config.hook.deterministic_fast_fail = v;
             }
         }
         if let Some(qg) = &self.quality_gate {
@@ -1504,6 +1522,7 @@ provider: zai
                 min_severity: Some("critical".to_string()),
                 max_diff_size: Some(1024),
                 on_violation: Some("disallow".to_string()),
+                deterministic_fast_fail: Some(true),
             }),
             ..Default::default()
         };
@@ -1512,6 +1531,27 @@ provider: zai
         assert_eq!(cfg.hook.min_severity, "critical");
         assert_eq!(cfg.hook.max_diff_size, 1024);
         assert_eq!(cfg.hook.on_violation, "disallow");
+        assert!(cfg.hook.deterministic_fast_fail);
+    }
+
+    #[test]
+    fn deterministic_fast_fail_defaults_off_and_overlay_turns_it_on() {
+        // Default: the intelligent review is never skipped (#812).
+        assert!(!Config::default().hook.deterministic_fast_fail);
+        // An absent key leaves the default; an explicit true turns it on.
+        let mut cfg = Config::default();
+        CoraFile::from_str("hook:\n  deterministic_fast_fail: true\n")
+            .unwrap()
+            .merge_into(&mut cfg)
+            .unwrap();
+        assert!(cfg.hook.deterministic_fast_fail);
+        // An explicit false stays off.
+        let mut cfg = Config::default();
+        CoraFile::from_str("hook:\n  deterministic_fast_fail: false\n")
+            .unwrap()
+            .merge_into(&mut cfg)
+            .unwrap();
+        assert!(!cfg.hook.deterministic_fast_fail);
     }
 
     #[test]
@@ -1583,6 +1623,7 @@ output:
             min_severity: "critical".to_string(),
             max_diff_size: 1024,
             on_violation: "warn".to_string(),
+            deterministic_fast_fail: false,
         };
         assert_eq!(cfg.min_severity_level(), Severity::Critical);
     }
@@ -1594,6 +1635,7 @@ output:
             min_severity: "whatever".to_string(),
             max_diff_size: 1024,
             on_violation: "warn".to_string(),
+            deterministic_fast_fail: false,
         };
         assert_eq!(cfg.min_severity_level(), Severity::Info);
     }
