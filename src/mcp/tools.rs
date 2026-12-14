@@ -567,6 +567,7 @@ fn handle_search_symbols(params: &serde_json::Value) -> ToolResult {
                         "line": r.symbol.line,
                         "signature": r.symbol.signature,
                         "language": r.symbol.language,
+                        "parent": r.symbol.parent,
                         "score": r.score,
                     })
                 })
