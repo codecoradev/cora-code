@@ -11,9 +11,51 @@ use super::protocol::{
     InitializeResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, ServerCapabilities,
     ServerInfo,
 };
+use super::resources;
+use super::skills;
 use super::tools;
 
+/// Protocol versions this server implements, newest first. An `initialize`
+/// handshake gets the highest version the client also offers; anything else
+/// (unknown, newer, or no version at all) falls back to [`PROTOCOL_VERSION`],
+/// so pre-extension clients keep working unchanged.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// Fallback protocol version for clients that offer none of the supported
+/// ones, and the answer when `initialize` carries no version at all.
 const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// JSON-RPC error code for a request whose `_meta` names a protocol version
+/// this server does not implement (modern per-request negotiation).
+const UNSUPPORTED_PROTOCOL_VERSION_ERROR: i64 = -32022;
+
+/// `_meta` key that carries the per-request protocol version (2026-07-28 and
+/// later; modern clients declare the version on every request instead of
+/// negotiating once in `initialize`).
+const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// Highest version from [`SUPPORTED_PROTOCOL_VERSIONS`] the client also
+/// offered; the fallback for unknown, newer or missing versions.
+fn negotiate_protocol_version(requested: Option<&str>) -> String {
+    requested
+        .and_then(|v| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|s| **s == v))
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| PROTOCOL_VERSION.to_string())
+}
+
+/// The per-request protocol version from `params._meta`, when declared.
+fn requested_meta_version(params: &serde_json::Value) -> Option<&str> {
+    params
+        .get("_meta")?
+        .get(PROTOCOL_VERSION_META_KEY)?
+        .as_str()
+}
 const SERVER_NAME: &str = "cora-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -176,6 +218,15 @@ fn error_response(id: Option<RequestId>, code: i64, message: String) -> JsonRpcR
     }
 }
 
+fn ok_response(id: Option<RequestId>, result: serde_json::Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
 /// Outcome of processing one framed message.
 struct Processed {
     response: Option<JsonRpcResponse>,
@@ -303,10 +354,37 @@ pub fn run_server() -> anyhow::Result<()> {
 }
 
 fn handle_request(request: &JsonRpcRequest) -> JsonRpcResponse {
+    // Modern clients declare the protocol version on every request. Absent
+    // `_meta` means a legacy client that negotiated in `initialize`; this
+    // stdio server is stateless, so each request is judged on its own.
+    if let Some(requested) = requested_meta_version(&request.params) {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+            return JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: request.id.clone(),
+                result: None,
+                error: Some(JsonRpcError {
+                    code: UNSUPPORTED_PROTOCOL_VERSION_ERROR,
+                    message: "Unsupported protocol version".to_string(),
+                    data: Some(serde_json::json!({
+                        "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                        "requested": requested,
+                    })),
+                }),
+            };
+        }
+    }
+
     match request.method.as_str() {
         "initialize" => handle_initialize(request),
+        "server/discover" => handle_server_discover(request),
         "tools/list" => handle_tools_list(request),
         "tools/call" => handle_tools_call(request),
+        "resources/list" => handle_resources_list(request),
+        "resources/read" => handle_resources_read(request),
+        "resources/directory/read" => handle_directory_read(request),
+        "skills/list" => handle_skills_list(request),
+        "skills/get" => handle_skills_get(request),
         "ping" | "shutdown" => JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id: request.id.clone(),
@@ -331,10 +409,13 @@ For a review of a diff use cora.review_prepare and cora.review_finalize.";
 
 fn handle_initialize(request: &JsonRpcRequest) -> JsonRpcResponse {
     let result = InitializeResult {
-        protocol_version: PROTOCOL_VERSION.to_string(),
-        capabilities: ServerCapabilities {
-            tools: serde_json::json!({}),
-        },
+        protocol_version: negotiate_protocol_version(
+            request
+                .params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str()),
+        ),
+        capabilities: server_capabilities(),
         server_info: ServerInfo {
             name: SERVER_NAME.to_string(),
             version: SERVER_VERSION.to_string(),
@@ -346,6 +427,42 @@ fn handle_initialize(request: &JsonRpcRequest) -> JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         id: request.id.clone(),
         result: Some(serde_json::to_value(result).unwrap_or_default()),
+        error: None,
+    }
+}
+
+/// Capabilities this server declares, in `initialize` and `server/discover`.
+fn server_capabilities() -> ServerCapabilities {
+    ServerCapabilities {
+        tools: serde_json::json!({}),
+        resources: Some(serde_json::json!({ "listChanged": false })),
+        extensions: Some(serde_json::json!({
+            "io.modelcontextprotocol/skills": { "directoryRead": true },
+        })),
+    }
+}
+
+/// `server/discover` (2026-07-28): identity, supported protocol versions and
+/// capabilities in one stateless answer. Additive for older protocols —
+/// legacy clients that probe it get the same result.
+fn handle_server_discover(request: &JsonRpcRequest) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: request.id.clone(),
+        result: Some(serde_json::json!({
+            "resultType": "complete",
+            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "capabilities": server_capabilities(),
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION,
+                }
+            },
+            "instructions": SERVER_INSTRUCTIONS,
+            "ttlMs": 3_600_000u64,
+            "cacheScope": "public",
+        })),
         error: None,
     }
 }
@@ -388,6 +505,69 @@ fn handle_tools_call(request: &JsonRpcRequest) -> JsonRpcResponse {
         id: request.id.clone(),
         result: Some(serde_json::to_value(result).unwrap_or_default()),
         error: None,
+    }
+}
+
+fn handle_resources_list(request: &JsonRpcRequest) -> JsonRpcResponse {
+    ok_response(
+        request.id.clone(),
+        serde_json::json!({ "resources": resources::list_resources() }),
+    )
+}
+
+fn handle_resources_read(request: &JsonRpcRequest) -> JsonRpcResponse {
+    let uri = request
+        .params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    // Skill files (skill://) carry the skills extension's cache fields;
+    // embedded cora:// docs answer as plain base-protocol resources.
+    if let Some(contents) = skills::read_contents(uri).or_else(|| resources::read_contents(uri)) {
+        ok_response(request.id.clone(), contents)
+    } else {
+        error_response(
+            request.id.clone(),
+            -32602,
+            format!("Unknown resource: {uri}"),
+        )
+    }
+}
+
+/// `resources/directory/read` — declared via the skills extension's
+/// `directoryRead: true`; only the skill namespaces are served.
+fn handle_directory_read(request: &JsonRpcRequest) -> JsonRpcResponse {
+    let uri = request
+        .params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match skills::directory_read(uri) {
+        Some(result) => ok_response(request.id.clone(), result),
+        None => error_response(
+            request.id.clone(),
+            -32602,
+            format!("Unknown or invalid directory: {uri}"),
+        ),
+    }
+}
+
+fn handle_skills_list(request: &JsonRpcRequest) -> JsonRpcResponse {
+    ok_response(request.id.clone(), skills::list_entries())
+}
+
+fn handle_skills_get(request: &JsonRpcRequest) -> JsonRpcResponse {
+    let uri = request
+        .params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match skills::get_entry(uri) {
+        Some(result) => ok_response(request.id.clone(), result),
+        None => error_response(request.id.clone(), -32602, format!("Unknown skill: {uri}")),
     }
 }
 
@@ -653,5 +833,251 @@ mod tests {
             let resp = handle_request(&req);
             assert_eq!(resp.error.unwrap().code, -32602);
         }
+    }
+
+    fn request(method: &str, params: serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RequestId::Number(1)),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    #[test]
+    fn initialize_negotiates_every_supported_version() {
+        for version in SUPPORTED_PROTOCOL_VERSIONS {
+            let resp = handle_request(&request(
+                "initialize",
+                serde_json::json!({ "protocolVersion": version }),
+            ));
+            assert!(resp.error.is_none());
+            assert_eq!(
+                resp.result.unwrap()["protocolVersion"],
+                serde_json::json!(version),
+                "offering {version} must echo exactly that version"
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_highest_common_version_wins() {
+        // A client that offers an older supported version gets that one, not
+        // the server's newest.
+        let resp = handle_request(&request(
+            "initialize",
+            serde_json::json!({ "protocolVersion": "2025-06-18" }),
+        ));
+        assert_eq!(resp.result.unwrap()["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn initialize_falls_back_for_unknown_newer_and_missing_versions() {
+        for params in [
+            serde_json::json!({ "protocolVersion": "1999-01-01" }),
+            serde_json::json!({ "protocolVersion": "2099-01-01" }),
+            serde_json::json!({}),
+            serde_json::json!({ "protocolVersion": 42 }),
+        ] {
+            let resp = handle_request(&request("initialize", params));
+            assert!(resp.error.is_none());
+            assert_eq!(resp.result.unwrap()["protocolVersion"], PROTOCOL_VERSION);
+        }
+    }
+
+    #[test]
+    fn server_discover_lists_versions_identity_and_capabilities() {
+        let resp = handle_request(&request("server/discover", serde_json::json!({})));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["resultType"], "complete");
+        let versions = result["supportedVersions"].as_array().unwrap();
+        assert_eq!(versions.len(), SUPPORTED_PROTOCOL_VERSIONS.len());
+        assert_eq!(versions[0], "2026-07-28", "newest first");
+        assert_eq!(result["capabilities"]["tools"], serde_json::json!({}));
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
+        );
+        assert!(result["instructions"].as_str().is_some());
+        assert!(result["ttlMs"].as_u64().is_some());
+        assert_eq!(result["cacheScope"], "public");
+    }
+
+    #[test]
+    fn meta_with_unsupported_version_is_rejected_with_the_supported_list() {
+        let resp = handle_request(&request(
+            "tools/list",
+            serde_json::json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "1900-01-01" }
+            }),
+        ));
+        let error = resp.error.expect("unsupported version must be an error");
+        assert_eq!(error.code, UNSUPPORTED_PROTOCOL_VERSION_ERROR);
+        assert!(error.message.to_lowercase().contains("protocol version"));
+        let data = error.data.unwrap();
+        assert_eq!(data["requested"], "1900-01-01");
+        assert_eq!(
+            data["supported"],
+            serde_json::json!(SUPPORTED_PROTOCOL_VERSIONS)
+        );
+    }
+
+    #[test]
+    fn meta_with_supported_version_is_served_statelessly() {
+        let resp = handle_request(&request(
+            "tools/list",
+            serde_json::json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-06-18" }
+            }),
+        ));
+        assert!(resp.error.is_none());
+        assert!(!resp.result.unwrap()["tools"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn initialize_and_discover_advertise_read_only_resources() {
+        for method in ["initialize", "server/discover"] {
+            let resp = handle_request(&request(method, serde_json::json!({})));
+            let capabilities = resp.result.unwrap()["capabilities"].clone();
+            assert_eq!(capabilities["resources"]["listChanged"], false, "{method}");
+        }
+    }
+
+    #[test]
+    fn resources_list_serves_the_embedded_docs() {
+        let resp = handle_request(&request("resources/list", serde_json::json!({})));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        let items = result["resources"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        let uris: Vec<_> = items.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+        assert_eq!(
+            uris,
+            [
+                "cora://config/schema",
+                "cora://docs/usage",
+                "cora://docs/configuration",
+                "cora://docs/cli-reference",
+            ]
+        );
+    }
+
+    #[test]
+    fn resources_read_dispatches_by_uri() {
+        let resp = handle_request(&request(
+            "resources/read",
+            serde_json::json!({ "uri": "cora://docs/cli-reference" }),
+        ));
+        assert!(resp.error.is_none());
+        let content = &resp.result.unwrap()["contents"][0];
+        assert_eq!(content["uri"], "cora://docs/cli-reference");
+        assert_eq!(content["mimeType"], "text/markdown");
+        assert!(content["text"].as_str().unwrap().contains("CLI Reference"));
+    }
+
+    #[test]
+    fn resources_read_unknown_uri_is_invalid_params() {
+        let resp = handle_request(&request(
+            "resources/read",
+            serde_json::json!({ "uri": "cora://docs/nope" }),
+        ));
+        assert_eq!(resp.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn initialize_and_discover_declare_the_skills_extension() {
+        for method in ["initialize", "server/discover"] {
+            let resp = handle_request(&request(method, serde_json::json!({})));
+            let capabilities = resp.result.unwrap()["capabilities"].clone();
+            assert_eq!(
+                capabilities["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"], true,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn skills_list_returns_the_three_embedded_skills() {
+        let resp = handle_request(&request("skills/list", serde_json::json!({})));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["cacheScope"], "server");
+        assert!(result["ttlMs"].as_u64().is_some());
+        let skills = result["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 3);
+        for skill in skills {
+            assert!(skill["uri"].as_str().unwrap().starts_with("skill://"));
+            assert!(!skill["frontmatter"]["name"].as_str().unwrap().is_empty());
+            assert!(
+                !skill["frontmatter"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty()
+            );
+            let manifest = skill["resources"].as_array().unwrap();
+            assert!(!manifest.is_empty());
+            for file in manifest {
+                assert!(file["digest"].as_str().unwrap().starts_with("sha256:"));
+                assert!(file["size"].as_u64().unwrap() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn skills_get_returns_one_skill_and_unknown_is_invalid_params() {
+        let resp = handle_request(&request(
+            "skills/get",
+            serde_json::json!({ "uri": "skill://cora-review-workflow/SKILL.md" }),
+        ));
+        assert!(resp.error.is_none());
+        let skill = resp.result.unwrap()["skill"].clone();
+        assert_eq!(skill["frontmatter"]["name"], "cora-review-workflow");
+
+        let resp = handle_request(&request(
+            "skills/get",
+            serde_json::json!({ "uri": "skill://nope/SKILL.md" }),
+        ));
+        assert_eq!(resp.error.unwrap().code, -32602);
+    }
+
+    #[test]
+    fn resources_read_serves_skill_files_with_cache_fields() {
+        let resp = handle_request(&request(
+            "resources/read",
+            serde_json::json!({ "uri": "skill://findings-triage/SKILL.md" }),
+        ));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["cacheScope"], "server");
+        let content = &result["contents"][0];
+        assert_eq!(content["uri"], "skill://findings-triage/SKILL.md");
+        assert_eq!(content["mimeType"], "text/markdown");
+        assert!(
+            content["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("---\nname: findings-triage\n"),
+            "SKILL.md must begin with its YAML frontmatter"
+        );
+    }
+
+    #[test]
+    fn directory_read_lists_skill_files() {
+        let resp = handle_request(&request(
+            "resources/directory/read",
+            serde_json::json!({ "uri": "skill://cora-review-workflow" }),
+        ));
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        let resources = result["resources"].as_array().unwrap();
+        assert_eq!(resources[0]["uri"], "skill://cora-review-workflow/SKILL.md");
+
+        let resp = handle_request(&request(
+            "resources/directory/read",
+            serde_json::json!({ "uri": "skill://nope" }),
+        ));
+        assert_eq!(resp.error.unwrap().code, -32602);
     }
 }

@@ -5,7 +5,10 @@ use tracing::debug;
 use crate::hook;
 
 /// Example .cora.yaml template content.
-const CONFIG_TEMPLATE: &str = r#"# Cora Code Review Configuration
+///
+/// `pub(crate)` because the MCP server serves it verbatim as the
+/// `cora://config/schema` resource.
+pub(crate) const CONFIG_TEMPLATE: &str = r#"# Cora Code Review Configuration
 # See: https://github.com/codecoradev/cora-code
 
 # Provider settings
