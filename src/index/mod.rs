@@ -7,6 +7,10 @@
 pub mod arch;
 #[cfg(feature = "tree-sitter")]
 mod ast;
+/// Comment-node spans for the scanners (`engine::comment_context`): the only
+/// ast items used outside the index.
+#[cfg(feature = "tree-sitter")]
+pub use ast::{get_language, parse};
 pub mod brain;
 mod dead_filters;
 mod edge;

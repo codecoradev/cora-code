@@ -5,6 +5,12 @@ All notable changes to cora-code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Secret and injection rules no longer match inside comments or Markdown prose (#845).** A `--no-llm` self-scan of this repository reported 110 issues (83 critical), nearly all self-matches: `sec-hardcoded-secret` fired on a Go `:=` assignment example inside a Rust code comment, on CHANGELOG prose describing the rule, and on TOML examples in `docs/` — the rule-definition files themselves were the noisiest offenders. Secret/injection rules (`crypto/*`, `injection/*`, `secrets/*`, `sec-hardcoded-secret`, `sec-sql-concat`) now skip comment-only lines before matching: for the 13 tree-sitter languages the comment spans come from the parsed AST (exact for block comments and for comment-shaped text inside string literals), for regex-only languages from a leading-token heuristic over the unambiguous comment markers (`//`, `#`, `--`, `/* */`, `<!-- -->`). In Markdown (`.md`/`.mdx`/`.markdown`) only fenced code blocks and inline code spans match; plain prose never does. String literals keep matching everywhere, and rules outside the secret/injection families (TODO markers, role checks, debug config, TLS verification) keep scanning comments unchanged.
+
 ## [0.22.0] - 2026-12-14
 
 ### Added

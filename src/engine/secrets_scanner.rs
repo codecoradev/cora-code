@@ -134,8 +134,17 @@ pub fn scan_secrets_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<RuleF
         // credentials are often committed in exactly those places (#579).
         let is_fixture = TEST_FIXTURE_RE.is_match(file_path);
 
+        // Comment-only lines are out of scope for every secret rule (#845),
+        // the high-confidence list included: a credential written into a
+        // comment is prose, not a committed secret. Deliberate, not an
+        // oversight — #579's fixture-path scan keeps working on code lines.
+        let skip = crate::engine::comment_context::secret_skip_lines(file);
+
         for &(line_no, content) in &file.lines {
             // Inline test blocks behave like fixture paths (#663).
+            if skip.contains(&line_no) {
+                continue;
+            }
             if is_fixture || file.test_lines.contains(&line_no) {
                 if let Some((pat, matched)) =
                     crate::engine::secret_patterns::find_high_confidence(content)
