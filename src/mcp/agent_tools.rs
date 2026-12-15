@@ -1267,7 +1267,14 @@ mod tests {
     fn changed_since_returns_only_changed_files() {
         let dir = mixed();
         let git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
+            let mut c = std::process::Command::new("git");
+            // A host may point `init.templateDir` at a git template whose
+            // pre-commit hook reviews and denies this test's commits — keep
+            // the sandbox template-free.
+            if args.first() == Some(&"init") {
+                c.args(["-c", "init.templateDir=/nonexistent/cora-test-sandbox"]);
+            }
+            let st = c
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                 .args(args)
                 .current_dir(dir.path())
