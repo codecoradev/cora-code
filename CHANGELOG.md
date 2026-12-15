@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`index-breaking-change` no longer reports a visibility-only change as a removal (#817).** The scanner's Rust definition pattern only recognized bare `pub`, so an item tightened or loosened in place — `fn cached_of` becoming `pub(crate) fn cached_of`, for example — never entered the diff's post-image and was reported as "Removing `cached_of` breaks N caller(s)" against the stale index. `pub(crate)`, `pub(super)`, `pub(self)` and `pub(in path)` are captured now, on the removal side too, so genuine removals of such items are still flagged; the TS/JS, Go and Python patterns are unchanged.
+
 - **The build without Tree-sitter compiles again, and CI keeps it that way (#793).** `cargo build --no-default-features` (regex extraction only, documented in the README) failed because the edge types lived in the Tree-sitter module; they are shared now. Running its tests showed that the regex extractor skipped `pub(crate)`, `pub(super)` and `pub(in ..)` items and read `const fn name` as a constant called `fn`; both are fixed. CI lints and tests this configuration in the `Check` job.
 
 - **The unused file bundling engine is removed (#792).** About 1,100 lines of directory and language grouping for LLM batches were never called by `cora review` or `cora scan`, although the roadmap called the feature done and `.cora.yaml` has a `bundling:` section. The engine, `extract_added_lines` and the data types only it used are gone; the `bundling:` keys are still accepted (they never had an effect) so an existing config keeps loading, and the docs and the roadmap say so. Large diffs are split by `review.max_chunk_chars`.
