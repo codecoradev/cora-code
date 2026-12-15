@@ -21,6 +21,23 @@ use crate::index::graph;
 
 use std::collections::HashSet;
 
+/// Per-line symbol-declaration patterns, one per language.
+///
+/// Used on removed lines (candidate removals in `scan_breaking_changes`) and
+/// on added lines (the diff's post-image, `collect_added_definitions`); the
+/// two must stay in step, hence one constant. The Rust qualifier covers bare
+/// `pub` as well as `pub(crate)`, `pub(super)`, `pub(self)` and
+/// `pub(in path)` — items whose visibility was changed, not removed (#817).
+const SYMBOL_DECLARATION_PATTERNS: &[&str] = &[
+    r"(?m)^(?:pub(?:\((?:crate|super|self|in\s+[\w:]+)\))?\s+)?(?:fn|struct|enum|trait|mod|type|const|static)\s+(\w+)",
+    // TypeScript/JS: export function/const/class
+    r"(?m)^export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+(\w+)",
+    // Go: func and type declarations
+    r"(?m)^(?:func|type|var|const)\s+(\w+)",
+    // Python: def and class
+    r"(?m)^(?:async\s+)?(?:def|class)\s+(\w+)",
+];
+
 /// Check if a file path matches any of the skip patterns.
 ///
 /// Thin wrapper over the one shared matcher, [`PathMatcher`]; see its module
@@ -237,18 +254,7 @@ pub fn scan_breaking_changes(
 
     // Patterns for public symbol removal across languages.
     // These are heuristic — not all removed lines match, but high-signal ones do.
-    let removal_patterns: &[&str] = &[
-        // Rust: pub fn/struct/enum/mod
-        r"(?m)^(?:pub\s+)?(?:fn|struct|enum|trait|mod|type|const|static)\s+(\w+)",
-        // TypeScript/JS: export function/const/class
-        r"(?m)^export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+(\w+)",
-        // Go: func and type declarations
-        r"(?m)^(?:func|type|var|const)\s+(\w+)",
-        // Python: def and class
-        r"(?m)^(?:async\s+)?(?:def|class)\s+(\w+)",
-    ];
-
-    let compiled: Vec<regex::Regex> = removal_patterns
+    let compiled: Vec<regex::Regex> = SYMBOL_DECLARATION_PATTERNS
         .iter()
         .filter_map(|p| regex::Regex::new(p).ok())
         .collect();
@@ -360,17 +366,12 @@ fn collect_removed_lines(chunks: &[FileChunk]) -> HashSet<(String, u32)> {
 
 /// Names of symbol definitions appearing on added lines across the whole diff.
 ///
-/// Same regex set as the removal scan, applied to `+` lines — the post-image
-/// of the change. Diff-global (all chunks), so a definition moved between
-/// files is still recognized as continuing to exist.
+/// Same regex set as the removal scan (see [`SYMBOL_DECLARATION_PATTERNS`]),
+/// applied to `+` lines — the post-image of the change. Diff-global (all
+/// chunks), so a definition moved between files is still recognized as
+/// continuing to exist.
 fn collect_added_definitions(chunks: &[FileChunk]) -> HashSet<String> {
-    let patterns: &[&str] = &[
-        r"(?m)^(?:pub\s+)?(?:fn|struct|enum|trait|mod|type|const|static)\s+(\w+)",
-        r"(?m)^export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+(\w+)",
-        r"(?m)^(?:func|type|var|const)\s+(\w+)",
-        r"(?m)^(?:async\s+)?(?:def|class)\s+(\w+)",
-    ];
-    let compiled: Vec<regex::Regex> = patterns
+    let compiled: Vec<regex::Regex> = SYMBOL_DECLARATION_PATTERNS
         .iter()
         .filter_map(|p| regex::Regex::new(p).ok())
         .collect();
@@ -776,6 +777,84 @@ mod tests {
             "a definition moved between files still exists post-change, got: {:?}",
             findings
         );
+    }
+
+    #[test]
+    fn added_definitions_capture_visibility_qualified_rust_items() {
+        // #817: `pub(crate)` & friends were invisible to the post-image, so
+        // the not-a-removal guard below never saw them.
+        let chunks = vec![chunk_lines(
+            "src/lib.rs",
+            &[
+                ("+", "pub(crate) fn cached_of() {}"),
+                ("+", "pub(crate) struct Cache {}"),
+                ("+", "pub(super) fn helper() {}"),
+                ("+", "pub(self) fn local() {}"),
+                ("+", "pub(in crate::session) fn scoped() {}"),
+                ("+", "pub fn public_one() {}"),
+                ("+", "fn private_one() {}"),
+                ("+", "export const keptTs = 1;"),
+                ("+", "func keptGo() {}"),
+                ("+", "def kept_py():"),
+            ],
+        )];
+        let names = collect_added_definitions(&chunks);
+        for expected in [
+            "cached_of",
+            "Cache",
+            "helper",
+            "local",
+            "scoped",
+            "public_one",
+            "private_one",
+            "keptTs",
+            "keptGo",
+            "kept_py",
+        ] {
+            assert!(names.contains(expected), "missing `{expected}`: {names:?}");
+        }
+    }
+
+    #[test]
+    fn visibility_only_change_is_not_a_removal() {
+        // The repro of #817 (tole #1475): `fn cached_of` becomes
+        // `pub(crate) fn cached_of`, callers untouched. The symbol still
+        // exists post-change, so the stale-index guard must keep quiet.
+        let bridge = index_with_callers(
+            "cached_of",
+            &[("caller_a", "src/a.rs", 5), ("caller_b", "src/b.rs", 9)],
+        );
+        let chunks = vec![chunk_lines(
+            "crates/cli/src/session/usage.rs",
+            &[
+                ("-", "fn cached_of(usage: &Usage) -> f64 {"),
+                ("+", "pub(crate) fn cached_of(usage: &Usage) -> f64 {"),
+            ],
+        )];
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        assert!(
+            findings.is_empty(),
+            "visibility-only drift must not be reported as removal, got: {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn genuine_removal_of_pub_crate_item_still_fires() {
+        // The extended qualifier must not hide true removals either: a
+        // `pub(crate) fn` deleted without a re-definition stays breaking.
+        let bridge = index_with_callers("internal_api", &[("caller_x", "src/app.rs", 7)]);
+        let chunks = vec![chunk_lines(
+            "src/lib.rs",
+            &[("-", "pub(crate) fn internal_api() {}")],
+        )];
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        assert_eq!(
+            findings.len(),
+            1,
+            "a true removal of a pub(crate) item must still be reported"
+        );
+        assert!(findings[0].title.contains("internal_api"));
     }
 
     #[test]
