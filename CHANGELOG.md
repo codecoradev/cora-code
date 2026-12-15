@@ -5,6 +5,12 @@ All notable changes to cora-code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`cora scan` runs its LLM batches in parallel (#846).** The existing `review.chunk_concurrency` knob (1–4, default 1) now also caps how many scan batches are in flight at once, so one knob speeds up both commands (values outside 1–4 stay rejected at config load, and an unvalidated programmatic config is clamped). Batches are dispatched in bounded waves while the merge of findings and tokens happens in batch order on the main task, so results are identical to a sequential scan; the per-request transport retry (#831) applies per batch, and one failed batch never cancels its in-flight siblings — with `--continue-on-batch-error` the scan still keeps the siblings' findings, without it the run aborts as before. At the default `1` the scan is exactly the old sequential loop, progress lines included. Above it, each completed batch prints `Reviewed (batch N/M)` next to the usual `Reviewing (batch N/M)…` lines, and a 61-batch self-scan drops from ~45 minutes sequential toward ~45/concurrency minutes (provider rate limits permitting).
+
 ## [0.22.0] - 2026-12-14
 
 ### Added

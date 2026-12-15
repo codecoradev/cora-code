@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use tracing::debug;
 
-use crate::config::schema::Config;
+use crate::config::schema::{Config, MAX_CHUNK_CONCURRENCY, MIN_CHUNK_CONCURRENCY};
 use crate::engine::ReviewIssue;
 use crate::engine::finalize::{self, HistoryEntry, ShapeOptions};
 use crate::engine::judge::{
@@ -312,7 +312,21 @@ struct BatchRun {
     tokens: Option<TokenUsage>,
 }
 
-/// Ask `judge` about every batch. A batch that fails is skipped with a warning
+/// How many scan batches may run at the same time (#846): the review
+/// concurrency knob, clamped to `MIN_CHUNK_CONCURRENCY`..=`MAX_CHUNK_CONCURRENCY`.
+/// Clamped, not validated, because a programmatically-built config never runs
+/// `Config::validate`; a `0` would dispatch empty waves and never finish.
+fn batch_concurrency(config: &Config) -> usize {
+    config
+        .review
+        .chunk_concurrency
+        .clamp(MIN_CHUNK_CONCURRENCY, MAX_CHUNK_CONCURRENCY)
+}
+
+/// Ask `judge` about every batch. Up to [`batch_concurrency`] batches (#846)
+/// run at the same time. The per-request transport retry (#831) applies
+/// inside each batch's own call, and one batch's failure never cancels its
+/// in-flight siblings. A batch that fails is skipped with a warning
 /// (`continue_on_error`) or aborts the scan. Every batch's answer passes
 /// [`admit`] first: it is untrusted (#644).
 async fn judge_batches<J: ScanJudge>(
@@ -323,74 +337,118 @@ async fn judge_batches<J: ScanJudge>(
     brain_context: Option<&str>,
     continue_on_error: bool,
 ) -> Result<BatchRun> {
+    let parallel = batch_concurrency(config);
+    let total = batches.len();
     let mut all_issues = Vec::new();
     let mut total_tokens: Option<TokenUsage> = None;
     let mut skipped_batches: Vec<(usize, Vec<String>, String)> = Vec::new();
 
-    for (batch_idx, batch) in batches.iter().enumerate() {
-        let files_content = format_batch_for_prompt(batch);
-        let batch_label = if batches.len() > 1 {
-            format!(" (batch {}/{})", batch_idx + 1, batches.len())
-        } else {
-            String::new()
-        };
+    // Bounded waves, like the chunked review path (#811): at most `parallel`
+    // LLM calls in flight, while every merge happens here on the main task
+    // after a whole wave has completed, in wave (batch) order. A run's output
+    // therefore depends only on the per-batch results, never on how their
+    // calls interleaved — and with the default `1` each wave is a single
+    // batch, which is exactly the sequential loop this replaced, progress
+    // lines included.
+    let mut wave_start = 0usize;
+    while wave_start < total {
+        let wave = &batches[wave_start..(wave_start + parallel).min(total)];
 
-        eprintln!("  Reviewing{batch_label}…");
+        for i in wave_start..wave_start + wave.len() {
+            let batch_label = if total > 1 {
+                format!(" (batch {}/{})", i + 1, total)
+            } else {
+                String::new()
+            };
+            eprintln!("  Reviewing{batch_label}…");
+        }
 
-        match judge
-            .judge_batch(config, &files_content, focus, brain_context)
-            .await
-        {
-            Ok(ScanBatch { issues, tokens }) => {
-                // Only files of this batch, bounded text, no deterministic markers.
-                let batch_paths: Vec<String> = batch.iter().map(|f| f.path.clone()).collect();
-                all_issues.extend(admit(issues, &batch_paths, &Source::Files(batch)));
-                total_tokens = match (total_tokens, tokens) {
-                    (Some(mut acc), Some(t)) => {
-                        acc.input_tokens += t.input_tokens;
-                        acc.output_tokens += t.output_tokens;
-                        acc.estimated_cost_usd += t.estimated_cost_usd;
-                        Some(acc)
-                    }
-                    (None, Some(t)) => Some(t),
-                    (acc, None) => acc,
-                };
+        // The batch reviews of one wave run concurrently; their results are
+        // handled below in batch order, not completion order, so the merge
+        // stays deterministic. Prompts are formatted here on the main task,
+        // before the calls go out.
+        let outcomes = futures_util::future::join_all(wave.iter().map(|batch| {
+            let files_content = format_batch_for_prompt(batch);
+            async move {
+                judge
+                    .judge_batch(config, &files_content, focus, brain_context)
+                    .await
             }
-            Err(err) => {
-                let file_list: Vec<String> = batch.iter().map(|f| f.path.clone()).collect();
-                let err_string = err.to_string();
+        }))
+        .await;
 
-                // Always log the failure at warn level so it shows even without --verbose.
-                tracing::warn!(
-                    batch = batch_idx + 1,
-                    total_batches = batches.len(),
-                    files = ?file_list,
-                    error = %err_string,
-                    "batch scan failed"
-                );
+        for (offset, outcome) in outcomes.into_iter().enumerate() {
+            let batch = &wave[offset];
+            let batch_idx = wave_start + offset;
 
-                if !continue_on_error {
+            match outcome {
+                Ok(ScanBatch { issues, tokens }) => {
+                    // The `Reviewing` lines already mark where a sequential
+                    // run is; the completion line only earns its place when
+                    // batches finish out of order.
+                    if parallel > 1 {
+                        eprintln!(
+                            "  {} (batch {}/{})",
+                            "Reviewed".green(),
+                            batch_idx + 1,
+                            total
+                        );
+                    }
+                    // Only files of this batch, bounded text, no deterministic markers.
+                    let batch_paths: Vec<String> = batch.iter().map(|f| f.path.clone()).collect();
+                    all_issues.extend(admit(issues, &batch_paths, &Source::Files(batch)));
+                    total_tokens = match (total_tokens, tokens) {
+                        (Some(mut acc), Some(t)) => {
+                            acc.input_tokens += t.input_tokens;
+                            acc.output_tokens += t.output_tokens;
+                            acc.estimated_cost_usd += t.estimated_cost_usd;
+                            Some(acc)
+                        }
+                        (None, Some(t)) => Some(t),
+                        (acc, None) => acc,
+                    };
+                }
+                Err(err) => {
+                    let file_list: Vec<String> = batch.iter().map(|f| f.path.clone()).collect();
+                    let err_string = err.to_string();
+
+                    // Always log the failure at warn level so it shows even without --verbose.
+                    tracing::warn!(
+                        batch = batch_idx + 1,
+                        total_batches = batches.len(),
+                        files = ?file_list,
+                        error = %err_string,
+                        "batch scan failed"
+                    );
+
+                    if !continue_on_error {
+                        eprintln!(
+                            "  {} batch {}/{}: {}",
+                            "failed".red().bold(),
+                            batch_idx + 1,
+                            batches.len(),
+                            err_string
+                        );
+                        // The wave's siblings already ran (join_all waits for
+                        // all of them); their findings are discarded with the
+                        // aborted scan.
+                        return Err(err.into());
+                    }
+
                     eprintln!(
-                        "  {} batch {}/{}: {}",
-                        "failed".red().bold(),
+                        "  {} batch {}/{} — skipping ({} files): {}",
+                        "warn".yellow().bold(),
                         batch_idx + 1,
                         batches.len(),
+                        file_list.len(),
                         err_string
                     );
-                    return Err(err.into());
+                    skipped_batches.push((batch_idx + 1, file_list, err_string));
                 }
-
-                eprintln!(
-                    "  {} batch {}/{} — skipping ({} files): {}",
-                    "warn".yellow().bold(),
-                    batch_idx + 1,
-                    batches.len(),
-                    file_list.len(),
-                    err_string
-                );
-                skipped_batches.push((batch_idx + 1, file_list, err_string));
             }
         }
+
+        wave_start += wave.len();
     }
 
     if !skipped_batches.is_empty() {
@@ -731,5 +789,231 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(code, 2);
+    }
+
+    // ─── #846: scan batches run up to `review.chunk_concurrency` at a time ───
+
+    /// The path of a batch's first file, as `format_batch_for_prompt` writes
+    /// it (`=== path ===`). The mocks key their findings and sleeps on it.
+    fn first_file(files_content: &str) -> String {
+        files_content
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("=== "))
+            .and_then(|line| line.strip_suffix(" ==="))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn files_of(issues: &[ReviewIssue]) -> Vec<&str> {
+        issues.iter().map(|i| i.file.as_str()).collect()
+    }
+
+    /// Like [`judged`], but attached to `file` so `admit` keeps the finding.
+    fn judged_in(file: &str) -> ReviewIssue {
+        ReviewIssue::new(
+            file,
+            Some(1),
+            crate::engine::Severity::Major,
+            "judge finding",
+        )
+        .with_type("bug")
+        .with_body("body")
+    }
+
+    fn three_batches() -> Vec<Vec<FileEntry>> {
+        vec![
+            vec![entry("a.rs", "fn a() {}\n"), entry("b.rs", "fn b() {}\n")],
+            vec![entry("c.rs", "fn c() {}\n")],
+            vec![entry("e.rs", "fn e() {}\n")],
+        ]
+    }
+
+    /// Mock judge returning one finding per batch — the batch's first file,
+    /// so `admit` keeps it — after a per-file sleep (a: 150ms, c: 20ms,
+    /// e: 60ms, else 10ms). The sleeps make a concurrent wave complete out of
+    /// batch order. Records call order, completion order and peak in-flight.
+    struct MockScanJudge {
+        started: std::sync::Mutex<Vec<String>>,
+        completed: std::sync::Mutex<Vec<String>>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockScanJudge {
+        fn new() -> Self {
+            Self {
+                started: std::sync::Mutex::new(Vec::new()),
+                completed: std::sync::Mutex::new(Vec::new()),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Gaps wide enough that timer jitter cannot invert the order.
+        fn delay_for(file: &str) -> std::time::Duration {
+            match file {
+                "a.rs" => std::time::Duration::from_millis(150),
+                "c.rs" => std::time::Duration::from_millis(20),
+                "e.rs" => std::time::Duration::from_millis(60),
+                _ => std::time::Duration::from_millis(10),
+            }
+        }
+
+        fn peak(&self) -> usize {
+            self.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn started_files(&self) -> Vec<String> {
+            self.started.lock().unwrap().clone()
+        }
+
+        fn completed_files(&self) -> Vec<String> {
+            self.completed.lock().unwrap().clone()
+        }
+    }
+
+    impl ScanJudge for MockScanJudge {
+        async fn judge_batch(
+            &self,
+            _config: &Config,
+            files_content: &str,
+            _focus: &[String],
+            _brain_context: Option<&str>,
+        ) -> std::result::Result<ScanBatch, crate::error::CoraError> {
+            let file = first_file(files_content);
+            self.started.lock().unwrap().push(file.clone());
+            let now = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.max_in_flight
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Self::delay_for(&file)).await;
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            self.completed.lock().unwrap().push(file.clone());
+            Ok(ScanBatch {
+                issues: vec![judged_in(&file)],
+                tokens: None,
+            })
+        }
+    }
+
+    /// Mock judge that fails one batch — the one containing `fail_on` —
+    /// immediately, while every other batch sleeps first: a cancelled sibling
+    /// would produce no finding.
+    struct FailingScanJudge {
+        fail_on: &'static str,
+    }
+
+    impl ScanJudge for FailingScanJudge {
+        async fn judge_batch(
+            &self,
+            _config: &Config,
+            files_content: &str,
+            _focus: &[String],
+            _brain_context: Option<&str>,
+        ) -> std::result::Result<ScanBatch, crate::error::CoraError> {
+            if files_content.contains(self.fail_on) {
+                return Err(crate::error::CoraError::LlmParse("bad json".to_string()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let file = first_file(files_content);
+            Ok(ScanBatch {
+                issues: vec![judged_in(&file)],
+                tokens: None,
+            })
+        }
+    }
+
+    #[test]
+    fn batch_concurrency_clamps_to_1_to_4() {
+        assert_eq!(batch_concurrency(&Config::default()), 1);
+        for (raw, want) in [(0, 1), (1, 1), (3, 3), (4, 4), (9, 4), (100, 4)] {
+            let mut config = Config::default();
+            config.review.chunk_concurrency = raw;
+            assert_eq!(batch_concurrency(&config), want, "raw {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrency_one_is_the_sequential_loop() {
+        let judge = MockScanJudge::new();
+        let mut config = Config::default();
+        config.review.chunk_concurrency = 1;
+        let run = judge_batches(&judge, &config, &three_batches(), &[], None, true)
+            .await
+            .unwrap();
+        // Findings and per-batch calls appear in batch order, one batch at a
+        // time — exactly today's sequential behaviour.
+        assert_eq!(files_of(&run.issues), vec!["a.rs", "c.rs", "e.rs"]);
+        assert_eq!(judge.started_files(), vec!["a.rs", "c.rs", "e.rs"]);
+        assert_eq!(judge.completed_files(), vec!["a.rs", "c.rs", "e.rs"]);
+        assert_eq!(judge.peak(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrency_two_runs_two_waves() {
+        let judge = MockScanJudge::new();
+        let mut config = Config::default();
+        config.review.chunk_concurrency = 2;
+        let run = judge_batches(&judge, &config, &three_batches(), &[], None, true)
+            .await
+            .unwrap();
+        assert_eq!(files_of(&run.issues), vec!["a.rs", "c.rs", "e.rs"]);
+        // Wave 1 starts a and c together, wave 2 starts e alone.
+        assert_eq!(judge.started_files(), vec!["a.rs", "c.rs", "e.rs"]);
+        assert_eq!(judge.peak(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrency_four_merges_in_batch_order() {
+        let judge = MockScanJudge::new();
+        let mut config = Config::default();
+        config.review.chunk_concurrency = 4;
+        let run = judge_batches(&judge, &config, &three_batches(), &[], None, true)
+            .await
+            .unwrap();
+        // One wave: all three batches run at once and complete c, e, a —
+        // yet the findings merge in batch order.
+        assert_eq!(judge.peak(), 3);
+        assert_eq!(judge.completed_files(), vec!["c.rs", "e.rs", "a.rs"]);
+        assert_eq!(files_of(&run.issues), vec!["a.rs", "c.rs", "e.rs"]);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_does_not_cancel_concurrent_siblings() {
+        let judge = FailingScanJudge { fail_on: "c.rs" };
+        let mut config = Config::default();
+        config.review.chunk_concurrency = 4;
+        // All four batches are one wave; the second fails instantly while the
+        // others are still sleeping.
+        let batches = vec![
+            vec![entry("a.rs", "fn a() {}\n")],
+            vec![entry("c.rs", "fn c() {}\n")],
+            vec![entry("e.rs", "fn e() {}\n")],
+            vec![entry("g.rs", "fn g() {}\n")],
+        ];
+        let run = judge_batches(&judge, &config, &batches, &[], None, true)
+            .await
+            .unwrap();
+        // The failing batch is skipped; the siblings of its wave are not
+        // cancelled and their findings survive, in batch order.
+        assert_eq!(files_of(&run.issues), vec!["a.rs", "e.rs", "g.rs"]);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_aborts_a_concurrent_run() {
+        let judge = FailingScanJudge { fail_on: "c.rs" };
+        let mut config = Config::default();
+        config.review.chunk_concurrency = 4;
+        let batches = vec![
+            vec![entry("a.rs", "fn a() {}\n")],
+            vec![entry("c.rs", "fn c() {}\n")],
+            vec![entry("e.rs", "fn e() {}\n")],
+        ];
+        let err = judge_batches(&judge, &config, &batches, &[], None, false).await;
+        assert!(err.is_err());
     }
 }

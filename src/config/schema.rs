@@ -256,6 +256,7 @@ pub struct ReviewConfig {
     /// How many chunks of a large diff are reviewed at the same time (#811).
     /// `1` (the default) reviews them one after another; at most 4 run in
     /// parallel. Findings, summaries and exit codes are identical either way.
+    /// The same knob caps how many `cora scan` LLM batches run at once (#846).
     pub chunk_concurrency: usize,
     /// Damp test and fixture files in chunk assembly (#829): when a large diff
     /// is split, files under `tests/`, `**/fixtures/**`, `*_test.*` and the
