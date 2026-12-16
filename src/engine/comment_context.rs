@@ -117,10 +117,17 @@ fn ast_comment_only_lines(file: &ScanFile<'_>) -> Option<HashSet<u32>> {
 }
 
 /// Every comment node of `node` and its descendants, as byte spans.
+///
+/// Comment nodes are NOT descended into: some grammars nest comment nodes
+/// inside comment nodes (tree-sitter-rust models doc comments as
+/// `line_comment` with a `doc_comment` child), and nested spans break the
+/// disjoint-sorted assumption the skip lookup relies on — the outer span
+/// already covers everything inside it.
 #[cfg(feature = "tree-sitter")]
 fn collect_comment_spans(node: tree_sitter::Node<'_>, spans: &mut Vec<(usize, usize)>) {
     if node.kind().contains("comment") {
         spans.push((node.start_byte(), node.end_byte()));
+        return;
     }
     let mut child = 0;
     while let Some(c) = node.child(child) {
@@ -461,6 +468,28 @@ mod tests {
         ] {
             assert!(!is_secret_or_injection_rule(id), "{id}");
         }
+    }
+
+    // (h) Doc comments (`///`, `//!`) are comments too. Some grammars nest
+    // comment nodes inside comment nodes (tree-sitter-rust: `doc_comment`
+    // child of `line_comment`); nested spans used to violate the
+    // disjoint-sorted assumption in the skip lookup, so a doc-comment line
+    // after another doc comment could fall out of the skip set.
+    #[test]
+    fn rust_doc_comments_are_skipped() {
+        let e = entry(
+            "src/lib.rs",
+            &format!(
+                "/// Example: {P}\n//! Module note: {P}\nfn main() {{}}\n",
+                P = PASSWORD
+            ),
+        );
+        let flagged: Vec<u32> = rule_ids(&e)
+            .into_iter()
+            .filter(|(id, _)| id == "sec-hardcoded-secret")
+            .map(|(_, line)| line)
+            .collect();
+        assert!(flagged.is_empty(), "{flagged:?}");
     }
 
     // (g) Diff-mode fence state: a ``` opener sitting in an UNCHANGED context
