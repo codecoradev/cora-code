@@ -1,6 +1,7 @@
 pub mod bundling;
 pub mod cache;
 pub mod chunker;
+pub mod comment_context;
 pub mod comment_sanitizer;
 pub mod commit_gate;
 pub mod content_search;
