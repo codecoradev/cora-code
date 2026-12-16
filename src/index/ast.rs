@@ -130,15 +130,33 @@ fn signature_for_node(node: &tree_sitter::Node, source: &str) -> String {
     if start_row >= lines.len() {
         return String::new();
     }
-    let first = &lines[start_row][start_col..];
+    let first = byte_slice(lines[start_row], start_col, lines[start_row].len());
     if start_row == end_row {
-        first[..std::cmp::min(end_col, first.len())].to_string()
+        byte_slice(lines[start_row], start_col, end_col).to_string()
     } else if end_row < lines.len() {
-        let last = &lines[end_row][..std::cmp::min(end_col, lines[end_row].len())];
+        let last = byte_slice(lines[end_row], 0, end_col);
         format!("{first}\n...\n{last}")
     } else {
         first.to_string()
     }
+}
+
+/// Slice a line by tree-sitter's byte columns, clamped to UTF-8 char
+/// boundaries. Tree-sitter positions are byte offsets, and a `&str` can only
+/// be sliced at char boundaries — slicing a line that carries multi-byte
+/// characters (CJK text, superscripts, emoji) with the raw offsets used to
+/// panic the extractor mid-character (#862).
+fn byte_slice(line: &str, start_col: usize, end_col: usize) -> &str {
+    let bytes = line.len();
+    let mut start = start_col.min(bytes);
+    let mut end = end_col.min(bytes);
+    while start > 0 && !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end > start && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[start..end]
 }
 
 /// Find the first child node matching one of the given kinds.
@@ -2685,6 +2703,20 @@ fn extract_scala(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_survives_multibyte_lines() {
+        // #862: tree-sitter columns are BYTE offsets; slicing a symbol-bearing
+        // line that contains multi-byte characters used to panic the
+        // extractor mid-character ("not a char boundary; it is inside '会'").
+        let code = "def 会議(アイテム):\n    x = \"文字列\"\n    return x\n";
+        let (nodes, _edges) = extract(code, "py", "cjk.py");
+        assert!(
+            nodes.iter().any(|n| n.name == "会議"),
+            "CJK function must survive extraction: {:?}",
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn test_get_language_supported() {
