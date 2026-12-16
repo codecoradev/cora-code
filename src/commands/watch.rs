@@ -473,6 +473,14 @@ mod tests {
         use crate::index::session::{ConfigSource, IndexSession};
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
+        // #861: IndexSession resolves the project root by walking UP from
+        // `root`; with a bare TempDir that walk can land on the host itself
+        // (TMPDIR under a marker-bearing sandbox root) and index the whole
+        // machine, hanging the test. A .git inside the sandbox makes the
+        // sandbox its own project root, so the walk stops deterministically
+        // and never reaches the host's real ancestors. (The dir is empty, so
+        // snapshots and index counts are unaffected.)
+        fs::create_dir_all(root.join(".git")).unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
         fs::write(root.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
