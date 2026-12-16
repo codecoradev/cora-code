@@ -1,11 +1,11 @@
 //! Comment & Markdown context for the deterministic secret/injection scanners (#845).
 //!
-//! Secret and injection rules match textual shapes (`password = "..."`,
-//! `eval(request...)`, SQL keyword + concatenation). Those shapes appear
-//! verbatim in comments and documentation prose — a Go example in a Rust
-//! comment or a TOML sample in Markdown text is not a vulnerability, yet it
-//! used to be flagged (`sec-hardcoded-secret` on `// Go password := "..."`,
-//! on CHANGELOG prose, on TOML examples in docs).
+//! Secret and injection rules match textual shapes — credential-looking
+//! assignments, eval-of-request, SQL keyword plus string concatenation. Those
+//! shapes appear verbatim in comments and documentation prose: a Go example
+//! in a Rust comment or a TOML sample in Markdown text is not a
+//! vulnerability, yet the rules used to flag exactly those lines — in source
+//! comments, in CHANGELOG prose, in TOML samples in docs.
 //!
 //! Before the secret/injection rules run, [`secret_skip_lines`] computes the
 //! lines they must skip in one file:
