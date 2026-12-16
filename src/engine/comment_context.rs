@@ -52,7 +52,7 @@ pub fn is_secret_or_injection_rule(rule_id: &str) -> bool {
 /// in code files, prose lines in Markdown files.
 pub fn secret_skip_lines(file: &ScanFile<'_>) -> HashSet<u32> {
     if is_markdown(file.path) {
-        return markdown_prose_lines(&file.lines);
+        return markdown_prose_lines(&file.lines, &file.context_lines);
     }
     #[cfg(feature = "tree-sitter")]
     if let Some(skip) = ast_comment_only_lines(file) {
@@ -228,8 +228,18 @@ fn comment_tokens(
 /// Prose lines of a Markdown file: everything outside fenced code blocks
 /// that also carries no inline code span. Fenced code and inline spans
 /// (`` ` ``) stay scannable — inline examples are meaningful (#845).
-fn markdown_prose_lines(lines: &[(u32, &str)]) -> HashSet<u32> {
-    let outside = crate::engine::markdown::lines_outside_code_blocks(lines);
+fn markdown_prose_lines(lines: &[(u32, &str)], context: &[(u32, &str)]) -> HashSet<u32> {
+    // Fence state must be tracked over everything visible in the file —
+    // targets AND diff context — otherwise a fenced block whose ``` opener
+    // is an unchanged context line looks like prose to the added body lines
+    // (review finding on #845; the pre-#845 fence tracker read context
+    // lines for the same reason). Merged and sorted so fence state follows
+    // the true file order, including across non-contiguous hunks. Context
+    // lines only contribute state; the returned skip set is still restricted
+    // to target lines.
+    let mut visible: Vec<(u32, &str)> = lines.iter().chain(context.iter()).copied().collect();
+    visible.sort_by_key(|(line_no, _)| *line_no);
+    let outside = crate::engine::markdown::lines_outside_code_blocks(&visible);
     lines
         .iter()
         .filter(|(line_no, text)| outside.contains(line_no) && !text.contains('`'))
@@ -450,5 +460,68 @@ mod tests {
         ] {
             assert!(!is_secret_or_injection_rule(id), "{id}");
         }
+    }
+
+    // (g) Diff-mode fence state: a ``` opener sitting in an UNCHANGED context
+    // line still opens the block, so an added fenced body is code, not prose.
+    // Regression for the review finding on this file: fence tracking over
+    // added lines alone classified the added body of an existing fenced
+    // block as prose and skipped real secrets in it.
+    #[test]
+    fn diff_fence_opener_in_context_line_keeps_added_body_scannable() {
+        let diff = format!(
+            r#"diff --git a/docs/notes.md b/docs/notes.md
+--- a/docs/notes.md
++++ b/docs/notes.md
+@@ -10,2 +10,3 @@
+ ```yaml
++{P}
+ ```
+"#,
+            P = PASSWORD
+        );
+        let chunks = crate::engine::diff_parser::parse_diff(&diff);
+        let files = crate::engine::scan_input::from_chunks(&chunks);
+        let cfg = crate::engine::rules::types::RulesConfig::default();
+        let flagged: Vec<u32> = crate::engine::rules::run_rules_in(&files, &cfg)
+            .into_iter()
+            .filter(|f| f.rule_id == "sec-hardcoded-secret")
+            .map(|f| f.line)
+            .collect();
+        // The added fenced body (new line 11) is flagged; without context
+        // tracking it would be misread as prose and skipped.
+        assert_eq!(flagged, vec![11], "{flagged:?}");
+    }
+
+    // Fence state also survives across non-contiguous hunks: the opener is
+    // context in the first hunk, nothing closes it before the second hunk,
+    // and the added body sits in the second hunk inside the still-open
+    // fence. Fence tracking that restarts per hunk would misclassify it.
+    #[test]
+    fn diff_fence_state_survives_noncontiguous_hunks() {
+        let diff = format!(
+            r#"diff --git a/docs/notes.md b/docs/notes.md
+--- a/docs/notes.md
++++ b/docs/notes.md
+@@ -10,1 +10,2 @@
+ ```yaml
++some new intro line
+@@ -30,2 +32,3 @@
+ plain prose line
++{P}
+ ```
+"#,
+            P = PASSWORD
+        );
+        let chunks = crate::engine::diff_parser::parse_diff(&diff);
+        let files = crate::engine::scan_input::from_chunks(&chunks);
+        let cfg = crate::engine::rules::types::RulesConfig::default();
+        let flagged: Vec<u32> = crate::engine::rules::run_rules_in(&files, &cfg)
+            .into_iter()
+            .filter(|f| f.rule_id == "sec-hardcoded-secret")
+            .map(|f| f.line)
+            .collect();
+        // New line 33 sits inside the still-open yaml fence → flagged.
+        assert_eq!(flagged, vec![33], "{flagged:?}");
     }
 }
