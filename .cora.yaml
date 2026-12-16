@@ -1,0 +1,15 @@
+# cora-code reviews itself with its own rules — this file is the
+# dogfooded example (#847). Every key here is documented in
+# docs/configuration.md.
+review:
+  # Split this 69K-LOC repo's large diffs into 4 parallel chunks (#811).
+  chunk_concurrency: 4
+  # Markdown prose trips the secret/injection regexes on its own history
+  # (CHANGELOG entries, configuration examples). Until #845 ships, keep
+  # them out of the reviewed diff; the code directories stay fully in.
+  exclude:
+    - "CHANGELOG.md"
+    - "docs/**"
+rules_engine:
+  # Show every deterministic finding; nothing hides behind the cap.
+  max_findings: null
