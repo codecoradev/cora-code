@@ -70,6 +70,11 @@ review:
   fail_on_incomplete: true   # exit 1 when part of the diff was not reviewed
   chunk_concurrency: 1       # LLM calls in flight at a time (1-4); review chunks and scan batches (#846)
 
+# This repository ships its own `.cora.yaml` as the dogfooded example
+# (#847): `chunk_concurrency: 4` for the large-diff parallelism, the
+# markdown prose that trips the secret/injection regexes excluded from
+# review, and unlimited deterministic findings.
+
 focus: security, performance, bugs
 
 hook:

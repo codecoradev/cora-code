@@ -1132,8 +1132,9 @@ mod tests {
 
     #[test]
     fn capped_deterministic_findings_are_reported_not_silently_hidden() {
-        // 60 Info-level TODO findings, default cap 50: prepare lists all, finalize
-        // says 10 are hidden.
+        // This test pins the BUILT-IN default cap (50). Project-config
+        // discovery is off during tests (see load_project_config), so the
+        // repo's own dogfood .cora.yaml (max_findings: null) cannot leak in.
         let mut diff = String::from(concat!(
             "diff --git a/lib.rs b/lib.rs\n",
             "new file mode 100644\n",
