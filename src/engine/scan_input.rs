@@ -29,6 +29,13 @@ pub struct ScanFile<'a> {
     pub language: &'a str,
     /// `(line number, text)`. Diff lines without a number carry `0`.
     pub lines: Vec<(u32, &'a str)>,
+    /// Diff-view context lines: part of the file around the scan targets
+    /// but never flagged themselves (empty for whole-file views). Markdown
+    /// fence tracking reads these so an unchanged ``` opener sitting in a
+    /// context line still opens the block — fence state inferred from
+    /// added lines alone misclassifies the added body as prose (review
+    /// finding on #845: fenced secrets missed in diff scans).
+    pub context_lines: Vec<(u32, &'a str)>,
     /// The whole file is test code (by path: `tests/`, `*_test.*`, ...).
     pub test_path: bool,
     /// Lines inside inline test code (Rust `#[cfg(test)]` modules, `#[test]`
@@ -89,6 +96,13 @@ impl<'a> ScanFile<'a> {
             .filter(|l| l.line_type == DiffLineType::Add)
             .map(|l| (l.new_line_no.unwrap_or(0), l.content.as_str()))
             .collect();
+        let context_lines = chunk
+            .chunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.line_type == DiffLineType::Context)
+            .filter_map(|l| l.new_line_no.map(|n| (n, l.content.as_str())))
+            .collect();
         let path = chunk
             .new_path
             .as_deref()
@@ -98,6 +112,7 @@ impl<'a> ScanFile<'a> {
             path,
             language: chunk.language.as_str(),
             lines,
+            context_lines,
             test_path: test_context::is_test_path(path),
             test_lines: Self::chunk_test_lines(chunk),
         }
@@ -122,6 +137,8 @@ impl<'a> ScanFile<'a> {
             path,
             language: chunk.language.as_str(),
             lines,
+            // Everything is already a target line here; no separate context.
+            context_lines: Vec::new(),
             test_path: test_context::is_test_path(path),
             test_lines: Self::chunk_test_lines(chunk),
         }
@@ -149,6 +166,8 @@ impl<'a> ScanFile<'a> {
             path: entry.path.as_str(),
             language,
             lines,
+            // Whole-file view: every line is already a target.
+            context_lines: Vec::new(),
             test_path: test_context::is_test_path(&entry.path),
             test_lines,
         }

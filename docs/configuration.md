@@ -420,6 +420,8 @@ The check looks for a secret-named key (`password`, `secret`, `token`, `api_key`
 - **Not flagged:** env reads and other expressions (`process.env.X`, `os.getenv("X")`), identifiers and member accesses, `${VAR}` / `$VAR` interpolation, empty strings, UI bindings, placeholders such as `%s` / `$1` / `{{ x }}`.
 - **Known limit:** an unquoted YAML value made only of letters (`password: correcthorsebattery`) is not flagged. It cannot be told apart from a reference to another key (`secret: kubernetes`, `token: optional`) without flooding Kubernetes/Compose files with false positives. Quote the value, or give it a digit or symbol, and it is detected. Use `cora-ignore: <rule>` (see below) for a finding you accept.
 
+Comment-only lines are never flagged: secret and injection rules skip them before matching (from AST comment spans where a parser exists, otherwise a leading-token heuristic over `//`, `#`, `--`, `/* */`, `<!-- -->`). In Markdown files, plain prose never matches; fenced code blocks and inline code spans do. String literals keep matching.
+
 ## Language-Specific Analyzers
 
 cora detects the languages in your diff and injects tailored review guidance:

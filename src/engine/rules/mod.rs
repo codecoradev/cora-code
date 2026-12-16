@@ -143,6 +143,9 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
 
     for file in files {
         let file_path = file.path;
+        // Comment-only lines and Markdown prose are out of scope for the
+        // secret/injection rules (#845); every other rule keeps scanning them.
+        let secret_skip = crate::engine::comment_context::secret_skip_lines(file);
 
         for &(line_no, content) in &file.lines {
             for rule in &all_rules {
@@ -153,6 +156,14 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
 
                 // Check exclude filter
                 if matching::matches_exclude(rule, file_path) {
+                    continue;
+                }
+
+                // Comments and Markdown prose never match secret/injection
+                // rules (#845).
+                if crate::engine::comment_context::is_secret_or_injection_rule(&rule.id)
+                    && secret_skip.contains(&line_no)
+                {
                     continue;
                 }
 

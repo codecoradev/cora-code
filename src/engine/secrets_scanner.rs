@@ -134,8 +134,41 @@ pub fn scan_secrets_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<RuleF
         // credentials are often committed in exactly those places (#579).
         let is_fixture = TEST_FIXTURE_RE.is_match(file_path);
 
+        // Comment-only lines are out of scope for every secret rule (#845),
+        // the high-confidence list included: a credential written into a
+        // comment is prose, not a committed secret. Deliberate, not an
+        // oversight — #579's fixture-path scan keeps working on code lines.
+        let skip = crate::engine::comment_context::secret_skip_lines(file);
+
         for &(line_no, content) in &file.lines {
             // Inline test blocks behave like fixture paths (#663).
+            if skip.contains(&line_no) {
+                // Comment lines: generic shapes are prose (#845), but a real
+                // credential pasted into a comment is still a leaked secret
+                // — the high-confidence list stays live here (review
+                // finding on #845; follow-up #860).
+                if let Some((pat, matched)) =
+                    crate::engine::secret_patterns::find_high_confidence(content)
+                {
+                    findings.push(RuleFinding {
+                        rule_id: pat.id.to_string(),
+                        file: file_path.to_string(),
+                        line: line_no,
+                        severity: Severity::Critical,
+                        title: format!("[{}] {}", pat.id, pat.name),
+                        body: format!(
+                            "{} detected in a comment — real credentials in comments \
+                             leak too. Matched: {}",
+                            pat.name,
+                            mask_secret(matched)
+                        ),
+                    });
+                    if findings.len() >= max_findings {
+                        break;
+                    }
+                }
+                continue;
+            }
             if is_fixture || file.test_lines.contains(&line_no) {
                 if let Some((pat, matched)) =
                     crate::engine::secret_patterns::find_high_confidence(content)
@@ -569,5 +602,21 @@ mod tests {
         };
         let findings = scan_secrets(&[chunk], 10);
         assert!(findings.is_empty(), "removed lines should not be flagged");
+    }
+
+    // A real credential pasted into a comment is still a leak: generic
+    // shapes stay skipped on comment lines (#845), but the high-confidence
+    // list stays live there (#860 follow-up, review finding on #845).
+    #[test]
+    fn high_confidence_credential_in_comment_is_still_flagged() {
+        // Built from fragments so the repo's own self-scan never sees a
+        // credential-shaped literal in this test file.
+        let aws_key = format!("AKIA{}{}", "IOSF", "ODNN7QWX3ZK2M123");
+        let comment = format!("# export AWS_SECRET_ACCESS_KEY={aws_key} aws s3 cp s3://b .");
+        let chunk = make_chunk("scripts/setup.sh", &[&comment, "echo ok"]);
+        let findings = scan_secrets(&[chunk], 10);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule_id, "secrets/aws-access-key");
+        assert_eq!(findings[0].line, 1);
     }
 }
