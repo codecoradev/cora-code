@@ -1245,6 +1245,19 @@ fn handle_query(params: &serde_json::Value) -> ToolResult {
 /// Load project config safely (no API keys exposed).
 pub(super) fn load_project_config() -> anyhow::Result<crate::config::schema::Config> {
     let mut config = crate::config::schema::Config::default();
+
+    // Escape hatch for tests and embedded runs that must see the built-in
+    // defaults regardless of the checkout they execute in (e.g. the
+    // max_findings cap test cannot depend on the repo shipping its own
+    // dogfood .cora.yaml). Not a security knob: provider.base_url from a
+    // discovered project config still goes through the trust gate.
+    if std::env::var("CORA_SKIP_PROJECT_CONFIG")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return Ok(config);
+    }
+
     let cwd = std::env::current_dir()?;
 
     if let Some((_, cora)) = crate::config::loader::find_cora_file(&cwd)? {
