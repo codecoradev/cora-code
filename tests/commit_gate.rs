@@ -273,10 +273,20 @@ fn reinstalling_the_hook_upgrades_it_instead_of_wrapping_it_again() {
         !after.contains("cora review --staged --format compact\n#"),
         "old body is gone"
     );
+    // The v1 hook is still the state that preceded the managed section: it is
+    // backed up (never wrapped into the file) and uninstall hands it back —
+    // mirroring hook_install::install_over_an_old_template_hook_leaves_one_script.
+    let backup = r.path().join(".git/hooks/pre-commit.pre-cora.bak");
+    assert!(backup.is_file(), "the v1 hook is backed up for uninstall");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), v1);
+    let out = r.cora(&["hook", "uninstall"]).output().unwrap();
     assert!(
-        !r.path().join(".git/hooks/pre-commit.pre-cora.bak").exists(),
-        "no wrapping backup"
+        out.status.success(),
+        "uninstall failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), v1);
+    assert!(!backup.exists(), "the backup is consumed by the restore");
 }
 
 /// Drive `cora mcp` over stdio: initialize, then one tools/call. Returns the
