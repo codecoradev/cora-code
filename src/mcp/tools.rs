@@ -1246,14 +1246,16 @@ fn handle_query(params: &serde_json::Value) -> ToolResult {
 pub(super) fn load_project_config() -> anyhow::Result<crate::config::schema::Config> {
     let mut config = crate::config::schema::Config::default();
 
-    // Escape hatch for tests and embedded runs that must see the built-in
-    // defaults regardless of the checkout they execute in (e.g. the
-    // max_findings cap test cannot depend on the repo shipping its own
-    // dogfood .cora.yaml). Not a security knob: provider.base_url from a
-    // discovered project config still goes through the trust gate.
-    if std::env::var("CORA_SKIP_PROJECT_CONFIG")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
+    // Tests are hermetic by construction: discovery only couples a test to
+    // whatever repo it happens to run in (this repository ships its own
+    // dogfood .cora.yaml, which once broke the max_findings cap test), and
+    // mutating env to opt out is unsound with concurrent env readers in
+    // parallel tests. A compile-time constant needs no synchronization.
+    // The env var below stays as the escape hatch for embedded runs.
+    if cfg!(test)
+        || std::env::var("CORA_SKIP_PROJECT_CONFIG")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
     {
         return Ok(config);
     }

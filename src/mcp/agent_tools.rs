@@ -1132,50 +1132,36 @@ mod tests {
 
     #[test]
     fn capped_deterministic_findings_are_reported_not_silently_hidden() {
-        // This test pins the BUILT-IN default cap (50). The repo it runs in
-        // may ship its own dogfood .cora.yaml (this repository does, with
-        // max_findings: null), so project-config discovery is suspended for
-        // the duration of the test. Env mutation is serialized against the
-        // other agent_tools tests that touch project config.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: serialized by ENV_LOCK; no other test thread reads this
-        // variable while it is set (edition 2024 marks env mutation unsafe).
-        unsafe { std::env::set_var("CORA_SKIP_PROJECT_CONFIG", "1") };
-        let result = std::panic::catch_unwind(|| {
-            let mut diff = String::from(concat!(
-                "diff --git a/lib.rs b/lib.rs\n",
-                "new file mode 100644\n",
-                "--- /dev/null\n",
-                "+++ b/lib.rs\n",
-                "@@ -0,0 +1,60 @@\n",
-            ));
-            for n in 0..60 {
-                diff.push_str(&format!("+// TODO item {n}\n"));
-            }
-            let prep = as_json(&review_prepare(&json!({ "diff": diff })));
-            assert_eq!(prep["deterministic_findings_total"], 60);
-            assert!(
-                prep["deterministic_findings_note"]
-                    .as_str()
-                    .unwrap()
-                    .contains("not_shown")
-            );
-            let out = as_json(&review_finalize(&json!({ "diff": diff, "issues": [] })));
-            assert_eq!(out["total_issues"], 50);
-            assert_eq!(out["not_shown"], 10);
-            assert!(
-                out["not_shown_note"]
-                    .as_str()
-                    .unwrap()
-                    .contains("max_findings")
-            );
-        });
-        // SAFETY: see above — serialized by ENV_LOCK, nobody reads it after.
-        unsafe { std::env::remove_var("CORA_SKIP_PROJECT_CONFIG") };
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
+        // This test pins the BUILT-IN default cap (50). Project-config
+        // discovery is off during tests (see load_project_config), so the
+        // repo's own dogfood .cora.yaml (max_findings: null) cannot leak in.
+        let mut diff = String::from(concat!(
+            "diff --git a/lib.rs b/lib.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/lib.rs\n",
+            "@@ -0,0 +1,60 @@\n",
+        ));
+        for n in 0..60 {
+            diff.push_str(&format!("+// TODO item {n}\n"));
         }
+        let prep = as_json(&review_prepare(&json!({ "diff": diff })));
+        assert_eq!(prep["deterministic_findings_total"], 60);
+        assert!(
+            prep["deterministic_findings_note"]
+                .as_str()
+                .unwrap()
+                .contains("not_shown")
+        );
+        let out = as_json(&review_finalize(&json!({ "diff": diff, "issues": [] })));
+        assert_eq!(out["total_issues"], 50);
+        assert_eq!(out["not_shown"], 10);
+        assert!(
+            out["not_shown_note"]
+                .as_str()
+                .unwrap()
+                .contains("max_findings")
+        );
     }
 
     // ─── #686: selection inputs, ordering, planning data ───
