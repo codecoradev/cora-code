@@ -131,6 +131,7 @@ fn collect_comment_spans(node: tree_sitter::Node<'_>, spans: &mut Vec<(usize, us
 
 /// `true` when `lines` is the complete file: numbered 1..=n without gaps
 /// (the whole-file view). Diff views (added lines only) fail this check.
+#[cfg(feature = "tree-sitter")]
 fn full_file_lines(lines: &[(u32, &str)]) -> bool {
     lines
         .iter()
