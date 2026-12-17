@@ -42,7 +42,7 @@ Pick **one** install method — mixing channels can leave stale binaries on your
 | **`cargo install cora-code`** | You already have a Rust toolchain; builds from source (no bundled model) |
 | **Pre-built binaries** | Manual download from [Releases](https://github.com/codecoradev/cora-code/releases) |
 
-> Pin a version: `curl -fsSL https://raw.githubusercontent.com/codecoradev/cora-code/main/install.sh | CORA_VERSION=v0.22.0 sh`. The installer verifies the SHA-256 checksum (and the Sigstore signature when `cosign` is installed).
+> Pin a version: `curl -fsSL https://raw.githubusercontent.com/codecoradev/cora-code/main/install.sh | CORA_VERSION=v0.22.1 sh`. The installer verifies the SHA-256 checksum (and the Sigstore signature when `cosign` is installed).
 >
 > **AI agents and CI:** install the release binary, do not build it from source: only the release binary contains the model and works offline.
 
