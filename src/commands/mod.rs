@@ -1,6 +1,7 @@
 pub mod agent_config;
 pub mod agents;
 pub mod auth;
+pub mod cli;
 pub mod commit_cmd;
 pub mod completion;
 pub mod config_cmd;
