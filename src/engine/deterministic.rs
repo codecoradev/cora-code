@@ -65,7 +65,16 @@ fn scan_files_for<'a>(
 }
 
 /// Run every deterministic check on a parsed diff.
-pub fn run(chunks: &[FileChunk], config: &Config, bridge: &IndexBridge) -> DeterministicReport {
+///
+/// `full` is the whole-diff context when `chunks` is a chunk of a larger
+/// diff (see [`index_scanner::FullDiffScanContext`]) — `None` when `chunks`
+/// is already the whole change (#867).
+pub fn run(
+    chunks: &[FileChunk],
+    config: &Config,
+    bridge: &IndexBridge,
+    full: Option<&index_scanner::FullDiffScanContext>,
+) -> DeterministicReport {
     // Scanners run uncapped: `rules_engine.max_findings` is enforced by
     // `postprocess` AFTER suppression, so suppressed findings never consume
     // slots and truncation can be reported (#624).
@@ -92,7 +101,7 @@ pub fn run(chunks: &[FileChunk], config: &Config, bridge: &IndexBridge) -> Deter
         security: security_scanner::scan_security_in(&files, max),
         index_unused: index_scanner::scan_unused_imports(bridge, chunks, max, &skip),
         index_dead: dead.findings,
-        index_breaking: index_scanner::scan_breaking_changes(bridge, chunks, max, &skip),
+        index_breaking: index_scanner::scan_breaking_changes(bridge, chunks, max, &skip, full),
         claims: comment_sanitizer::flag_claims(chunks),
         suppressed_generated_dead: dead.suppressed_generated,
     }
@@ -254,7 +263,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn runs_every_family_without_an_llm() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge());
+        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
 
         assert!(!report.secrets.is_empty(), "secrets scanner");
         assert!(!report.security.is_empty(), "security scanner");
@@ -301,7 +310,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn context_is_ordered_and_optional() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge());
+        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
 
         let ctx = report.context(Some("STATIC")).expect("context");
         assert!(ctx.starts_with("STATIC\n\n"));
@@ -332,6 +341,7 @@ diff --git a/src/api.js b/src/api.js
             &parse_diff(""),
             &Config::default(),
             &IndexBridge::unavailable(),
+            None,
         );
         assert!(empty.is_empty());
         assert_eq!(empty.context(None), None);
@@ -344,7 +354,12 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn no_index_degrades_to_pattern_scanners_only() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &IndexBridge::unavailable());
+        let report = run(
+            &chunks,
+            &Config::default(),
+            &IndexBridge::unavailable(),
+            None,
+        );
         assert!(!report.secrets.is_empty());
         assert!(report.index_unused.is_empty());
         assert!(report.index_dead.is_empty());
@@ -356,7 +371,7 @@ diff --git a/src/api.js b/src/api.js
         let chunks = parse_diff(DIFF);
         let mut config = Config::default();
         config.ignore.files.push("src/**".to_string());
-        let report = run(&chunks, &config, &fixture_bridge());
+        let report = run(&chunks, &config, &fixture_bridge(), None);
         assert!(report.index_unused.is_empty());
         assert!(report.index_dead.is_empty());
         assert!(report.index_breaking.is_empty());
@@ -367,7 +382,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn merge_into_keeps_issues_first_and_skips_covered_locations() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge());
+        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
         let total = report.len();
         let first = report.secrets[0].clone();
         let llm = vec![ReviewIssue::new(

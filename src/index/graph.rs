@@ -97,6 +97,41 @@ pub fn find_callers(
     find_callers_opts(conn, project_id, symbol_name, limit, false)
 }
 
+/// True when the index carries a definition of `symbol_name` in one of
+/// `candidate_files`, except `excluded_file`. Used by the chunked review flow:
+/// the surviving definition must sit in a file the WHOLE diff touches (a
+/// move's destination always is), so a same-named symbol in an untouched file
+/// (`Bar::new` while `Foo::new` is removed) does not mask a genuine removal
+/// (#867).
+pub fn symbol_defined_in(
+    conn: &Connection,
+    project_id: i64,
+    symbol_name: &str,
+    excluded_file: &str,
+    candidate_files: &std::collections::HashSet<String>,
+) -> anyhow::Result<bool> {
+    if candidate_files.is_empty() {
+        return Ok(false);
+    }
+    let placeholders: Vec<String> = candidate_files.iter().map(|_| "?".to_string()).collect();
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM symbols \
+         WHERE project_id = ?1 AND name = ?2 AND file IS NOT ?3 AND file IN ({}))",
+        placeholders.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(project_id),
+        Box::new(symbol_name.to_string()),
+        Box::new(excluded_file.to_string()),
+    ];
+    for f in candidate_files {
+        params.push(Box::new(f.clone()));
+    }
+    let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    Ok(stmt.query_row(refs.as_slice(), |row| row.get::<_, i64>(0))? == 1)
+}
+
 /// `find_callers` with `strict`: leave out ambiguous edges (no known
 /// qualifier) for a type-qualified query.
 pub fn find_callers_opts(

@@ -246,7 +246,7 @@ pub fn review_prepare(params: &Value) -> ToolResult {
     // Same as `cora review`: the index is brought up to date first, so the
     // agent's prompt carries code intelligence and the code model is used (#765).
     let bridge = IndexBridge::open_cwd_refreshed(&config, true);
-    let packet = review::prepare(&config, diff, None, &bridge);
+    let packet = review::prepare(&config, diff, None, &bridge, None);
     // Show what `review_finalize` will report: the same post-processing
     // (`ignore.rules`, inline `cora-ignore` markers, the findings cap) runs here,
     // so the agent does not act on a finding the project already silenced (#697).
@@ -292,7 +292,7 @@ pub fn review_finalize(params: &Value) -> ToolResult {
 
     let bridge = IndexBridge::open_cwd();
     // Finalize only needs the deterministic half; no prompts, no clippy.
-    let packet = review::prepare_deterministic(&config, diff, &bridge);
+    let packet = review::prepare_deterministic(&config, diff, &bridge, None);
     let suppressed_generated_dead = packet.deterministic.suppressed_generated_dead;
     // Count what validation drops (admit is idempotent; review_with applies it
     // again), so the agent is told instead of silently losing findings.
@@ -1153,7 +1153,7 @@ mod tests {
         let chunks = crate::engine::diff_parser::parse_diff(DIFF);
         let mut config = crate::config::schema::Config::default();
         let det = |c: &crate::config::schema::Config| {
-            let packet = review::prepare_deterministic(c, DIFF, &IndexBridge::unavailable());
+            let packet = review::prepare_deterministic(c, DIFF, &IndexBridge::unavailable(), None);
             visible_deterministic(packet.deterministic, &chunks, c)
         };
         let before = det(&config).issues;
