@@ -1,6 +1,6 @@
 [package]
 name = "cora-code"
-version = "0.22.0"
+version = "0.22.1"
 edition = "2024"
 description = "CLI-first AI code review — BYOK, diff/scan/branch, pre-commit hooks"
 license = "Apache-2.0"
@@ -124,6 +124,7 @@ tree-sitter = [
 assert_cmd = "2"
 predicates = "3"
 tokio-test = "0.4"
+criterion = "0.5"
 
 [lints.clippy]
 # rusqlite 0.41 needs Rust 1.89, which turns on let-chains (stable since 1.88) and
@@ -141,3 +142,7 @@ panic = "abort"
 [[bin]]
 name = "cora"
 path = "src/main.rs"
+
+[[bench]]
+name = "scan_bench"
+harness = false

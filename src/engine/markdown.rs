@@ -30,9 +30,25 @@ pub fn is_markdown(path: &str) -> bool {
 /// Fence state is tracked across all hunks in the chunk in document order. This
 /// is exact when a code block lives within contiguous lines and a best-effort
 /// approximation when a fence spans non-contiguous hunks.
+/// The fence character a line opens or closes: ` ``` ` → `` ` ``, `~~~` →
+/// `~`, anything else → `None`. Indented fences count (the marker may sit
+/// after leading whitespace).
+fn fence_marker(text: &str) -> Option<char> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("```") {
+        Some('`')
+    } else if trimmed.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
 pub fn lines_inside_code_blocks(chunk: &FileChunk) -> HashSet<u32> {
     let mut inside = HashSet::new();
-    let mut in_fence = false;
+    // A fence is closed only by a marker with the same character (CommonMark):
+    // a `~~~` line inside a ``` block is content, not a closer.
+    let mut open_fence: Option<char> = None;
 
     for hunk in &chunk.chunks {
         for line in &hunk.lines {
@@ -42,14 +58,19 @@ pub fn lines_inside_code_blocks(chunk: &FileChunk) -> HashSet<u32> {
                 continue;
             }
 
-            let trimmed = line.content.trim_start();
-            let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-            if is_fence {
-                in_fence = !in_fence;
-                continue;
-            }
+            let is_marker = match (open_fence, fence_marker(&line.content)) {
+                (None, Some(c)) => {
+                    open_fence = Some(c);
+                    true
+                }
+                (Some(c), Some(mark)) if mark == c => {
+                    open_fence = None;
+                    true
+                }
+                _ => false,
+            };
 
-            if in_fence {
+            if !is_marker && open_fence.is_some() {
                 if let Some(ln) = line.new_line_no {
                     if ln > 0 {
                         inside.insert(ln);
@@ -60,6 +81,30 @@ pub fn lines_inside_code_blocks(chunk: &FileChunk) -> HashSet<u32> {
     }
 
     inside
+}
+
+/// Compute the set of line numbers that sit **outside** fenced code blocks
+/// for a plain `(line number, text)` file view (`cora scan`, the comment
+/// context in `comment_context.rs`). Same fence rules as
+/// [`lines_inside_code_blocks`]: a fence opens with ` ``` ` or `~~~` after
+/// optional indentation and closes only with a marker of the same character.
+/// Fence marker lines toggle state and are only outside while no fence is
+/// open; they never carry scannable code.
+pub fn lines_outside_code_blocks(lines: &[(u32, &str)]) -> HashSet<u32> {
+    let mut outside = HashSet::new();
+    let mut open_fence: Option<char> = None;
+    for &(line_no, text) in lines {
+        let marker = fence_marker(text);
+        match (open_fence, marker) {
+            (None, Some(c)) => open_fence = Some(c),
+            (Some(c), Some(mark)) if mark == c => open_fence = None,
+            _ => {}
+        }
+        if open_fence.is_none() {
+            outside.insert(line_no);
+        }
+    }
+    outside
 }
 
 #[cfg(test)]
@@ -138,6 +183,56 @@ mod tests {
         );
         let inside = lines_inside_code_blocks(&c);
         assert!(inside.contains(&2));
+    }
+
+    #[test]
+    fn lines_outside_view_matches_fence_state() {
+        let lines: Vec<(u32, &str)> = vec![
+            (1, "Intro"),
+            (2, "  ```bash"),
+            (3, "SELECT 1;"),
+            (4, "```"),
+            (5, "with `span`"),
+        ];
+        let outside = lines_outside_code_blocks(&lines);
+        assert!(outside.contains(&1));
+        assert!(outside.contains(&4)); // closing marker
+        assert!(outside.contains(&5));
+        assert!(!outside.contains(&2)); // opening marker
+        assert!(!outside.contains(&3)); // fenced body
+    }
+
+    #[test]
+    fn fence_closes_only_on_the_same_character() {
+        // A `~~~` line inside a ``` fence is content (CommonMark), not a
+        // closer — before #845's review this toggled the state and left the
+        // rest of the file misclassified.
+        let lines: Vec<(u32, &str)> = vec![
+            (1, "```text"),
+            (2, "~~~ a tilde line is content"),
+            (3, "code"),
+            (4, "```"),
+            (5, "after"),
+        ];
+        let outside = lines_outside_code_blocks(&lines);
+        assert_eq!(outside, HashSet::from([4, 5]));
+
+        let c = chunk(
+            "doc.md",
+            &[
+                (DiffLineType::Add, "```bash", 1),
+                (DiffLineType::Add, "~~~", 2),
+                (DiffLineType::Add, "still code", 3),
+                (DiffLineType::Add, "```", 4),
+                (DiffLineType::Add, "prose", 5),
+            ],
+        );
+        let inside = lines_inside_code_blocks(&c);
+        assert!(inside.contains(&2));
+        assert!(inside.contains(&3));
+        assert!(!inside.contains(&1));
+        assert!(!inside.contains(&4));
+        assert!(!inside.contains(&5));
     }
 
     #[test]

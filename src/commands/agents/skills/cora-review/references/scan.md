@@ -9,6 +9,6 @@ Set up ignores first (see "Before the first review: ignore" in SKILL.md): a scan
 3. Call `cora.scan_finalize` once with all your findings as `issues` and the batch indexes you actually judged as `batches_judged` (for example `[0, 1, 2]`).
 4. Show the user the result.
 
-If you judged fewer batches than `total_batches`, the result says `coverage: "partial"` and `should_block` is null: do not report that as a clean scan. Large projects: scan a subtree with `include`, or only what changed with a `changed_since` revision, instead of skipping batches silently.
+If you judged fewer batches than `total_batches`, the result says `coverage: "partial"` and `should_block` is null: do not report that as a clean scan: judge the remaining batches or run the scan again for them. With `scan.block_on_partial: true` in the project config a partial scan blocks (`should_block: true`) instead. Dead-code findings in generated files are suppressed by default (`suppressed_generated_dead` counts them; `scan.keep_generated: true` shows them). Large projects: scan a subtree with `include`, or only what changed with a `changed_since` revision, instead of skipping batches silently.
 
 Without an agent: `cora scan --no-llm` runs the deterministic pass only.

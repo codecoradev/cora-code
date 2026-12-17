@@ -1245,6 +1245,21 @@ fn handle_query(params: &serde_json::Value) -> ToolResult {
 /// Load project config safely (no API keys exposed).
 pub(super) fn load_project_config() -> anyhow::Result<crate::config::schema::Config> {
     let mut config = crate::config::schema::Config::default();
+
+    // Tests are hermetic by construction: discovery only couples a test to
+    // whatever repo it happens to run in (this repository ships its own
+    // dogfood .cora.yaml, which once broke the max_findings cap test), and
+    // mutating env to opt out is unsound with concurrent env readers in
+    // parallel tests. A compile-time constant needs no synchronization.
+    // The env var below stays as the escape hatch for embedded runs.
+    if cfg!(test)
+        || std::env::var("CORA_SKIP_PROJECT_CONFIG")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    {
+        return Ok(config);
+    }
+
     let cwd = std::env::current_dir()?;
 
     if let Some((_, cora)) = crate::config::loader::find_cora_file(&cwd)? {
