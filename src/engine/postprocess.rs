@@ -701,7 +701,7 @@ mod tests {
             &tmp.path().join("none.db"),
             tmp.path(),
         );
-        let det = crate::engine::deterministic::run(&chunks, &cfg, &bridge);
+        let det = crate::engine::deterministic::run(&chunks, &cfg, &bridge, None);
         (det.merge_into(vec![]), chunks)
     }
 

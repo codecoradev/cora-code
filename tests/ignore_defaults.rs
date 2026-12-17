@@ -16,7 +16,14 @@ fn leak() -> String {
 
 /// Run `git` in `p` and panic on failure.
 fn git_in(p: &Path, args: &[&str]) {
-    let ok = Command::new("git")
+    let mut c = Command::new("git");
+    // A host may point `init.templateDir` at a git template whose pre-commit
+    // hook reviews these tests' commits and denies the secret-bearing ones —
+    // keep the sandboxes template-free.
+    if args.first() == Some(&"init") {
+        c.args(["-c", "init.templateDir=/nonexistent/cora-test-sandbox"]);
+    }
+    let ok = c
         .args(args)
         .current_dir(p)
         .env("GIT_AUTHOR_NAME", "t")

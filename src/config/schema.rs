@@ -31,6 +31,14 @@ pub struct Config {
     pub scan_system_prompt_override: Option<String>,
     /// Optional custom system prompt file path for scan.
     pub scan_system_prompt_file: Option<String>,
+    /// `scan.keep_generated`: keep dead-code findings in generated files
+    /// (default `false` = they are suppressed, #856).
+    pub scan_keep_generated: bool,
+    /// `scan.block_on_partial`: an agent-judged scan with partial coverage
+    /// blocks instead of returning `should_block: null` (default `false`, #856).
+    /// Read by `scan_should_block` in `mcp/agent_tools.rs`, which computes
+    /// `scan_finalize`'s `should_block` verdict.
+    pub scan_block_on_partial: bool,
     /// LLM temperature for deterministic output.
     pub temperature: f32,
     /// Max tokens for LLM responses.
@@ -256,6 +264,7 @@ pub struct ReviewConfig {
     /// How many chunks of a large diff are reviewed at the same time (#811).
     /// `1` (the default) reviews them one after another; at most 4 run in
     /// parallel. Findings, summaries and exit codes are identical either way.
+    /// The same knob caps how many `cora scan` LLM batches run at once (#846).
     pub chunk_concurrency: usize,
     /// Damp test and fixture files in chunk assembly (#829): when a large diff
     /// is split, files under `tests/`, `**/fixtures/**`, `*_test.*` and the
@@ -340,6 +349,8 @@ impl Default for Config {
             sanitize_comments: false,
             scan_system_prompt_override: None,
             scan_system_prompt_file: None,
+            scan_keep_generated: false,
+            scan_block_on_partial: false,
             temperature: 0.0,
             max_tokens: 8192, // #536: reasoning models need headroom above chain-of-thought
             max_tokens_param: "auto".to_string(),
@@ -845,6 +856,14 @@ pub struct ScanSection {
     pub system_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt_file: Option<String>,
+    /// Keep dead-code findings in generated files (`.g.dart`, `GENERATED CODE`
+    /// headers, ...). Default `false`: they are suppressed and counted (#856).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_generated: Option<bool>,
+    /// Make an agent-judged scan with partial coverage block instead of
+    /// reporting `should_block: null`. Default `false` (#856).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_on_partial: Option<bool>,
 }
 
 /// LLM-specific configuration section (temperature, `max_tokens`, timeout, `cache_ttl`).
@@ -1082,6 +1101,12 @@ impl CoraFile {
             }
             if let Some(v) = &s.system_prompt_file {
                 config.scan_system_prompt_file = Some(v.clone());
+            }
+            if let Some(v) = s.keep_generated {
+                config.scan_keep_generated = v;
+            }
+            if let Some(v) = s.block_on_partial {
+                config.scan_block_on_partial = v;
             }
         }
         if let Some(llm) = &self.llm {
@@ -1918,6 +1943,8 @@ scan:
             scan: Some(ScanSection {
                 system_prompt: Some("Performance only.".to_string()),
                 system_prompt_file: None,
+                keep_generated: None,
+                block_on_partial: None,
             }),
             ..Default::default()
         };
@@ -1926,6 +1953,38 @@ scan:
             cfg.scan_system_prompt_override.as_deref(),
             Some("Performance only.")
         );
+    }
+
+    // ─── #856: scan.keep_generated / scan.block_on_partial ───
+
+    #[test]
+    fn scan_generated_defaults_are_off() {
+        let cfg = Config::default();
+        assert!(!cfg.scan_keep_generated, "suppression is on by default");
+        assert!(
+            !cfg.scan_block_on_partial,
+            "partial coverage stays null by default"
+        );
+    }
+
+    #[test]
+    fn parse_and_merge_scan_generated_knobs() {
+        let yaml = "scan:\n  keep_generated: true\n  block_on_partial: true\n";
+        let cora = CoraFile::from_str(yaml).unwrap();
+        let scan = cora.scan.as_ref().unwrap();
+        assert_eq!(
+            (scan.keep_generated, scan.block_on_partial),
+            (Some(true), Some(true))
+        );
+        let mut cfg = Config::default();
+        cora.merge_into(&mut cfg).unwrap();
+        assert!(cfg.scan_keep_generated && cfg.scan_block_on_partial);
+    }
+
+    #[test]
+    fn scan_section_defaults_keep_the_knobs_unset() {
+        let scan: ScanSection = serde_yaml_ng::from_str("system_prompt: x\n").unwrap();
+        assert!(scan.keep_generated.is_none() && scan.block_on_partial.is_none());
     }
 
     // ─── Full .cora.yaml with review and scan sections ───

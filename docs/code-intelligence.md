@@ -355,3 +355,7 @@ The database uses automatic migrations. Current schema version: **v7**.
 | v5 | Added `reviews`, `findings`, `finding_events` tables for review history and findings tracking |
 | v6 | Added index config hash column for fingerprint invalidation on config changes; rebuilt FTS5 with `file` column for camelCase search |
 | v7 | Added `embed_fingerprint TEXT` column to `symbols` for incremental per-symbol embedding |
+
+## Benchmarks
+
+`cargo bench` runs the criterion benchmarks for the index hot paths (rule engine, secret and security scan, AST/graph extraction) in `benches/scan_bench.rs`; add `-- --quick` for a short run.

@@ -7,6 +7,10 @@
 pub mod arch;
 #[cfg(feature = "tree-sitter")]
 mod ast;
+/// Comment-node spans for the scanners (`engine::comment_context`): the only
+/// ast items used outside the index.
+#[cfg(feature = "tree-sitter")]
+pub use ast::{get_language, parse};
 pub mod brain;
 mod dead_filters;
 mod edge;
@@ -1008,12 +1012,17 @@ impl Wallet {
         // Walk up from `deep` — tempfile dirs are under /tmp which typically has no
         // Cargo.toml/.cora.yaml/.git. If it does find one we just skip this assertion.
         let resolved = resolve_project_root(&deep);
-        // /tmp should not have project markers, but if the test machine has a git
-        // repo at /tmp, we can't guarantee this. Only assert if /tmp is clean.
-        if !std::path::Path::new("/tmp/.git").exists()
-            && !std::path::Path::new("/tmp/Cargo.toml").exists()
-            && !std::path::Path::new("/tmp/.cora.yaml").exists()
-        {
+        // #861: TMPDIR is not always a clean /tmp — agent sandboxes and dev
+        // machines put it under directories that ARE project roots (e.g. a
+        // package.json at the sandbox root), which the old /tmp-only guard
+        // never saw. Skip when ANY ancestor of the tmp dir carries a marker;
+        // the None path stays asserted on clean machines.
+        const MARKERS: &[&str] = &[".cora.yaml", "Cargo.toml", "package.json", ".git"];
+        let polluted = tmp
+            .path()
+            .ancestors()
+            .any(|dir| MARKERS.iter().any(|m| dir.join(m).exists()));
+        if !polluted {
             assert!(
                 resolved.is_none(),
                 "should not find project root in empty tmp dir, got {resolved:?}"

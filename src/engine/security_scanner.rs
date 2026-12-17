@@ -184,6 +184,10 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
 
     for file in files {
         let path = file.path;
+        // Comment-only lines and Markdown prose are skipped by the
+        // secret/injection rules (#845); the other families keep scanning
+        // them, so this is a per-rule decision below.
+        let skip = crate::engine::comment_context::secret_skip_lines(file);
 
         // Skip the noisy general rules for test/spec/fixture/mock/example files
         // and for documentation (security patterns are designed for source code,
@@ -214,7 +218,7 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
             // pattern (injection, eval, weak crypto, ...) still applies, so
             // wrapping code in a test-looking block does not hide it (#663).
             let in_test_block = file.test_lines.contains(&line_no);
-            if in_test_block {
+            if in_test_block && !skip.contains(&line_no) {
                 high_confidence_line(path, line_no, content, &mut findings);
                 if findings.len() >= max_findings {
                     findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
@@ -224,6 +228,13 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
 
             for (rule_id, name, regex, severity) in COMPILED_PATTERNS.iter() {
                 if in_test_block && rule_id == "crypto/hardcoded-secret" {
+                    continue;
+                }
+                // Comment-only lines / Markdown prose are out of scope for
+                // the secret & injection families (#845).
+                if skip.contains(&line_no)
+                    && crate::engine::comment_context::is_secret_or_injection_rule(rule_id)
+                {
                     continue;
                 }
                 if regex.is_match(content) {
@@ -277,8 +288,11 @@ fn scan_high_confidence_secrets(
     max_findings: usize,
 ) {
     let path = file.path;
+    // Comment-only lines and Markdown prose are out of scope here too (#845):
+    // the emitted id (`secrets/high-confidence-in-test-or-doc`) is a secret rule.
+    let skip = crate::engine::comment_context::secret_skip_lines(file);
     for &(line_no, content) in &file.lines {
-        if line_no == 0 {
+        if line_no == 0 || skip.contains(&line_no) {
             continue;
         }
         high_confidence_line(path, line_no, content, findings);
@@ -406,12 +420,7 @@ mod tests {
     fn test_and_doc_paths_still_scan_high_confidence_secrets() {
         let key = format!("{}{}", "AKIA", "QWERTYUIOPASDFGH");
         let line = format!("key = {key}");
-        for path in [
-            "tests/x.rs",
-            "src/__tests__/a.ts",
-            "foo.md",
-            "docs/notes.txt",
-        ] {
+        for path in ["tests/x.rs", "src/__tests__/a.ts", "docs/notes.txt"] {
             let chunks = vec![make_chunk(path, &[line.as_str()])];
             let findings = scan_security(&chunks, 10);
             assert_eq!(findings.len(), 1, "{path} should be scanned for secrets");
@@ -420,6 +429,12 @@ mod tests {
                 "secrets/high-confidence-in-test-or-doc"
             );
         }
+        // Markdown prose is out of scope for secret rules (#845); the same
+        // key inside a fenced code block still is.
+        let md_prose = vec![make_chunk("foo.md", &[line.as_str()])];
+        assert!(scan_security(&md_prose, 10).is_empty());
+        let md_fence = vec![make_chunk("foo.md", &["```text", line.as_str(), "```"])];
+        assert_eq!(scan_security(&md_fence, 10).len(), 1);
         let pk = vec![make_chunk(
             "tests/k.rs",
             &["-----BEGIN RSA PRIVATE KEY-----"],
