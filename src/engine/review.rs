@@ -3,6 +3,7 @@ use tracing::{debug, instrument};
 
 use crate::config::schema::Config;
 use crate::engine::index_bridge::IndexBridge;
+use crate::engine::index_scanner;
 use crate::engine::judge::{HttpJudge, Judge, JudgeChoice, NoJudge, Packet, admit};
 use crate::engine::llm;
 use crate::engine::postprocess::{Source, postprocess_report};
@@ -69,6 +70,7 @@ pub async fn review_diff_with_cache(
         config,
         llm_config,
         diff,
+        None,
         stream,
         use_cache,
         quiet,
@@ -86,6 +88,7 @@ pub async fn review_diff_with_judge(
     config: &Config,
     judge: &JudgeChoice,
     diff: &str,
+    full: Option<&index_scanner::FullDiffScanContext>,
     stream: bool,
     use_cache: bool,
     quiet: bool,
@@ -97,6 +100,7 @@ pub async fn review_diff_with_judge(
                 config,
                 llm_config,
                 diff,
+                full,
                 stream,
                 use_cache,
                 quiet,
@@ -111,7 +115,7 @@ pub async fn review_diff_with_judge(
             // No judge: nothing reads the context, so the index is only read, not
             // refreshed (a `--no-llm` run keeps its speed and its findings).
             let index_bridge = crate::engine::index_bridge::IndexBridge::open_cwd();
-            let packet = prepare_deterministic(config, diff, &index_bridge);
+            let packet = prepare_deterministic(config, diff, &index_bridge, full);
             review_with(&NoJudge, config, packet).await
         }
     }
@@ -133,6 +137,7 @@ async fn review_diff_inner(
     config: &Config,
     llm_config: &LLMConfig,
     diff: &str,
+    full: Option<&index_scanner::FullDiffScanContext>,
     stream: bool,
     use_cache: bool,
     quiet: bool,
@@ -155,7 +160,7 @@ async fn review_diff_inner(
     // fresh CI checkout gets code intelligence and the code model is used (#765).
     let index_bridge = crate::engine::index_bridge::IndexBridge::open_cwd_refreshed(config, quiet);
 
-    let packet = prepare(config, diff, memory_context, &index_bridge);
+    let packet = prepare(config, diff, memory_context, &index_bridge, full);
     let judge = HttpJudge {
         llm_config,
         stream,
@@ -198,7 +203,12 @@ pub fn drop_builtin_ignored(config: &Config, diff: &str) -> (String, Vec<String>
     (out.diff, out.excluded)
 }
 
-fn analyze(config: &Config, diff: &str, index_bridge: &IndexBridge) -> Analysis {
+fn analyze(
+    config: &Config,
+    diff: &str,
+    index_bridge: &IndexBridge,
+    full: Option<&index_scanner::FullDiffScanContext>,
+) -> Analysis {
     let (filtered, _) = drop_builtin_ignored(config, diff);
     let diff = filtered.as_str();
     let valid_files = llm::extract_file_paths_from_diff(diff);
@@ -212,7 +222,7 @@ fn analyze(config: &Config, diff: &str, index_bridge: &IndexBridge) -> Analysis 
 
     // All deterministic checks (rules, secrets, security, index scans) on the
     // ORIGINAL diff — no LLM involved.
-    let deterministic = crate::engine::deterministic::run(&chunks, config, index_bridge);
+    let deterministic = crate::engine::deterministic::run(&chunks, config, index_bridge, full);
     if !deterministic.claims.suspicious_claims.is_empty() && !config.sanitize_comments {
         debug!(
             claims = deterministic.claims.suspicious_claims.len(),
@@ -231,8 +241,13 @@ fn analyze(config: &Config, diff: &str, index_bridge: &IndexBridge) -> Analysis 
 /// ([`NoJudge`], and `cora.review_finalize`, which only needs the
 /// deterministic half). Skips static analysis (it can spawn `cargo clippy`),
 /// the context chain and the brain queries.
-pub fn prepare_deterministic(config: &Config, diff: &str, index_bridge: &IndexBridge) -> Packet {
-    let a = analyze(config, diff, index_bridge);
+pub fn prepare_deterministic(
+    config: &Config,
+    diff: &str,
+    index_bridge: &IndexBridge,
+    full: Option<&index_scanner::FullDiffScanContext>,
+) -> Packet {
+    let a = analyze(config, diff, index_bridge, full);
     Packet {
         prompts: llm::ReviewPrompts::default(),
         valid_files: a.valid_files,
@@ -253,6 +268,7 @@ pub fn prepare(
     diff: &str,
     memory_context: Option<&str>,
     index_bridge: &IndexBridge,
+    full: Option<&index_scanner::FullDiffScanContext>,
 ) -> Packet {
     let (filtered, _) = drop_builtin_ignored(config, diff);
     let diff = filtered.as_str();
@@ -261,7 +277,7 @@ pub fn prepare(
         chunks: diff_chunks,
         project_root,
         deterministic,
-    } = analyze(config, diff, index_bridge);
+    } = analyze(config, diff, index_bridge, full);
 
     // Resolve custom system prompt for review
     let system_prompt = resolve_system_prompt(
@@ -904,7 +920,7 @@ new file mode 100644\n\
 +    return a + b\n";
 
     fn packet(diff: &str, config: &Config) -> Packet {
-        prepare(config, diff, None, &IndexBridge::unavailable())
+        prepare(config, diff, None, &IndexBridge::unavailable(), None)
     }
 
     fn judged(file: &str, line: u32, severity: Severity) -> ReviewIssue {
@@ -1085,7 +1101,7 @@ new file mode 100644\n\
     #[test]
     fn prepare_deterministic_builds_no_prompts_but_keeps_the_findings() {
         let config = Config::default();
-        let p = prepare_deterministic(&config, SECRET_DIFF, &IndexBridge::unavailable());
+        let p = prepare_deterministic(&config, SECRET_DIFF, &IndexBridge::unavailable(), None);
         assert!(p.prompts.system.is_empty() && p.prompts.user.is_empty());
         assert_eq!(p.valid_files, vec!["app.py".to_string()]);
         assert!(!p.deterministic.is_empty());
@@ -1106,7 +1122,7 @@ new file mode 100644\n\
             "+password = \"hunter2hunter2\"\n",
         );
         let config = Config::default();
-        let p = prepare_deterministic(&config, diff, &IndexBridge::unavailable());
+        let p = prepare_deterministic(&config, diff, &IndexBridge::unavailable(), None);
         let resp = run(&NoJudge, &config, p).expect("review");
         assert!(
             resp.issues
@@ -1129,7 +1145,7 @@ new file mode 100644\n\
             "+password = \"hunter2hunter2\"\n",
         );
         let config = Config::default();
-        let p = prepare_deterministic(&config, diff, &IndexBridge::unavailable());
+        let p = prepare_deterministic(&config, diff, &IndexBridge::unavailable(), None);
         let resp = run(&NoJudge, &config, p).expect("review");
         assert!(resp.issues.iter().any(|i| i.file == "app.py"));
         assert!(resp.issues.iter().all(|i| i.file != "tests/fixture.py"));

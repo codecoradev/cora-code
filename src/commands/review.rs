@@ -249,6 +249,7 @@ pub async fn execute_review(
         config,
         judge,
         &diff,
+        None,
         opts.stream,
         !opts.no_cache,
         opts.quiet,
@@ -511,6 +512,13 @@ async fn execute_chunked_review(
     } else {
         std::borrow::Cow::Borrowed(diff)
     };
+    // Whole-diff context for the deterministic scanners: each chunk is
+    // scanned in isolation, so the breaking-change scan needs the WHOLE
+    // diff's redefinition post-image and touched files to recognize a
+    // multi-file move whose halves land in different chunks (#867).
+    let whole_diff_chunks = crate::engine::diff_parser::parse_diff(&diff);
+    let full_ctx =
+        crate::engine::index_scanner::FullDiffScanContext::from_chunks(&whole_diff_chunks);
     let chunks = chunker::chunk_diff(&diff, max_size);
 
     if chunks.is_empty() {
@@ -595,6 +603,7 @@ async fn execute_chunked_review(
         // deterministic. Streaming stays sequential: token streams from
         // parallel chunks would interleave into garbled stdout.
         let stream = opts.stream && parallel == 1;
+        let ctx_ref = &full_ctx;
         let reviews = futures_util::future::join_all(wave.iter().map(|(chunk, _)| {
             let chunk_start = std::time::Instant::now();
             async move {
@@ -602,6 +611,7 @@ async fn execute_chunked_review(
                     config,
                     judge,
                     &chunk.diff,
+                    Some(ctx_ref),
                     stream,
                     !opts.no_cache,
                     opts.quiet,

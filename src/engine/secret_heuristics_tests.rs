@@ -25,7 +25,12 @@ fn flagged(ext: &str, line: &str) -> bool {
         "diff --git a/src/app.{ext} b/src/app.{ext}\n--- a/src/app.{ext}\n+++ b/src/app.{ext}\n@@ -0,0 +1 @@\n+{line}\n"
     );
     let chunks = parse_diff(&diff);
-    let report = deterministic::run(&chunks, &Config::default(), &IndexBridge::unavailable());
+    let report = deterministic::run(
+        &chunks,
+        &Config::default(),
+        &IndexBridge::unavailable(),
+        None,
+    );
     let issues = report.merge_into(Vec::new());
     postprocess(issues, &Source::Diff(&chunks), &Config::default())
         .iter()

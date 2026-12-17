@@ -310,6 +310,29 @@ pub fn suppression_note(suppressed_generated: usize) -> Option<String> {
     })
 }
 
+/// Whole-diff context for the CHUNKED review pipeline (#867).
+///
+/// Large diffs are split (`review.max_chunk_chars`) and each chunk is reviewed
+/// — and deterministically scanned — in isolation, so a chunk cannot see a
+/// definition re-added in another chunk. `added_defs` is the redefinition
+/// post-image of the WHOLE diff; `touched_files` are the paths the whole diff
+/// touches (a move's destination is always one of them). Computed once from
+/// the full diff before chunking; `None` flows where the diff is already the
+/// whole change.
+pub struct FullDiffScanContext {
+    pub added_defs: HashSet<String>,
+    pub touched_files: HashSet<String>,
+}
+
+impl FullDiffScanContext {
+    pub fn from_chunks(chunks: &[FileChunk]) -> Self {
+        Self {
+            added_defs: collect_added_definitions(chunks),
+            touched_files: chunks.iter().filter_map(|c| c.new_path.clone()).collect(),
+        }
+    }
+}
+
 /// Scan for potential breaking changes — removed or modified public symbols
 /// that have existing callers in the project.
 ///
@@ -318,12 +341,17 @@ pub fn suppression_note(suppressed_generated: usize) -> Option<String> {
 /// it also visits deleted files (that is where removals live) and does not
 /// de-duplicate files.
 ///
+/// `full` carries the whole-diff context when the caller reviews a CHUNK of a
+/// larger diff (see [`FullDiffScanContext`]); pass `None` when `chunks` is
+/// already the whole change.
+///
 /// Returns `Vec<RuleFinding>` with severity `Major` for each breaking change.
 pub fn scan_breaking_changes(
     bridge: &IndexBridge,
     chunks: &[FileChunk],
     max_findings: usize,
     skip_patterns: &[String],
+    full: Option<&FullDiffScanContext>,
 ) -> Vec<RuleFinding> {
     // Symbol names (re)defined by this very diff — the post-image of the change.
     // A removal candidate whose name still exists post-change is signature
@@ -378,7 +406,45 @@ pub fn scan_breaking_changes(
                         }
 
                         // The diff itself redefines this symbol — not a removal.
+                        // The chunk-local post-image runs first; when the caller
+                        // is reviewing a chunk of a larger diff, the whole-diff
+                        // post-image follows (#867).
                         if added_defs.contains(symbol_name) {
+                            continue;
+                        }
+                        if let Some(ctx) = full {
+                            if ctx.added_defs.contains(symbol_name) {
+                                continue;
+                            }
+                        }
+
+                        // Large diffs are CHUNKED before review
+                        // (review.max_chunk_chars) and each chunk scans
+                        // alone, so a definition re-added in another chunk is
+                        // invisible to both post-images. The index was
+                        // refreshed from the post-change worktree before the
+                        // review: a surviving definition elsewhere in a file
+                        // the whole diff touches means the symbol moved, it
+                        // was not removed. Same-file survivors never count,
+                        // and neither do survivors in files the diff does
+                        // not touch: a same-named symbol elsewhere (e.g.
+                        // `Bar::new` when `Foo::new` is removed) must not
+                        // mask a genuine removal (#867 review). When the
+                        // caller reviews the whole diff (`full` is `None`),
+                        // the touched set comes from `chunks` itself.
+                        let touched_files: std::collections::HashSet<String> = match full {
+                            Some(ctx) => ctx.touched_files.clone(),
+                            None => chunks.iter().filter_map(|c| c.new_path.clone()).collect(),
+                        };
+                        if graph::symbol_defined_in(
+                            conn,
+                            project_id,
+                            symbol_name,
+                            file,
+                            &touched_files,
+                        )
+                        .unwrap_or(false)
+                        {
                             continue;
                         }
 
@@ -678,7 +744,7 @@ mod tests {
     #[test]
     fn scan_breaking_changes_no_index_graceful() {
         let chunks = vec![make_chunk("src/main.rs", "-pub fn important_api() {}")];
-        let findings = scan_breaking_changes(&IndexBridge::unavailable(), &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&IndexBridge::unavailable(), &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "should gracefully return empty without index"
@@ -692,7 +758,7 @@ mod tests {
             "-pub fn important_api() {}\n+pub fn new_api() {}",
         )];
         // No index, so no callers detected — but the pattern should still compile
-        let findings = scan_breaking_changes(&IndexBridge::unavailable(), &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&IndexBridge::unavailable(), &chunks, 10, &[], None);
         assert!(findings.is_empty(), "no index means no caller data");
     }
 
@@ -702,6 +768,34 @@ mod tests {
     /// global index that may be out of date relative to the diff.
     fn index_with_callers(callee: &str, callers: &[(&str, &str, i64)]) -> IndexBridge {
         index_at_root(std::path::Path::new("/fixture/proj"), callee, callers)
+    }
+
+    /// Same, plus a `symbols` row for the callee (the destination definition of
+    /// a moved symbol — what the refreshed post-change index carries).
+    fn index_with_callers_and_def(
+        callee: &str,
+        def_file: &str,
+        callers: &[(&str, &str, i64)],
+    ) -> IndexBridge {
+        let root = std::path::Path::new("/fixture/proj");
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::index::schema::run_migrations(&conn).expect("migrations");
+        let project_id = crate::index::ensure_project(&conn, root).expect("project");
+        for (caller, file, line) in callers {
+            conn.execute(
+                "INSERT INTO call_graph (caller, callee, file, line, project_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![caller, callee, file, line, project_id],
+            )
+            .expect("insert call_graph");
+        }
+        conn.execute(
+            "INSERT INTO symbols (name, kind, file, line, language, project_id) \
+             VALUES (?1, 'function', ?2, 1, 'rust', ?3)",
+            rusqlite::params![callee, def_file, project_id],
+        )
+        .expect("insert symbols row");
+        IndexBridge::from_connection(conn, root).expect("bridge")
     }
 
     /// Same, with the project registered under `root` and the bridge opened from `start`.
@@ -790,7 +884,7 @@ mod tests {
                 ],
             ),
         ];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "the only caller is deleted in the same diff, got: {:?}",
@@ -811,7 +905,7 @@ mod tests {
             ),
             chunk_numbered("src/app.rs", &[("-", "    shared_helper();", Some(20))]),
         ];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert_eq!(findings.len(), 1, "one caller remains: {:?}", findings);
         assert!(
             findings[0].title.contains("breaks 1 caller(s)"),
@@ -839,7 +933,7 @@ mod tests {
             chunk_numbered("src/api.rs", &[("-", "pub fn old_api() {}", Some(9))]),
             gone,
         ];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "the caller file is deleted: {:?}",
@@ -862,7 +956,7 @@ mod tests {
                 ),
             ],
         )];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "signature-only drift must not be reported as removal, got: {:?}",
@@ -877,7 +971,7 @@ mod tests {
             "src/lib.rs",
             &[("-", "pub fn important_api() {}")],
         )];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert_eq!(findings.len(), 1, "a true removal must still be reported");
         assert_eq!(findings[0].rule_id, "index-breaking-change");
         assert_eq!(findings[0].severity, Severity::Major);
@@ -890,7 +984,7 @@ mod tests {
             "src/lib.rs",
             &[("-", "pub fn old_name() {}"), ("+", "pub fn new_name() {}")],
         )];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert_eq!(findings.len(), 1, "rename is still breaking for old_name");
         assert!(findings[0].title.contains("old_name"));
     }
@@ -902,12 +996,90 @@ mod tests {
             chunk_lines("src/old_location.rs", &[("-", "pub fn moved_fn() {}")]),
             chunk_lines("src/new_location.rs", &[("+", "pub fn moved_fn() {}")]),
         ];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "a definition moved between files still exists post-change, got: {:?}",
             findings
         );
+    }
+
+    #[test]
+    fn cross_chunk_move_is_suppressed_by_the_refreshed_index() {
+        // #867: a large diff is chunked before review, so a chunk can carry the
+        // removal WITHOUT the re-added definition. Two layers suppress this:
+        // (a) the whole-diff context's added_defs, (b) the refreshed index
+        // (destination definition, file touched by the whole diff).
+        let bridge = index_with_callers_and_def(
+            "moved_fn",
+            "src/new_location.rs",
+            &[("caller_z", "src/main.rs", 11)],
+        );
+        let other_chunk = vec![chunk_lines(
+            "src/new_location.rs",
+            &[("+", "pub fn moved_fn() {}")],
+        )];
+        let ctx = FullDiffScanContext::from_chunks(&other_chunk);
+        // Only the removal half is visible (the redefinition lives in another
+        // chunk we never see here).
+        let chunks = vec![chunk_lines(
+            "src/old_location.rs",
+            &[("-", "pub fn moved_fn() {}")],
+        )];
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], Some(&ctx));
+        assert!(
+            findings.is_empty(),
+            "a symbol still defined in the refreshed index is a move, not a removal: {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn untouched_file_survivor_does_not_suppress_the_removal() {
+        // #867 review: `Bar::new` surviving in a file the diff never touches
+        // must not mask the genuine removal of `Foo::new` — the moved-symbol
+        // exemption requires the surviving definition to live in a touched file.
+        let bridge = index_with_callers_and_def(
+            "moved_fn",
+            "src/untouched_file.rs",
+            &[("caller_z", "src/main.rs", 11)],
+        );
+        let other_chunk = vec![chunk_lines(
+            "src/some_other_touched_file.rs",
+            &[("+", "pub fn unrelated() {}")],
+        )];
+        let ctx = FullDiffScanContext::from_chunks(&other_chunk);
+        let chunks = vec![chunk_lines(
+            "src/old_location.rs",
+            &[("-", "pub fn moved_fn() {}")],
+        )];
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], Some(&ctx));
+        assert!(
+            !findings.is_empty(),
+            "a survivor in an untouched file must not mask a genuine removal"
+        );
+    }
+
+    #[test]
+    fn same_file_survivor_does_not_suppress_the_removal() {
+        // #867 review: a same-named definition INSIDE the removal file (another
+        // module or impl block) cannot prove the removed item still exists —
+        // the removal must still be reported.
+        let bridge = index_with_callers_and_def(
+            "moved_fn",
+            "src/old_location.rs",
+            &[("caller_z", "src/main.rs", 11)],
+        );
+        let chunks = vec![chunk_lines(
+            "src/old_location.rs",
+            &[("-", "pub fn moved_fn() {}")],
+        )];
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
+        assert!(
+            !findings.is_empty(),
+            "a same-file same-name survivor must not mask a genuine removal"
+        );
+        assert!(findings[0].title.contains("moved_fn"));
     }
 
     #[test]
@@ -942,7 +1114,7 @@ mod tests {
                 ],
             ),
         ];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "a definition re-added indented under a module wrapper is a move, not a removal: {:?}",
@@ -1002,7 +1174,7 @@ mod tests {
                 ("+", "pub(crate) fn cached_of(usage: &Usage) -> f64 {"),
             ],
         )];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert!(
             findings.is_empty(),
             "visibility-only drift must not be reported as removal, got: {:?}",
@@ -1019,7 +1191,7 @@ mod tests {
             "src/lib.rs",
             &[("-", "pub(crate) fn internal_api() {}")],
         )];
-        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[], None);
         assert_eq!(
             findings.len(),
             1,
@@ -1080,7 +1252,7 @@ mod tests {
             "src/lib.rs",
             &[("-", "pub fn important_api() {}")],
         )];
-        let findings = scan_breaking_changes(&from_sub, &chunks, 10, &[]);
+        let findings = scan_breaking_changes(&from_sub, &chunks, 10, &[], None);
         assert_eq!(findings.len(), 1);
     }
 
@@ -1197,10 +1369,10 @@ mod tests {
         let mut deleted = chunk_lines("src/lib.rs", &[("-", "pub fn important_api() {}")]);
         deleted.new_path = None;
         deleted.is_deleted = true;
-        let findings = scan_breaking_changes(&bridge, &[deleted.clone()], 10, &[]);
+        let findings = scan_breaking_changes(&bridge, &[deleted.clone()], 10, &[], None);
         assert_eq!(findings.len(), 1, "removals live in deleted files");
         let skip = vec!["src/**".to_string()];
-        assert!(scan_breaking_changes(&bridge, &[deleted], 10, &skip).is_empty());
+        assert!(scan_breaking_changes(&bridge, &[deleted], 10, &skip, None).is_empty());
     }
 
     #[test]
