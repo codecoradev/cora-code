@@ -16,6 +16,8 @@ mod dead_filters;
 mod edge;
 mod extract;
 pub mod graph;
+#[cfg(feature = "tree-sitter")]
+mod matcher;
 pub mod queries;
 pub mod schema;
 pub mod session;
