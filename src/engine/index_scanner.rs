@@ -469,8 +469,13 @@ fn collect_added_definitions(chunks: &[FileChunk]) -> HashSet<String> {
                 if line.line_type != DiffLineType::Add {
                     continue;
                 }
+                // Match on the trimmed line: a file split commonly wraps moved
+                // code in a `mod x { ... }` / `impl` block, indenting the
+                // re-added definition past the `^` anchor — without trimming,
+                // a pure intra-crate move was reported as a removal (#855).
+                let trimmed = line.content.trim_start();
                 for re in &compiled {
-                    if let Some(caps) = re.captures(&line.content) {
+                    if let Some(caps) = re.captures(trimmed) {
                         names.insert(caps[1].to_string());
                     }
                 }
@@ -901,6 +906,46 @@ mod tests {
         assert!(
             findings.is_empty(),
             "a definition moved between files still exists post-change, got: {:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn cross_file_move_into_a_module_wrapper_is_not_a_removal() {
+        // #855 (tole#1488): a file split commonly wraps the moved code in a
+        // `mod tools { ... }` block, so the re-added definition is INDENTED.
+        // The added-definitions post-image anchored at `^` missed it and the
+        // move was reported as "removing `now` breaks 10 callers".
+        let bridge = index_with_callers(
+            "now",
+            &[
+                ("caller_a", "src/env.rs", 5),
+                ("caller_b", "src/main.rs", 9),
+            ],
+        );
+        let chunks = vec![
+            chunk_lines(
+                "src/delegation/delegate.rs",
+                &[("-", "pub(super) fn now() -> u64 {")],
+            ),
+            chunk_lines(
+                "src/delegation/delegate/queue.rs",
+                &[
+                    ("+", "mod queue {"),
+                    ("+", "    pub(super) fn now() -> u64 {"),
+                    ("+", "        std::time::SystemTime::now()"),
+                    ("+", "            .duration_since(std::time::UNIX_EPOCH)"),
+                    ("+", "            .unwrap()"),
+                    ("+", "            .as_secs()"),
+                    ("+", "    }"),
+                    ("+", "}"),
+                ],
+            ),
+        ];
+        let findings = scan_breaking_changes(&bridge, &chunks, 10, &[]);
+        assert!(
+            findings.is_empty(),
+            "a definition re-added indented under a module wrapper is a move, not a removal: {:?}",
             findings
         );
     }
