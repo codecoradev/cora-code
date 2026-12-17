@@ -5,6 +5,12 @@ All notable changes to cora-code are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`main.rs` and `ast.rs` are split along their two obvious seams (#848).** The clap definitions (`Cli`, `GlobalOptions`, the `Command` enum and every per-subcommand args struct) move to `src/commands/cli.rs`, and the line/declaration-matching helpers (`byte_slice`, `node_text`, `signature_for_node` and friends, plus their regex statics and unit tests) move to `src/index/matcher.rs` — `main.rs` drops from 2,055 to 1,293 lines and `ast.rs` from 3,502 to 3,129, each subsystem keeping a named home with its own tests. Pure structural move, zero behavior change; `SYMBOL_DECLARATION_PATTERNS` stays in the engine subsystem.
+
 ## [0.22.1] - 2026-12-17
 
 ### Added
