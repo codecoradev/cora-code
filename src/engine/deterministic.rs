@@ -37,6 +37,9 @@ pub struct DeterministicReport {
     pub index_breaking: Vec<RuleFinding>,
     /// Unverified-claim flags found in added comments (not findings).
     pub claims: SanitizeReport,
+    /// Dead-code findings dropped because they sit in generated files
+    /// (`scan.keep_generated: false`, #856). 0 when nothing was suppressed.
+    pub suppressed_generated_dead: usize,
 }
 
 /// Exclusion patterns for review-time index scanners: the exact set the
@@ -73,15 +76,25 @@ pub fn run(chunks: &[FileChunk], config: &Config, bridge: &IndexBridge) -> Deter
         ..config.rules_config.clone()
     };
     let files = scan_files_for(crate::engine::scan_input::from_chunks(chunks), config);
+    // Generated files are excluded from the dead-code family only (#856);
+    // secrets, injection and complexity still scan them.
+    let dead = index_scanner::scan_dead_code_in_review(
+        bridge,
+        chunks,
+        max,
+        &skip,
+        config.scan_keep_generated,
+    );
 
     DeterministicReport {
         rules: rules::run_rules_in(&files, &uncapped_rules),
         secrets: secrets_scanner::scan_secrets_in(&files, max),
         security: security_scanner::scan_security_in(&files, max),
         index_unused: index_scanner::scan_unused_imports(bridge, chunks, max, &skip),
-        index_dead: index_scanner::scan_dead_code_in_review(bridge, chunks, max, &skip),
+        index_dead: dead.findings,
         index_breaking: index_scanner::scan_breaking_changes(bridge, chunks, max, &skip),
         claims: comment_sanitizer::flag_claims(chunks),
+        suppressed_generated_dead: dead.suppressed_generated,
     }
 }
 

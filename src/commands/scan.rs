@@ -151,11 +151,20 @@ pub async fn execute_scan(
     } else {
         crate::engine::index_bridge::IndexBridge::open(&root_abs)
     };
-    let index_findings = index_findings(config, &index_bridge, &files);
+    let index = index_findings(config, &index_bridge, &files);
+    let index_findings = index.findings;
     if !index_findings.is_empty() {
         eprintln!(
             "  {} index-based findings (unused imports, dead code)",
             index_findings.len().to_string().cyan()
+        );
+    }
+    if index.suppressed_generated_dead > 0 {
+        eprintln!(
+            "  {}",
+            crate::engine::index_scanner::suppression_note(index.suppressed_generated_dead)
+                .unwrap_or_default()
+                .yellow()
         );
     }
 
@@ -299,11 +308,19 @@ pub(crate) fn index_findings(
     config: &Config,
     bridge: &crate::engine::index_bridge::IndexBridge,
     files: &[FileEntry],
-) -> Vec<ReviewIssue> {
+) -> crate::engine::index_scanner::ProjectIndexFindings {
     let mut index_skip = config.ignore.files.clone();
     index_skip.extend(config.rules_config.index_skip_files.iter().cloned());
     index_skip.dedup();
-    crate::engine::index_scanner::scan_project_index(bridge, files, usize::MAX, &index_skip)
+    // Dead code in generated files is suppressed unless `scan.keep_generated`
+    // is set; the count comes back so the caller can say so (#856).
+    crate::engine::index_scanner::scan_project_index(
+        bridge,
+        files,
+        usize::MAX,
+        &index_skip,
+        config.scan_keep_generated,
+    )
 }
 
 /// Findings and token usage gathered from all scan batches.

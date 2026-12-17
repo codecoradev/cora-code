@@ -126,7 +126,7 @@ pub fn tools() -> Vec<Tool> {
                     "changed_since": { "type": "string", "description": "Git revision: only scan files changed since it (`git diff <rev>` plus untracked files)" },
                     "order": { "type": "string", "enum": ["source-first", "path"], "description": "Batch order: source-first (default; code before docs/data, shallower first) or path (walk order)" },
                     "files_fingerprint": { "type": "string", "description": "files_fingerprint from cora.scan_prepare; if given and the project changed since, the call is refused" },
-                    "batches_judged": { "type": "array", "items": { "type": "integer" }, "description": "0-based indexes of the scan_prepare batches you actually judged. Without it the result reports coverage as unverified; with fewer than total_batches it is partial and should_block is null" },
+                    "batches_judged": { "type": "array", "items": { "type": "integer" }, "description": "0-based indexes of the scan_prepare batches you actually judged. Without it the result reports coverage as unverified; with fewer than total_batches it is partial and should_block is null (true instead when scan.block_on_partial is set)" },
                     "issues": issues_prop
                 },
                 "required": ["issues"]
@@ -250,6 +250,7 @@ pub fn review_prepare(params: &Value) -> ToolResult {
     // Show what `review_finalize` will report: the same post-processing
     // (`ignore.rules`, inline `cora-ignore` markers, the findings cap) runs here,
     // so the agent does not act on a finding the project already silenced (#697).
+    let suppressed_generated_dead = packet.deterministic.suppressed_generated_dead;
     let report = visible_deterministic(packet.deterministic, &packet.chunks, &config);
     let deterministic: Vec<Value> = report.issues.iter().map(brief).collect();
 
@@ -262,6 +263,7 @@ pub fn review_prepare(params: &Value) -> ToolResult {
         "valid_files": packet.valid_files,
         "deterministic_findings_total": deterministic.len(),
         "deterministic_findings": deterministic,
+        "suppressed_generated_dead": suppressed_generated_dead,
         "deterministic_findings_note": format!(
             "cora.review_finalize shows at most rules_engine.max_findings = {} deterministic findings (most severe first) and reports the rest as `not_shown`.",
             config.rules_config.max_findings
@@ -291,6 +293,7 @@ pub fn review_finalize(params: &Value) -> ToolResult {
     let bridge = IndexBridge::open_cwd();
     // Finalize only needs the deterministic half; no prompts, no clippy.
     let packet = review::prepare_deterministic(&config, diff, &bridge);
+    let suppressed_generated_dead = packet.deterministic.suppressed_generated_dead;
     // Count what validation drops (admit is idempotent; review_with applies it
     // again), so the agent is told instead of silently losing findings.
     let submitted = issues.len();
@@ -344,6 +347,7 @@ pub fn review_finalize(params: &Value) -> ToolResult {
         "dropped_by_validation": dropped_by_validation,
         "not_shown": response.dropped_findings,
         "not_shown_note": not_shown_note(response.dropped_findings, &config),
+        "suppressed_generated_dead": suppressed_generated_dead,
         "commit_gate": {
             "recorded": gate_recorded,
             "blocking": should_block,
@@ -595,15 +599,22 @@ pub fn scan_prepare(params: &Value) -> ToolResult {
         brain_ctx.as_deref(),
     );
 
-    let deterministic: Vec<Value> = if batch_idx == 0 {
+    // Deterministic findings and the generated-suppression count are batch-0
+    // metadata (the note above says so): the heavy project index scan must not
+    // repeat on every page of a large multi-batch project (#856 review).
+    // scan_finalize recomputes the suppression count on the full diff anyway.
+    let (suppressed_generated_dead, deterministic): (usize, Vec<Value>) = if batch_idx == 0 {
         let index = crate::commands::scan::index_findings(&config, &bridge, &files);
-        crate::commands::scan::finalize_issues(&config, &files, index)
-            .0
-            .iter()
-            .map(brief)
-            .collect()
+        (
+            index.suppressed_generated_dead,
+            crate::commands::scan::finalize_issues(&config, &files, index.findings)
+                .0
+                .iter()
+                .map(brief)
+                .collect(),
+        )
     } else {
-        Vec::new()
+        (0, Vec::new())
     };
 
     json_result(&json!({
@@ -626,6 +637,7 @@ pub fn scan_prepare(params: &Value) -> ToolResult {
         "user_prompt": prompts.user,
         "deterministic_findings": deterministic,
         "deterministic_findings_note": "Included with batch 0 only.",
+        "suppressed_generated_dead": suppressed_generated_dead,
         "response_schema": response_schema(),
     }))
 }
@@ -681,6 +693,35 @@ fn scan_coverage(declared: Option<&Value>, files: &[FileEntry]) -> ScanCoverage 
     }
 }
 
+/// The gate verdict `scan_finalize` reports (#685, #856): a partial
+/// agent-judged scan has no verdict (`null`) unless the owner opted into
+/// failing the gate on it (`scan.block_on_partial: true`). The coverage
+/// caveat is reported next to it either way.
+fn scan_should_block(
+    coverage: &ScanCoverage,
+    judged: bool,
+    config: &crate::config::schema::Config,
+) -> Value {
+    match coverage.label {
+        "partial" if config.scan_block_on_partial => json!(true),
+        "partial" => Value::Null,
+        _ => json!(judged),
+    }
+}
+
+/// One line next to `should_block` when coverage is partial, else `null`.
+fn partial_coverage_note(coverage: &ScanCoverage, config: &crate::config::schema::Config) -> Value {
+    match coverage.label {
+        "partial" if config.scan_block_on_partial => json!(
+            "coverage is partial and scan.block_on_partial is set: blocking rather than passing an unjudged scan."
+        ),
+        "partial" => json!(
+            "coverage is partial: no gate verdict (scan.block_on_partial: true makes this block)."
+        ),
+        _ => Value::Null,
+    }
+}
+
 pub fn scan_finalize(params: &Value) -> ToolResult {
     let root = match scan_root(params) {
         Ok(r) => r,
@@ -719,9 +760,9 @@ pub fn scan_finalize(params: &Value) -> ToolResult {
     let mut all = admit(issues, &paths, &Source::Files(&files));
     let dropped_by_validation = submitted - all.len();
     let bridge = IndexBridge::open(&root);
-    all.extend(crate::commands::scan::index_findings(
-        &config, &bridge, &files,
-    ));
+    let index = crate::commands::scan::index_findings(&config, &bridge, &files);
+    let suppressed_generated_dead = index.suppressed_generated_dead;
+    all.extend(index.findings);
     let (mut all, dropped) = crate::commands::scan::finalize_issues(&config, &files, all);
 
     let shaped = finalize::shape_issues(
@@ -782,8 +823,12 @@ pub fn scan_finalize(params: &Value) -> ToolResult {
         "files_judged": coverage.files_judged,
         "files_total": coverage.files_total,
         "total_issues": all.len(),
-        // Unknown (null) when the agent declared it judged only some batches.
-        "should_block": if coverage.label == "partial" { Value::Null } else { json!(shaped.should_block) },
+        // Unknown (null) when the agent declared it judged only some batches,
+        // unless the owner opted into failing the gate on a partial scan
+        // (`scan.block_on_partial`, #856). The coverage caveat stays either way.
+        "should_block": scan_should_block(&coverage, shaped.should_block, &config),
+        "should_block_note": partial_coverage_note(&coverage, &config),
+        "suppressed_generated_dead": suppressed_generated_dead,
         "rejected_items": rejected,
         "dropped_by_validation": dropped_by_validation,
         "not_shown": dropped,
@@ -1362,5 +1407,74 @@ mod tests {
             ]
         );
         assert_eq!(out["order"], "path");
+    }
+
+    // ─── #856: scan.block_on_partial ───
+
+    #[test]
+    fn partial_coverage_has_no_verdict_by_default_and_blocks_when_asked() {
+        let mut config = crate::config::schema::Config::default();
+        let files = entries(45);
+        let partial = scan_coverage(Some(&json!([0])), &files);
+        assert_eq!(partial.label, "partial");
+        let mut none = Vec::new();
+        let shaped = finalize::shape_issues(
+            &mut none,
+            &config,
+            &ShapeOptions {
+                min_severity: config.hook.min_severity_level(),
+                filter: false,
+                gate: false,
+                ci: false,
+            },
+        );
+        assert!(
+            !shaped.should_block,
+            "an empty scan does not block by itself"
+        );
+        // Default (false): today's behaviour, `null`.
+        let verdict = scan_should_block(&partial, shaped.should_block, &config);
+        assert!(verdict.is_null(), "{verdict}");
+        assert!(partial_coverage_note(&partial, &config).is_string());
+        // Opt-in: the gate fails instead of staying silent.
+        config.scan_block_on_partial = true;
+        assert_eq!(
+            scan_should_block(&partial, shaped.should_block, &config),
+            true
+        );
+        assert!(
+            partial_coverage_note(&partial, &config)
+                .as_str()
+                .unwrap()
+                .contains("block_on_partial")
+        );
+        // The knob never touches a complete or unverified scan.
+        let complete = scan_coverage(Some(&json!([0, 1, 2])), &files);
+        assert_eq!(
+            scan_should_block(&complete, shaped.should_block, &config),
+            false
+        );
+        assert!(partial_coverage_note(&complete, &config).is_null());
+        let unverified = scan_coverage(None, &files);
+        assert_eq!(
+            scan_should_block(&unverified, shaped.should_block, &config),
+            false
+        );
+    }
+
+    #[test]
+    fn scan_finalize_result_carries_the_generated_suppression_count() {
+        // Default config on this repository: the field is always present so
+        // a caller never has to guess whether the knob was applied.
+        let out = as_json(&scan_finalize(
+            &json!({ "path": "src", "issues": [], "batches_judged": [0] }),
+        ));
+        assert!(out["suppressed_generated_dead"].is_u64(), "{out}");
+        assert!(
+            out["should_block_note"].is_string(),
+            "partial coverage is explained: {out}"
+        );
+        let prep = as_json(&review_prepare(&json!({ "diff": DIFF })));
+        assert!(prep["suppressed_generated_dead"].is_u64(), "{prep}");
     }
 }

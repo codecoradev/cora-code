@@ -51,6 +51,20 @@ exists for the repos that stop at the CLI; the full command and flag surface
 it names is in the [CLI Reference](cli-reference), the index-backed commands
 in [Code Intelligence](code-intelligence).
 
+## Scanning a project with cora (agent-judged scan)
+
+Operating rule for `cora.scan_prepare` / `cora.scan_finalize`: judge **all**
+batches, or run the scan again for the ones you skipped. A partial scan
+(`coverage: "partial"` — you declared fewer batches than `total_batches`) is
+not a gate input: cora reports `should_block: null` because the unjudged
+batches were never looked at. Never present a partial scan as a clean result;
+finish it instead. The only exception is a project that sets
+`scan.block_on_partial: true` in `.cora.yaml`, in which case a partial scan
+**blocks** (`should_block: true`) and the right fix is still to judge the
+remaining batches. The scan result reports what was suppressed in generated
+files as `suppressed_generated_dead`; see
+[Scan knobs](configuration#scan-knobs).
+
 ## Agent integration matrix
 
 Which cora layer is active per agent. The layers:
