@@ -6,6 +6,7 @@
 //! speaks up when the answer is clear from the text: re-exports, glob and
 //! side-effect imports, and Rust names that may be a trait are left alone.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -20,13 +21,22 @@ pub(crate) struct UnusedName {
     pub path: String,
 }
 
+/// Text of a file's child modules, read once for all its imports.
+pub(crate) type Children = OnceCell<Option<Vec<String>>>;
+
 /// Unused names of the import statement that starts at 1-based `line`.
 ///
 /// `file` is the root-relative path, `source` its text. Returns nothing when no
 /// import starts there (an outdated index) or the language has no names to
 /// check: C and C++ includes, C# `using`, Ruby `require`, Scala givens, PHP (no
 /// import edges), and Go, whose compiler rejects an unused import.
-pub(crate) fn unused_names(root: &Path, file: &str, source: &str, line: u32) -> Vec<UnusedName> {
+pub(crate) fn unused_names(
+    root: &Path,
+    file: &str,
+    source: &str,
+    line: u32,
+    children: &Children,
+) -> Vec<UnusedName> {
     let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
     let Some(start) = line_offset(source, line) else {
         return Vec::new();
@@ -58,12 +68,14 @@ pub(crate) fn unused_names(root: &Path, file: &str, source: &str, line: u32) -> 
         .collect();
     // Child modules can use the private imports of this file.
     if ext == "rs" && !unused.is_empty() {
-        let Some(children) = child_modules(root, file, source) else {
+        let Some(children) = children.get_or_init(|| child_modules(root, file, source)) else {
             return Vec::new();
         };
         let module = module_name(file);
-        for child in &children {
-            let sees_parent = child.contains("super::");
+        for child in children {
+            let sees_parent = child.contains("super::")
+                || child.contains(&format!("{module}::*"))
+                || child.contains(&format!("{module}::{{"));
             unused.retain(|n| {
                 !(sees_parent && mentions(child, &n.name)
                     || mentions(child, &format!("{module}::{}", n.name)))
@@ -292,15 +304,17 @@ const MAX_CHILD_FILES: usize = 256;
 const MAX_CHILD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Text of the files behind `mod name;` declarations, and of their children.
-/// `None` when one of them cannot be read safely, so nothing can be said.
+/// `None` when one of them cannot be found or read safely, so nothing can be said.
 fn child_modules(root: &Path, file: &str, source: &str) -> Option<Vec<String>> {
     static MOD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+        Regex::new(r"(?m)^\s*((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
             .expect("static regex")
     });
+    // Also inside `cfg_attr(unix, path = "..")`.
     static PATH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"#\[path\s*=\s*"([^"]+)"\]"#).expect("static regex"));
-    let declared = |path: &Path, source: &str| -> Vec<PathBuf> {
+        LazyLock::new(|| Regex::new(r#"\bpath\s*=\s*"([^"]+)""#).expect("static regex"));
+    // The existing files of every declaration in `source`; `None` when one has none.
+    let declared = |path: &Path, source: &str| -> Option<Vec<PathBuf>> {
         let source = strip_comments(source);
         let dir = path.parent().unwrap_or(root);
         // `mod x;` is next to a crate root or mod.rs, else in a directory named
@@ -309,23 +323,27 @@ fn child_modules(root: &Path, file: &str, source: &str) -> Option<Vec<String>> {
         let own = dir.join(path.file_stem().unwrap_or_default());
         let mut files = Vec::new();
         for c in MOD.captures_iter(&source) {
+            let mut found: Vec<PathBuf> =
+                PATH.captures_iter(&c[1]).map(|p| dir.join(&p[1])).collect();
             for base in [dir, own.as_path()] {
-                files.push(base.join(format!("{}.rs", &c[1])));
-                files.push(base.join(&c[1]).join("mod.rs"));
+                found.push(base.join(format!("{}.rs", &c[2])));
+                found.push(base.join(&c[2]).join("mod.rs"));
             }
+            found.retain(|p| p.exists());
+            if found.is_empty() {
+                return None;
+            }
+            files.extend(found);
         }
-        files.extend(PATH.captures_iter(&source).map(|c| dir.join(&c[1])));
-        files
+        Some(files)
     };
 
     let root_real = root.canonicalize().ok()?;
     let mut seen: HashSet<PathBuf> = root.join(file).canonicalize().into_iter().collect();
-    let mut queue = declared(&root.join(file), source);
+    let mut queue = declared(&root.join(file), source)?;
     let mut texts = Vec::new();
     while let Some(path) = queue.pop() {
-        let Ok(real) = path.canonicalize() else {
-            continue; // the other candidate locations
-        };
+        let real = path.canonicalize().ok()?;
         if !seen.insert(real.clone()) {
             continue;
         }
@@ -337,7 +355,7 @@ fn child_modules(root: &Path, file: &str, source: &str) -> Option<Vec<String>> {
             return None;
         }
         let text = std::fs::read_to_string(&real).ok()?;
-        queue.extend(declared(&path, &text));
+        queue.extend(declared(&path, &text)?);
         texts.push(text);
     }
     Some(texts)
@@ -419,7 +437,7 @@ mod tests {
     fn unused(file: &str, source: &str) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         (1..=source.lines().count() as u32)
-            .flat_map(|l| unused_names(dir.path(), file, source, l))
+            .flat_map(|l| unused_names(dir.path(), file, source, l, &Children::new()))
             .map(|n| n.name)
             .collect()
     }
@@ -511,7 +529,7 @@ mod tests {
         )
         .unwrap();
         let source = "use crate::x::{helper, other};\n#[cfg(test)]\nmod tests;\n";
-        let names = unused_names(dir.path(), "src/store.rs", source, 1);
+        let names = unused_names(dir.path(), "src/store.rs", source, 1, &Children::new());
         let names: Vec<_> = names.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["other"]);
     }
@@ -526,7 +544,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        unused_names(dir.path(), file, &source, 1)
+        unused_names(dir.path(), file, &source, 1, &Children::new())
             .into_iter()
             .map(|n| n.name)
             .collect()
@@ -546,6 +564,24 @@ mod tests {
             unused_with("src/store.rs", "mod a;", &[("src/store/a.rs", full)]),
             ["other"]
         );
+        // Through the crate root, or a group with the module path.
+        let globbed = "use crate::*;\nfn t() { helper(); }\n";
+        assert_eq!(
+            unused_with("src/main.rs", "mod a;", &[("src/a.rs", globbed)]),
+            ["other"]
+        );
+        let group = "use crate::par::{helper};\n";
+        assert_eq!(
+            unused_with("src/par/mod.rs", "mod a;", &[("src/par/a.rs", group)]),
+            ["other"]
+        );
+        // A file named by an attribute; one that cannot be located says nothing.
+        let mods = "#[cfg_attr(unix, path = \"unix_imp.rs\")]\nmod imp;";
+        assert_eq!(
+            unused_with("src/store.rs", mods, &[("src/unix_imp.rs", uses)]),
+            ["other"]
+        );
+        assert!(unused_with("src/store.rs", "mod a {\n    mod b;\n}", &[]).is_empty());
         // A grandchild.
         let deep = "use super::super::*;\nfn t() { helper(); }\n";
         assert_eq!(
@@ -602,6 +638,6 @@ mod tests {
     fn an_outdated_line_reports_nothing() {
         assert!(unused("a.rs", "fn f() {}\n").is_empty());
         let dir = tempfile::tempdir().unwrap();
-        assert!(unused_names(dir.path(), "a.rs", "use a::b;\n", 9).is_empty());
+        assert!(unused_names(dir.path(), "a.rs", "use a::b;\n", 9, &Children::new()).is_empty());
     }
 }

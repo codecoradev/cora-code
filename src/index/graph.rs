@@ -1071,8 +1071,9 @@ pub fn find_unused_imports(
         conn.prepare("SELECT DISTINCT kind FROM symbols WHERE name = ?1 AND project_id = ?2")?;
 
     let mut unused = Vec::new();
+    let children = super::imports::Children::new();
     for (source, line) in imports {
-        for name in super::imports::unused_names(&root, file, &text, line) {
+        for name in super::imports::unused_names(&root, file, &text, line, &children) {
             if file.ends_with(".rs") {
                 let original = name.path.rsplit("::").next().unwrap_or(&name.path);
                 let kinds: Vec<String> = kinds
