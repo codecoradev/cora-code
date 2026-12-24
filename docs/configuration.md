@@ -597,7 +597,7 @@ brain:
 
 | Value | Description |
 |-------|-------------|
-| `auto` (default) | Use the code model. While it is not available (offline before the first download, `CORA_EMBED_OFFLINE=1`), the vector signal is off: search uses keywords and the call graph and says so |
+| `auto` (default) | Use the code model. While it is not available (offline before the first download, `CORA_EMBED_OFFLINE=1`), the vector signal is off: search uses keywords, text and the call graph and says so |
 | `off` | Never use embeddings |
 
 `potion` still loads and means `auto`. `hashing` and `pretrained` were removed (#751): they load, mean `auto` and print one warning.
@@ -921,7 +921,7 @@ cora serve    # Start MCP server + auto-reindex on startup (ensures fresh index)
 | `cora.get_debt` | Get tech debt report from review history |
 | `cora.get_project_info` | Get project context (repo, branch, cora version, index status) |
 | `cora.get_memory` | Recall project patterns from Uteke (requires `uteke` CLI) |
-| `cora.brain_search` | Hybrid code search: FTS5 + vector + graph → RRF fusion |
+| `cora.brain_search` | Hybrid code search: FTS5 (names and text) + vector + graph → RRF fusion |
 | `cora.install` | Detect installed AI agents and configure cora as MCP server |
 | `cora.dead_code` | Find potentially dead code (functions with no callers) |
 | `cora.query` | Query the code graph with simple patterns (e.g. `main -> *`) |

@@ -243,7 +243,9 @@ fn index_file_in_tx(
                 project_id,
                 sym.parent,
             ])?;
-            text_stmt.execute(rusqlite::params![tx.last_insert_rowid(), project, text])?;
+            if !text.is_empty() {
+                text_stmt.execute(rusqlite::params![tx.last_insert_rowid(), project, text])?;
+            }
         }
     }
 

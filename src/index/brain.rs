@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
-/// RRF constant (standard value from Cormack et al. 2009).
+/// RRF constant. Smaller than the usual 60, so that a first place counts for more.
 const RRF_K: f32 = 10.0;
 
 /// The text of a symbol answers a question better than its name and signature

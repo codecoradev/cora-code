@@ -5,7 +5,7 @@
 //! The table is contentless: it stores the terms and their positions, not the
 //! source. A row has the id of its symbol.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
 
@@ -20,36 +20,56 @@ const MAX_QUERY_TERMS: usize = 24;
 
 /// The text of each symbol, in the order of `symbols`: from the comments and
 /// attributes above it up to those of the next symbol. The first symbol of a
-/// file also gets what stands before it, such as the module comment.
+/// file also gets what stands before it, such as the module comment. Of several
+/// symbols on one line only the first gets text: in minified code each would
+/// store the whole line again.
 pub(crate) fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<String> {
     let lines: Vec<&str> = content.lines().collect();
-    let start_of = |def: &ExtractedDef| {
-        let mut start = (def.line as usize).saturating_sub(1).min(lines.len());
-        while start > 0 && is_leading(lines[start - 1]) {
-            start -= 1;
-        }
-        start
-    };
-    let mut starts: Vec<usize> = symbols.iter().map(start_of).collect();
-    let mut ordered = starts.clone();
-    ordered.sort_unstable();
-    ordered.dedup();
-    if let Some(first) = ordered.first().copied() {
-        ordered[0] = 0;
-        for s in &mut starts {
-            if *s == first {
-                *s = 0;
+    let line_of = |def: &ExtractedDef| (def.line as usize).saturating_sub(1).min(lines.len());
+    let own: BTreeSet<usize> = symbols.iter().map(line_of).collect();
+
+    let mut starts: Vec<usize> = Vec::with_capacity(own.len());
+    let mut previous = 0;
+    for line in &own {
+        let first = starts.is_empty();
+        starts.push(if first {
+            0
+        } else {
+            leading_start(&lines, *line, previous + 1)
+        });
+        previous = *line;
+    }
+    let ends = starts.iter().skip(1).copied().chain([lines.len()]);
+    let mut texts: HashMap<usize, String> = own
+        .iter()
+        .zip(starts.iter().zip(ends))
+        .map(|(line, (start, end))| (*line, searchable(&lines[*start..end])))
+        .collect();
+    symbols
+        .iter()
+        .map(|def| texts.remove(&line_of(def)).unwrap_or_default())
+        .collect()
+}
+
+/// First line of the comments and attributes directly above `line`, not before
+/// `floor`, the line after the previous symbol's own.
+fn leading_start(lines: &[&str], line: usize, floor: usize) -> usize {
+    let mut start = line;
+    while start > floor {
+        let above = lines[start - 1];
+        if above.trim_end().ends_with("*/") {
+            // The lines inside a block comment may look like anything.
+            match (floor..start).rev().find(|i| lines[*i].contains("/*")) {
+                Some(open) if is_leading(lines[open]) => start = open,
+                _ => break,
             }
+        } else if is_leading(above) {
+            start -= 1;
+        } else {
+            break;
         }
     }
-    starts
-        .iter()
-        .map(|start| {
-            let next = ordered.partition_point(|s| s <= start);
-            let end = ordered.get(next).copied().unwrap_or(lines.len());
-            searchable(&lines[*start..end])
-        })
-        .collect()
+    start
 }
 
 /// A comment, attribute or decorator line, which belongs to the symbol below it.
@@ -66,7 +86,7 @@ fn searchable(lines: &[&str]) -> String {
     let mut text = String::new();
     for line in lines {
         if text.len() + line.len() > MAX_TEXT_BYTES {
-            break;
+            continue;
         }
         text.push_str(line);
         text.push('\n');
@@ -169,5 +189,35 @@ mod tests {
         defs[0].line = 99;
         assert_eq!(symbol_texts("fn a() {}\n", &defs).len(), 1);
         assert_eq!(symbol_texts("", &defs), [""]);
+    }
+
+    #[test]
+    fn symbols_on_one_line_store_it_once() {
+        let line = (0..50).map(|i| format!("fn f{i}() {{}} "));
+        let source = format!("// shared\n{}\nfn last() {{}}\n", line.collect::<String>());
+        let got = texts(&source);
+        assert_eq!(got.len(), 51);
+        let with_text: Vec<_> = got.iter().filter(|t| !t.1.is_empty()).collect();
+        assert_eq!(with_text.len(), 2, "{with_text:?}");
+        assert_eq!(with_text[1].1, "fn last() {}\n");
+    }
+
+    #[test]
+    fn a_block_comment_without_stars_belongs_to_the_symbol_below() {
+        let got = texts("fn a() {}\n\n/* The giraffe\n   protocol\n */\nfn b() {}\n");
+        assert!(!got[0].1.contains("giraffe"), "{got:?}");
+        assert!(got[1].1.starts_with("/* The giraffe"), "{got:?}");
+        // A comment at the end of a line of code is not the next symbol's.
+        let got = texts("fn a() {\n    one(); /* x */\n}\nfn b() {}\n");
+        assert_eq!(got[1].1, "fn b() {}\n");
+    }
+
+    #[test]
+    fn a_long_line_does_not_drop_the_rest() {
+        let long = "x".repeat(MAX_TEXT_BYTES);
+        let got = texts(&format!(
+            "fn a() {{\n    let s = \"{long}\";\n    call_me();\n}}\n"
+        ));
+        assert!(got[0].1.contains("call_me"));
     }
 }

@@ -15,7 +15,7 @@ cora index
 # 2. Search symbols (keyword)
 cora explore "authenticate"
 
-# 3. Semantic search (hybrid: keyword + vector + graph)
+# 3. Semantic search (hybrid: keyword + text + vector + graph)
 cora brain "error handling pattern"
 
 # 4. Trace call chains
@@ -143,7 +143,7 @@ cora brain "parsing" --limit 10          # Custom limit
     "kind": "function",
     "file": "src/engine/debt_tracker.rs",
     "line": 685,
-    "score": 0.0164,
+    "score": 0.0909,
     "signals": ["fts"]
   }
 ]
