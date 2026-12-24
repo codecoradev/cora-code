@@ -111,7 +111,7 @@ pub fn extract(content: &str, language: &str, file_path: &str) -> (Vec<AstNode>,
         }
         "java" => extract_java(&tree.root_node(), content, file_path),
         "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hxx" => {
-            extract_cpp(&tree.root_node(), content, file_path)
+            extract_c(&tree.root_node(), content, file_path)
         }
         "cs" => extract_csharp(&tree.root_node(), content, file_path),
         "rb" => extract_ruby(&tree.root_node(), content, file_path),
@@ -1397,7 +1397,8 @@ fn extract_java(
 
 // ─── C and C++ ───────────────────────────────────────────────────────────
 
-fn extract_cpp(
+/// C and C++: one walk serves both grammars, as `extract_c` in `extract.rs` does.
+fn extract_c(
     root: &tree_sitter::Node,
     source: &str,
     file_path: &str,
