@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **C# files are indexed (#878).** `.cs` was missing from the language table. `.tsx` files and C++ headers are now parsed with their own grammar.
 - **`cora dead-code` skips methods the language calls itself (#878)**, such as `__enter__`, `__construct`, `initialize`, destructors and operators, and test files named `FooTest.java`, `FooTests.cs` or `x_spec.rb`.
 
+- **`index-unused-import` reports only names the file never mentions (#881).** It compared the text of the whole import statement with call graph names, so types, macros, re-exports, grouped imports and `#include`s were reported as unused. Each imported name is now looked up in the source text. Re-exports, glob and side-effect imports, C/C++ includes, C# `using` and Rust names that may be a trait are not judged. On two Rust workspaces that pass clippy, findings fell from 901 to 3 and from 595 to 1, and all four are imports that really are unused.
+- **The review prompt no longer calls findings verified (#881).** Rule and index findings were introduced as "pre-verified by compiler/linter"; the prompt now says they are heuristics to check.
+- **Less context in front of the diff (#881).** The code intelligence section shares `context_chain.max_context_tokens` with the cross-file context, the surrounding code of a function is shown once instead of once per hunk, and that part is limited to the size of the diff (at least 8,000 characters).
+
 ## [0.23.0] - 2026-12-17
 
 ### Changed

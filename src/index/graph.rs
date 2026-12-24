@@ -1028,7 +1028,7 @@ pub fn find_dead_code(
 /// Result of unused import analysis for a single file.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UnusedImportResult {
-    /// The imported symbol or module name.
+    /// The name the import binds.
     pub target: String,
     /// The source (importing) symbol — usually the file module or import statement.
     pub source: String,
@@ -1038,79 +1038,70 @@ pub struct UnusedImportResult {
     pub line: u32,
 }
 
-/// Find unused imports in a specific file using the edges table.
+/// Find imported names that a file never mentions (#881).
 ///
-/// For each IMPORTS edge in the file, checks if the imported symbol is
-/// referenced anywhere else (as a callee in call_graph, or as source/target
-/// in non-IMPORTS edges). If not referenced → unused import.
+/// The IMPORTS edges say where the import statements are; the names come from
+/// the source text, see [`super::imports`]. A file that cannot be read yields
+/// nothing, because the graph alone cannot tell an unused import from a type, a
+/// macro or a re-export.
 pub fn find_unused_imports(
     conn: &Connection,
     file: &str,
     project_id: i64,
 ) -> anyhow::Result<Vec<UnusedImportResult>> {
-    // 1. Get all IMPORTS edges for this file
-    let mut imports_stmt = conn.prepare(
-        "SELECT source, target, line FROM edges
-         WHERE file = ?1 AND kind = 'IMPORTS' AND project_id = ?2",
+    let mut stmt = conn.prepare(
+        "SELECT source, MIN(line) FROM edges
+         WHERE file = ?1 AND kind = 'IMPORTS' AND project_id = ?2
+         GROUP BY source, line ORDER BY line",
     )?;
-
-    let imports: Vec<(String, String, u32)> = imports_stmt
+    let imports: Vec<(String, u32)> = stmt
         .query_map(rusqlite::params![file, project_id], |row| {
-            let source: String = row.get(0)?;
-            let target: String = row.get(1)?;
-            let line: u32 = row.get::<_, i64>(2)? as u32;
-            Ok((source, target, line))
+            Ok((row.get(0)?, row.get::<_, i64>(1)? as u32))
         })?
-        .filter_map(|r| r.ok())
-        .collect();
-
+        .collect::<Result<_, _>>()?;
     if imports.is_empty() {
         return Ok(Vec::new());
     }
 
+    let root = std::path::PathBuf::from(project_root(conn, project_id));
+    let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+        return Ok(Vec::new());
+    };
+    let mut kinds =
+        conn.prepare("SELECT DISTINCT kind FROM symbols WHERE name = ?1 AND project_id = ?2")?;
+
     let mut unused = Vec::new();
-
-    for (source, target, line) in &imports {
-        // Check if the imported target is used in this file:
-        // - As callee in call_graph
-        // - As source or target in non-IMPORTS edges within this file
-        let is_used = conn.query_row(
-            "SELECT COUNT(*) FROM (
-                SELECT 1 FROM call_graph cg
-                WHERE cg.callee = ?1 AND cg.file = ?2 AND cg.project_id = ?3
-                UNION
-                SELECT 1 FROM edges e
-                WHERE e.target = ?1 AND e.file = ?2 AND e.kind != 'IMPORTS' AND e.project_id = ?3
-            )",
-            rusqlite::params![target, file, project_id],
-            |row| row.get::<_, i64>(0),
-        )? > 0;
-
-        if !is_used {
-            // Additional check: is the target referenced as a symbol in any
-            // edge from this file (could be a type used in signatures, etc.)
-            let is_referenced = conn.query_row(
-                "SELECT COUNT(*) FROM edges e
-                 WHERE (e.source = ?1 OR e.target = ?1)
-                   AND e.file = ?2
-                   AND e.project_id = ?3
-                   AND e.kind != 'IMPORTS'",
-                rusqlite::params![target, file, project_id],
-                |row| row.get::<_, i64>(0),
-            )?;
-
-            if is_referenced == 0 {
-                unused.push(UnusedImportResult {
-                    target: target.clone(),
-                    source: source.clone(),
-                    file: file.to_string(),
-                    line: *line,
-                });
+    let children = super::imports::Children::new();
+    for (source, line) in imports {
+        for name in super::imports::unused_names(&root, file, &text, line, &children) {
+            if file.ends_with(".rs") {
+                let original = name.path.rsplit("::").next().unwrap_or(&name.path);
+                let kinds: Vec<String> = kinds
+                    .query_map(rusqlite::params![original, project_id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if super::imports::may_be_rust_trait(&name, &kinds) {
+                    continue;
+                }
             }
+            unused.push(UnusedImportResult {
+                target: name.name,
+                source: source.clone(),
+                file: file.to_string(),
+                line,
+            });
         }
     }
-
     Ok(unused)
+}
+
+/// Root path the project was indexed at, empty when it is not known.
+fn project_root(conn: &Connection, project_id: i64) -> String {
+    conn.query_row(
+        "SELECT root_path FROM projects WHERE id = ?1",
+        [project_id],
+        |r| r.get(0),
+    )
+    .unwrap_or_default()
 }
 
 /// Find dead code (symbols with no callers) within a specific file.
@@ -1181,13 +1172,7 @@ pub fn find_dead_code_in_file(
     // Inline tests and trait methods are indexed (#877) but never have a caller
     // in the call graph: the same rules as `find_dead_code` keep them out.
     // Without a readable source, `rust_context` is `None` and the symbol stays.
-    let root: String = conn
-        .query_row(
-            "SELECT root_path FROM projects WHERE id = ?1",
-            [project_id],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
+    let root = project_root(conn, project_id);
     let mut sources = dead_filters::SourceCache::new(std::path::Path::new(&root));
     dead.retain(|d| {
         if dead_filters::is_called_by_syntax(&d.name)
