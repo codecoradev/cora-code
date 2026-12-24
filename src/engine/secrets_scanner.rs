@@ -138,7 +138,7 @@ pub fn scan_secrets_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<RuleF
         // the high-confidence list included: a credential written into a
         // comment is prose, not a committed secret. Deliberate, not an
         // oversight — #579's fixture-path scan keeps working on code lines.
-        let skip = crate::engine::comment_context::secret_skip_lines(file);
+        let skip = file.secret_skip_lines();
 
         for &(line_no, content) in &file.lines {
             // Inline test blocks behave like fixture paths (#663).

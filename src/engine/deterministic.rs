@@ -15,12 +15,15 @@
 //! rules, secrets, security, index unused imports, index dead code, index
 //! breaking changes.
 
+use rayon::prelude::*;
+
 use crate::config::schema::Config;
 use crate::engine::ReviewIssue;
 use crate::engine::comment_sanitizer::{self, SanitizeReport};
 use crate::engine::diff_parser::FileChunk;
 use crate::engine::index_bridge::IndexBridge;
 use crate::engine::rules::{self, types::RuleFinding};
+use crate::engine::scan_input::ScanFile;
 use crate::engine::{index_scanner, secrets_scanner, security_scanner};
 
 /// Max findings per family listed in the LLM prompt context.
@@ -121,12 +124,29 @@ pub fn run_files(
         max_findings: 0,
         ..config.rules_config.clone()
     };
+    // The same order as one call of the scanner with all files.
+    let mut secrets = scan_all(&scan_files, secrets_scanner::scan_secrets_in);
+    secrets.sort_by_key(|f| f.severity);
+    let mut security = scan_all(&scan_files, security_scanner::scan_security_in);
+    security.sort_by_key(|f| std::cmp::Reverse(f.severity));
     DeterministicReport {
         rules: rules::run_rules_in(&scan_files, &uncapped_rules),
-        secrets: secrets_scanner::scan_secrets_in(&scan_files, usize::MAX),
-        security: security_scanner::scan_security_in(&scan_files, usize::MAX),
+        secrets,
+        security,
         ..DeterministicReport::default()
     }
+}
+
+/// Run a scanner without a limit over many files, one file per task. The
+/// findings are in file order; each scanner has its own final order.
+fn scan_all(
+    files: &[ScanFile<'_>],
+    scan: fn(&[ScanFile<'_>], usize) -> Vec<RuleFinding>,
+) -> Vec<RuleFinding> {
+    files
+        .par_iter()
+        .flat_map_iter(|f| scan(std::slice::from_ref(f), usize::MAX))
+        .collect()
 }
 
 impl DeterministicReport {

@@ -522,10 +522,16 @@ fn graph_proximity_search(
     };
 
     let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT s.id FROM symbols s
-         JOIN edges e ON (e.target = s.name OR e.source = s.name)
-         WHERE (e.source = ?1 OR e.target = ?1) AND e.project_id = ?2
-         AND s.project_id = ?2 AND s.id != ?3
+        // The names on both ends of the edges of the top match, then their
+        // symbols: joining the two tables on `OR` compares every pair.
+        "WITH near AS (
+             SELECT source, target FROM edges WHERE source = ?1 AND project_id = ?2
+             UNION
+             SELECT source, target FROM edges WHERE target = ?1 AND project_id = ?2)
+         SELECT id FROM symbols
+         WHERE name IN (SELECT source FROM near UNION SELECT target FROM near)
+         AND project_id = ?2 AND id != ?3
+         ORDER BY id
          LIMIT ?4",
     ) else {
         return Vec::new();

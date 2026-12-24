@@ -187,7 +187,7 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
         // Comment-only lines and Markdown prose are skipped by the
         // secret/injection rules (#845); the other families keep scanning
         // them, so this is a per-rule decision below.
-        let skip = crate::engine::comment_context::secret_skip_lines(file);
+        let skip = file.secret_skip_lines();
 
         // Skip the noisy general rules for test/spec/fixture/mock/example files
         // and for documentation (security patterns are designed for source code,
@@ -290,7 +290,7 @@ fn scan_high_confidence_secrets(
     let path = file.path;
     // Comment-only lines and Markdown prose are out of scope here too (#845):
     // the emitted id (`secrets/high-confidence-in-test-or-doc`) is a secret rule.
-    let skip = crate::engine::comment_context::secret_skip_lines(file);
+    let skip = file.secret_skip_lines();
     for &(line_no, content) in &file.lines {
         if line_no == 0 || skip.contains(&line_no) {
             continue;

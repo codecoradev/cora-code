@@ -169,9 +169,15 @@ pub fn find_callers_opts(
         }
         None => {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT cg.caller, cg.file, cg.line, cg.qualifier, cg.caller_type
-                 FROM call_graph cg
-                 WHERE (cg.callee = ?1 OR cg.qualifier = ?1) AND cg.project_id = ?2
+                // Two lookups instead of an `OR`, which reads every call.
+                "SELECT caller, file, line, qualifier, caller_type
+                 FROM call_graph
+                 WHERE id IN (
+                     SELECT id FROM call_graph WHERE callee = ?1 AND project_id = ?2
+                     UNION
+                     SELECT id FROM call_graph WHERE qualifier = ?1 AND project_id = ?2)
+                 GROUP BY caller, file, line, qualifier, caller_type
+                 ORDER BY MIN(id)
                  LIMIT ?3",
             )?;
             stmt.query_map(rusqlite::params![q.name, project_id, limit as i64], map)?
