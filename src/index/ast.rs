@@ -129,9 +129,21 @@ fn extract_rust(
 ) -> (Vec<AstNode>, Vec<AstEdge>) {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    let mut cursor = root.walk();
+    walk_rust_items(root, source, file_path, &mut nodes, &mut edges);
+    (nodes, edges)
+}
 
-    for child in root.children(&mut cursor) {
+/// The items of a file or of a `mod name { .. }` block, at any nesting depth
+/// (#877).
+fn walk_rust_items(
+    parent: &tree_sitter::Node,
+    source: &str,
+    file_path: &str,
+    nodes: &mut Vec<AstNode>,
+    edges: &mut Vec<AstEdge>,
+) {
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
         match child.kind() {
             "function_item" => {
                 let name = node_name(&child, source);
@@ -144,13 +156,13 @@ fn extract_rust(
                         signature: signature_for_node(&child, source),
                         parent: None,
                     });
-                    extract_calls_from_node(&child, source, file_path, &name, &mut edges);
+                    extract_calls_from_node(&child, source, file_path, &name, edges);
                 }
             }
             "struct_item" => {
                 let name = node_name(&child, source);
                 if !name.is_empty() {
-                    serde_attribute_calls(&child, source, file_path, &name, &mut edges);
+                    serde_attribute_calls(&child, source, file_path, &name, edges);
                     nodes.push(AstNode {
                         name,
                         kind: SymbolKind::Struct,
@@ -164,7 +176,7 @@ fn extract_rust(
             "enum_item" => {
                 let name = node_name(&child, source);
                 if !name.is_empty() {
-                    serde_attribute_calls(&child, source, file_path, &name, &mut edges);
+                    serde_attribute_calls(&child, source, file_path, &name, edges);
                     nodes.push(AstNode {
                         name,
                         kind: SymbolKind::Enum,
@@ -178,6 +190,7 @@ fn extract_rust(
             "trait_item" => {
                 let name = node_name(&child, source);
                 if !name.is_empty() {
+                    rust_methods(&child, &name, source, file_path, nodes, edges);
                     nodes.push(AstNode {
                         name,
                         kind: SymbolKind::Trait,
@@ -226,6 +239,9 @@ fn extract_rust(
                         parent: None,
                     });
                 }
+                if let Some(body) = child.child_by_field_name("body") {
+                    walk_rust_items(&body, source, file_path, nodes, edges);
+                }
             }
             "impl_item" => {
                 let trait_n = node_trait(&child, source);
@@ -241,55 +257,11 @@ fn extract_rust(
                         caller_type: None,
                     });
                 }
-                // Extract methods inside impl block
-                let mut mc = child.walk();
-                if mc.goto_first_child() {
-                    loop {
-                        if mc.node().kind() == "declaration_list" {
-                            let mut dc = mc.node().walk();
-                            if dc.goto_first_child() {
-                                loop {
-                                    let gc = dc.node();
-                                    if gc.kind() == "function_item" {
-                                        let name = node_name(&gc, source);
-                                        if !name.is_empty() {
-                                            nodes.push(AstNode {
-                                                name: name.clone(),
-                                                kind: SymbolKind::Function,
-                                                file: file_path.to_string(),
-                                                line: (gc.start_position().row + 1) as u32,
-                                                signature: signature_for_node(&gc, source),
-                                                parent: Some(type_n.clone()),
-                                            });
-                                            // Walk impl-method bodies for call
-                                            // edges too — without this,
-                                            // cross-crate callers of these
-                                            // methods are invisible (#519).
-                                            extract_calls_in_impl(
-                                                &gc,
-                                                source,
-                                                file_path,
-                                                &name,
-                                                Some(&type_n)
-                                                    .filter(|t| !t.is_empty())
-                                                    .map(|t| t.as_str()),
-                                                &mut edges,
-                                            );
-                                        }
-                                    }
-                                    if !dc.goto_next_sibling() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !mc.goto_next_sibling() {
-                            break;
-                        }
-                    }
-                }
+                rust_methods(&child, &type_n, source, file_path, nodes, edges);
             }
-            "use_declaration" => {
+            // Imports inside a `mod` block are left out: `find_unused_imports` would
+            // report the `use super::*` of every test module (#881).
+            "use_declaration" if parent.kind() == "source_file" => {
                 if let Some(arg) = child.child_by_field_name("argument") {
                     edges.push(AstEdge {
                         source: file_path.to_string(),
@@ -305,7 +277,43 @@ fn extract_rust(
             _ => {}
         }
     }
-    (nodes, edges)
+}
+
+/// The methods in the body of an `impl` or `trait` block, with `owner` as their
+/// parent. A trait method without a body is a declaration and is skipped.
+fn rust_methods(
+    block: &tree_sitter::Node,
+    owner: &str,
+    source: &str,
+    file_path: &str,
+    nodes: &mut Vec<AstNode>,
+    edges: &mut Vec<AstEdge>,
+) {
+    let Some(body) = block.child_by_field_name("body") else {
+        return;
+    };
+    let mut cursor = body.walk();
+    for method in body.children(&mut cursor) {
+        if method.kind() != "function_item" {
+            continue;
+        }
+        let name = node_name(&method, source);
+        if name.is_empty() {
+            continue;
+        }
+        nodes.push(AstNode {
+            name: name.clone(),
+            kind: SymbolKind::Function,
+            file: file_path.to_string(),
+            line: (method.start_position().row + 1) as u32,
+            signature: signature_for_node(&method, source),
+            parent: Some(owner.to_string()),
+        });
+        // Method bodies carry call edges too: without them, cross-crate
+        // callers of these methods are invisible (#519).
+        let self_type = Some(owner).filter(|t| !t.is_empty());
+        extract_calls_in_impl(&method, source, file_path, &name, self_type, edges);
+    }
 }
 
 /// Walk function body for call expressions using cursor-based DFS.
@@ -2380,6 +2388,81 @@ fn add(a: i32, b: i32) -> i32 {
         assert!(names.contains(&"hello"));
         assert!(names.contains(&"add"));
         assert!(edges.iter().any(|e| e.kind == EdgeKind::Calls));
+    }
+
+    /// #877: the body of a `mod name { .. }` block holds items like a file does,
+    /// at any depth. Most unit tests live in one.
+    #[test]
+    fn test_rust_inline_modules_are_extracted() {
+        let code = r#"fn low() -> u8 { 1 }
+
+mod outer {
+    pub struct Gauge;
+    impl Gauge {
+        pub fn read(&self) -> u8 { super::low() }
+    }
+    pub mod inner {
+        use super::Gauge;
+        pub fn deep() -> u8 { crate::low() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn low_is_one() { assert_eq!(super::low(), 1); }
+}
+
+mod elsewhere;
+"#;
+        let (nodes, edges) = extract(code, "rs", "src/lib.rs");
+        let found: Vec<(&str, u32, Option<&str>)> = nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.line, n.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("low", 1, None),
+                ("outer", 3, None),
+                ("Gauge", 4, None),
+                ("read", 6, Some("Gauge")),
+                ("inner", 8, None),
+                ("deep", 10, None),
+                ("tests", 15, None),
+                ("low_is_one", 17, None),
+                ("elsewhere", 20, None),
+            ]
+        );
+        let callers: Vec<&str> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.target == "low")
+            .map(|e| e.source.as_str())
+            .collect();
+        assert_eq!(callers, vec!["read", "deep", "low_is_one"]);
+        assert!(!edges.iter().any(|e| e.kind == EdgeKind::Imports));
+    }
+
+    #[test]
+    fn test_rust_trait_default_methods_are_extracted() {
+        let code = r#"trait Store {
+    fn get(&self) -> u8;
+    fn get_twice(&self) -> u8 { self.get() + helper() }
+}"#;
+        let (nodes, edges) = extract(code, "rs", "src/lib.rs");
+        let methods: Vec<(&str, Option<&str>)> = nodes
+            .iter()
+            .filter(|n| n.kind == SymbolKind::Function)
+            .map(|n| (n.name.as_str(), n.parent.as_deref()))
+            .collect();
+        assert_eq!(methods, vec![("get_twice", Some("Store"))]);
+        let get = edges
+            .iter()
+            .find(|e| e.target == "get")
+            .expect("self.get()");
+        assert_eq!(get.source, "get_twice");
+        assert_eq!(get.qualifier.as_deref(), Some("Store"));
+        assert!(edges.iter().any(|e| e.target == "helper"));
     }
 
     #[test]

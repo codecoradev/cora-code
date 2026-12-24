@@ -1173,7 +1173,28 @@ pub fn find_dead_code_in_file(
         })
     })?;
 
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    let mut dead: Vec<DeadCodeResult> = rows.filter_map(|r| r.ok()).collect();
+
+    // Inline tests and trait methods are indexed (#877) but never have a caller
+    // in the call graph: the same rules as `find_dead_code` keep them out.
+    // Without a readable source, `rust_context` is `None` and the symbol stays.
+    let root: String = conn
+        .query_row(
+            "SELECT root_path FROM projects WHERE id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let mut sources = dead_filters::SourceCache::new(std::path::Path::new(&root));
+    dead.retain(|d| {
+        if !d.file.ends_with(".rs") {
+            return true;
+        }
+        sources
+            .rust_context(&d.file, d.line)
+            .is_none_or(|ctx| !ctx.is_trait_method && (include_tests || !ctx.is_test))
+    });
+    Ok(dead)
 }
 
 #[cfg(test)]
@@ -1808,6 +1829,43 @@ fn internal_only_helper() -> u8 { 7 }
         let names_all: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
         assert!(names_all.contains(&"chunk_markdown_embed_aware"));
         assert!(names_all.contains(&"internal_only_helper"));
+    }
+
+    /// #877: the review scan reads the changed file only, and its inline tests
+    /// and trait methods have no caller either.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_in_file_skips_inline_tests_and_trait_methods() {
+        use super::super::{ensure_project, index_file};
+        let src = r#"fn orphan() {}
+
+trait Shape {
+    fn area(&self) -> u8 { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    fn unused_fixture() {}
+
+    #[test]
+    fn adds_up() {}
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), src).unwrap();
+        let conn = mem_conn();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        index_file(&conn, pid, "src/a.rs", src, "rs").unwrap();
+        let names = |include_tests| -> Vec<String> {
+            find_dead_code_in_file(&conn, "src/a.rs", pid, include_tests)
+                .unwrap()
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        assert_eq!(names(false), vec!["orphan"]);
+        assert_eq!(names(true), vec!["orphan", "unused_fixture", "adds_up"]);
     }
 
     /// Index `files` (path, source) under a temp project root and return the
