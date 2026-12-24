@@ -470,7 +470,7 @@ fn index_project_with_id(
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let size = metadata.len();
         let cheap_fp = format!("v{EXTRACTOR_VERSION}:{mtime}:{size}");

@@ -276,8 +276,40 @@ pub fn list_tools() -> Vec<Tool> {
     .collect()
 }
 
-/// Dispatch a tool call to the appropriate handler.
+/// Tools that answer from the symbol index and do not refresh it themselves.
+const INDEX_QUERY_TOOLS: &[&str] = &[
+    "cora.search_symbols",
+    "cora.find_callers",
+    "cora.find_impact",
+    "cora.find_affected_tests",
+    "cora.index_status",
+    "cora.brain_search",
+    "cora.dead_code",
+    "cora.query",
+];
+
+/// Dispatch a tool call. An index query first picks up changed files, and its
+/// result ends with a note when that was not possible (#879).
 pub fn handle_tool_call(name: &str, params: &serde_json::Value) -> ToolResult {
+    let note = INDEX_QUERY_TOOLS
+        .contains(&name)
+        .then(refresh_index)
+        .flatten();
+    let mut result = dispatch(name, params);
+    if let Some(note) = note {
+        result.content.extend(ToolResult::text(note).content);
+    }
+    result
+}
+
+fn refresh_index() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    // Project config only: no env, no global config, no API keys (#563).
+    let config = load_project_config().unwrap_or_default();
+    crate::index::session::refresh_for_query(&cwd, &config)
+}
+
+fn dispatch(name: &str, params: &serde_json::Value) -> ToolResult {
     match name {
         // Review & Security
         "cora.list_rules" => handle_list_rules(),

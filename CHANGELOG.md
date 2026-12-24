@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **C# files are indexed (#878).** `.cs` was missing from the language table. `.tsx` files and C++ headers are now parsed with their own grammar.
 - **`cora dead-code` skips methods the language calls itself (#878)**, such as `__enter__`, `__construct`, `initialize`, destructors and operators, and test files named `FooTest.java`, `FooTests.cs` or `x_spec.rb`.
 
+- **The MCP index tools answer from the current files (#879).** `search_symbols`, `find_callers`, `find_impact`, `find_affected_tests`, `index_status`, `brain_search`, `dead_code` and `query` read the index as it was last built, so an agent did not see code it had just written. They now pick up new, changed and deleted files first, at most every 0.5 seconds. On a 389-file project a query takes 14 ms instead of 12 ms when nothing changed. When the index cannot be refreshed, `context_chain.auto_index` is off, or the project was never indexed, the result ends with a note that says so. A file changed twice within one second with the same size is no longer missed.
+
 ## [0.23.0] - 2026-12-17
 
 ### Changed

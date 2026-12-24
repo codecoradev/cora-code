@@ -321,6 +321,8 @@ All code intelligence features are available as MCP tools for AI coding agents:
 | `cora.get_project_info` | Project metadata & config |
 | `cora.get_memory` | Review memory recall |
 
+The tools that read the index pick up new, changed and deleted files before they answer, so an agent sees the code it just wrote. The project must have been indexed once with `cora index`. If the index cannot be refreshed, or `context_chain.auto_index` is `false`, the result ends with a note.
+
 ## Data Directory
 
 ```

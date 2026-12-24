@@ -157,3 +157,53 @@ fn auto_index_false_only_reads_an_existing_index() {
         "nothing was indexed"
     );
 }
+
+/// A running `cora mcp` answers from the files as they are now, not as they
+/// were at the last `cora index` (#879).
+#[test]
+fn a_running_mcp_session_sees_files_added_after_the_index() {
+    use std::io::{BufRead, BufReader};
+
+    let (_guard, proj, home) = sandbox(None);
+    let cora = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_cora"));
+        c.current_dir(&proj)
+            .env("CODECORA_HOME", &home)
+            .env("CORA_EMBED_MODEL_DIR", fixture_model())
+            .stderr(Stdio::null());
+        c
+    };
+    assert!(
+        cora()
+            .arg("index")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = cora()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut search = |id: u32| {
+        let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"cora.search_symbols","arguments":{"query":"zz_brand_new"}}});
+        writeln!(stdin, "{call}").unwrap();
+        lines.next().unwrap().unwrap()
+    };
+
+    let before = search(1);
+    assert!(before.contains("No symbols found"), "{before}");
+    std::fs::write(proj.join("src/zz.rs"), "pub fn zz_brand_new() {}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let after = search(2);
+    assert!(after.contains("src/zz.rs"), "{after}");
+    assert!(!after.contains("Note:"), "{after}");
+
+    drop(stdin);
+    child.wait().unwrap();
+}

@@ -22,7 +22,10 @@
 //! (a local model choice, not a secret and not a network endpoint), so running
 //! it with project-only config does not widen the MCP trust surface.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -192,6 +195,66 @@ pub fn refresh_for_context(start: &Path, config: &Config) -> Option<ContextRefre
             tracing::warn!("could not refresh the code index: {e:#}");
             None
         }
+    }
+}
+
+/// Queries this close together share one check for changed files.
+const QUERY_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Bring the index of the project containing `start` up to date before a query
+/// reads it (#879). Returns a note for the caller when the answer may be based
+/// on an outdated or missing index, `None` when it is current or when there is
+/// no index database at all (the query itself reports that).
+///
+/// Only a project that was indexed before is refreshed: building the first
+/// index can take long, so that stays an explicit `cora index`.
+pub fn refresh_for_query(start: &Path, config: &Config) -> Option<String> {
+    static LAST: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+
+    let bridge = IndexBridge::open_strict(start).ok()?;
+    let root = bridge.root().to_path_buf();
+    let indexed = bridge.parts().is_some_and(|(conn, id)| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE project_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    });
+    if !indexed {
+        return Some(format!(
+            "Note: {} is not in the index yet. Run `cora index` there first.",
+            root.display()
+        ));
+    }
+    if !config.context_chain.auto_index {
+        return Some(
+            "Note: `context_chain.auto_index` is off, so this answer comes from the last \
+             `cora index` run and may miss later changes."
+                .to_string(),
+        );
+    }
+
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = last.get_or_insert_default();
+    if last
+        .get(&root)
+        .is_some_and(|t| t.elapsed() < QUERY_REFRESH_INTERVAL)
+    {
+        return None;
+    }
+    let update = |bridge| IndexSession::from_bridge(bridge, Some(config))?.index(false);
+    // Another cora process may be writing at the same moment (#876). By the
+    // second attempt it has usually done the work.
+    let result = update(bridge).or_else(|_| update(IndexBridge::open_strict(start)?));
+    match result {
+        Ok(_) => {
+            last.insert(root, Instant::now());
+            None
+        }
+        Err(e) => Some(format!(
+            "Note: the index could not be refreshed ({e:#}), so this answer may be out of date."
+        )),
     }
 }
 
@@ -372,6 +435,56 @@ mod tests {
         .unwrap();
         let third = session.index(false).unwrap();
         assert_eq!(third.files_indexed, 1, "{third:?}");
+    }
+
+    #[test]
+    fn a_query_refresh_sees_new_changed_and_deleted_files() {
+        let (_d, root) = project(YAML);
+        let config = load_project_only(&root).unwrap();
+        let names = || -> Vec<String> {
+            let bridge = IndexBridge::open_strict(&root).unwrap();
+            let (conn, id) = bridge.parts().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT name FROM symbols WHERE project_id = ?1 ORDER BY name")
+                .unwrap();
+            let rows = stmt.query_map([id], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let refresh = || {
+            std::thread::sleep(QUERY_REFRESH_INTERVAL);
+            refresh_for_query(&root, &config)
+        };
+
+        IndexBridge::open_or_create(&root).unwrap();
+        let note = refresh().expect("a project that was never indexed");
+        assert!(note.contains("Run `cora index`"), "{note}");
+        assert!(names().is_empty());
+
+        IndexSession::open_at(&root, ConfigSource::ProjectOnlyAt(&root))
+            .unwrap()
+            .index(false)
+            .unwrap();
+        assert_eq!(names(), ["alpha"]);
+
+        fs::write(root.join("src/new.rs"), "pub fn brand_new() {}\n").unwrap();
+        assert_eq!(refresh(), None);
+        assert_eq!(names(), ["alpha", "brand_new"]);
+
+        // Same size, and likely the same second: only the sub-second time differs.
+        fs::write(root.join("src/new.rs"), "pub fn brand_old() {}\n").unwrap();
+        assert_eq!(refresh(), None);
+        assert_eq!(names(), ["alpha", "brand_old"]);
+
+        fs::remove_file(root.join("src/new.rs")).unwrap();
+        assert_eq!(refresh(), None);
+        assert_eq!(names(), ["alpha"]);
+
+        let mut off = config.clone();
+        off.context_chain.auto_index = false;
+        fs::write(root.join("src/late.rs"), "pub fn late() {}\n").unwrap();
+        let note = refresh_for_query(&root, &off).expect("auto_index is off");
+        assert!(note.contains("auto_index"), "{note}");
+        assert_eq!(names(), ["alpha"]);
     }
 
     #[test]
