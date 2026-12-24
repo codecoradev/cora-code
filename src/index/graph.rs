@@ -972,6 +972,9 @@ pub fn find_dead_code(
         if !opts.include_tests && dead_filters::is_test_path(&r.file) {
             return false;
         }
+        if dead_filters::is_called_by_syntax(&r.name) {
+            return false;
+        }
         // Public API: a Rust `pub` item is external surface only when its
         // crate has a lib target; in a bin-only crate nothing is consumed
         // from outside. `export` (TS/JS) is always public.
@@ -1187,6 +1190,11 @@ pub fn find_dead_code_in_file(
         .unwrap_or_default();
     let mut sources = dead_filters::SourceCache::new(std::path::Path::new(&root));
     dead.retain(|d| {
+        if dead_filters::is_called_by_syntax(&d.name)
+            || (!include_tests && dead_filters::is_test_path(&d.file))
+        {
+            return false;
+        }
         if !d.file.ends_with(".rs") {
             return true;
         }

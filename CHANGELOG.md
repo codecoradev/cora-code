@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Code inside a Rust `mod name { .. }` block is indexed (#877).** The extractor recorded the module name and skipped its body, so most inline unit tests were missing from `search`, `callers` and `impact`. The body is now read like a file, at any depth, and so are the default methods of a `trait`. On a 389-file Rust workspace the index went from 675 to 2,762 of 2,766 test functions, and callers in test code from 24% to 99%; the database there grew from 8.7 MB to 15.6 MB. The dead-code check of `cora review` now skips inline tests and trait methods, as `cora dead-code` already did. Existing indexes are re-extracted once.
 
+- **The call graph covers every language with AST support (#878).** Only the call syntax of Rust, Go, C-like and JS functions was recognized, so `callers`, `impact` and `dead-code` had no data for Python, Java, Ruby, PHP, C#, most of Scala and the methods of JS/TS classes, and reported used functions as dead. Each grammar's calls, constructor calls and method calls are now read, with the class as the caller type. On Flask, 2,727 of 2,824 calls found by Python's own parser are in the graph (0 before), and functions reported dead fell from 233 to 59. More definitions are found too: decorated and nested Python definitions, C and C++ functions (their name was read from the wrong node, and headers inside an include guard were skipped), Ruby `def self.x`, PHP traits and enums, Scala methods, and turbofish calls (`f::<T>()`) in Rust.
+- **C# files are indexed (#878).** `.cs` was missing from the language table. `.tsx` files and C++ headers are now parsed with their own grammar.
+- **`cora dead-code` skips methods the language calls itself (#878)**, such as `__enter__`, `__construct`, `initialize`, destructors and operators, and test files named `FooTest.java`, `FooTests.cs` or `x_spec.rb`.
+
 ## [0.23.0] - 2026-12-17
 
 ### Changed
