@@ -57,11 +57,15 @@ fn leading_start(lines: &[&str], line: usize, floor: usize) -> usize {
     let mut start = line;
     while start > floor {
         let above = lines[start - 1];
-        if above.trim_end().ends_with("*/") {
+        let line_comment = ["//", "#", "--"]
+            .iter()
+            .any(|p| above.trim_start().starts_with(p));
+        if above.trim_end().ends_with("*/") && !line_comment {
             // The lines inside a block comment may look like anything.
-            match (floor..start).rev().find(|i| lines[*i].contains("/*")) {
-                Some(open) if is_leading(lines[open]) => start = open,
-                _ => break,
+            let opens = |i: &usize| lines[*i].trim_start().starts_with("/*");
+            match (floor..start).rev().find(opens) {
+                Some(open) => start = open,
+                None => break,
             }
         } else if is_leading(above) {
             start -= 1;
@@ -207,6 +211,15 @@ mod tests {
         let got = texts("fn a() {}\n\n/* The giraffe\n   protocol\n */\nfn b() {}\n");
         assert!(!got[0].1.contains("giraffe"), "{got:?}");
         assert!(got[1].1.starts_with("/* The giraffe"), "{got:?}");
+        // Glob patterns in comments are not comment marks.
+        let got = texts("fn a() {\n    // lib/*\n    one();\n}\n// under **/\nfn b() {}\n");
+        assert!(got[0].1.contains("one()"), "{got:?}");
+        assert!(got[1].1.starts_with("// under"), "{got:?}");
+        // (JavaScript: in Rust this would open a nested comment.)
+        let js = "function a() {}\n/* All of\n   src/*.js here\n */\nfunction b() {}\n";
+        let defs = crate::index::extract::extract_all(js, "js", "a.js").symbols;
+        let got = symbol_texts(js, &defs);
+        assert!(got[1].starts_with("/* All of"), "{got:?}");
         // A comment at the end of a line of code is not the next symbol's.
         let got = texts("fn a() {\n    one(); /* x */\n}\nfn b() {}\n");
         assert_eq!(got[1].1, "fn b() {}\n");
