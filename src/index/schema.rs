@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 /// Current schema version.
 #[cfg(test)]
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// Serialises index opening (PRAGMAs + migrations) within a process: several
 /// connections to the same database file (parallel tests, concurrent sessions)
@@ -76,6 +76,9 @@ pub(crate) fn run_migrations_locked(conn: &Connection) -> anyhow::Result<()> {
     if current < 10 {
         migrate_v10(conn)?;
     }
+    if current < 11 {
+        migrate_v11(conn)?;
+    }
 
     Ok(())
 }
@@ -111,6 +114,32 @@ fn migrate_v10(conn: &Connection) -> anyhow::Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch("ALTER TABLE symbols ADD COLUMN parent TEXT;")?;
     tx.execute("INSERT INTO schema_version (version) VALUES (10)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration v11: full-text index of symbol bodies and comments (#880).
+///
+/// Contentless, with the symbol id as rowid; see `index::text`. It stays empty
+/// for a file until the file is re-indexed.
+fn migrate_v11(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE VIRTUAL TABLE symbol_text USING fts5(
+            project,
+            text,
+            content='',
+            contentless_delete=1,
+            tokenize='porter unicode61 remove_diacritics 1'
+        );
+        CREATE TRIGGER symbol_text_delete AFTER DELETE ON symbols
+        BEGIN
+            DELETE FROM symbol_text WHERE rowid = old.id;
+        END;
+        ",
+    )?;
+    tx.execute("INSERT INTO schema_version (version) VALUES (11)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -825,7 +854,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     #[test]

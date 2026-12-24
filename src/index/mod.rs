@@ -26,6 +26,7 @@ pub mod schema;
 pub mod session;
 pub mod std_names;
 mod symbols;
+mod text;
 pub mod vector;
 
 use std::collections::HashMap;
@@ -174,6 +175,7 @@ pub fn index_file(
         &fingerprint,
         language,
         &extracted,
+        &text::symbol_texts(content, &extracted.symbols),
     )?;
 
     tx.commit()?;
@@ -194,6 +196,7 @@ fn index_file_in_tx(
     fingerprint: &str,
     language: &str,
     extracted: &extract::ExtractedAll,
+    texts: &[String],
 ) -> anyhow::Result<usize> {
     // Delete existing symbols for this file within this project
     tx.execute(
@@ -226,7 +229,10 @@ fn index_file_in_tx(
             "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
-        for sym in &extracted.symbols {
+        let mut text_stmt =
+            tx.prepare("INSERT INTO symbol_text (rowid, project, text) VALUES (?1, ?2, ?3)")?;
+        let project = text::project_key(project_id);
+        for (sym, text) in extracted.symbols.iter().zip(texts) {
             stmt.execute(rusqlite::params![
                 sym.name,
                 sym.kind.as_str(),
@@ -237,6 +243,7 @@ fn index_file_in_tx(
                 project_id,
                 sym.parent,
             ])?;
+            text_stmt.execute(rusqlite::params![tx.last_insert_rowid(), project, text])?;
         }
     }
 
@@ -403,6 +410,16 @@ pub fn index_project_filtered(
     index_project_with_id(conn, project_id, root, verbose, skip_patterns, include)
 }
 
+/// What one source file adds to the index.
+struct ExtractedFile<'a> {
+    path: &'a str,
+    language: &'a str,
+    fingerprint: &'a str,
+    extracted: extract::ExtractedAll,
+    /// Searchable text per symbol, in the order of `extracted.symbols`.
+    texts: Vec<String>,
+}
+
 /// Internal: index a project with an already-resolved `project_id`.
 fn index_project_with_id(
     conn: &Connection,
@@ -503,7 +520,7 @@ fn index_project_with_id(
         // Rayon par_iter distributes file parsing across all CPU cores.
         // extract_all is CPU-bound (~4ms/file) and fully thread-safe.
         let t_extract = std::time::Instant::now();
-        let extracted_files: Vec<(String, extract::ExtractedAll, String, String)> = files_to_index
+        let extracted_files: Vec<ExtractedFile> = files_to_index
             .par_iter()
             .map(|(rel_str, content, language, cheap_fp)| {
                 let mut extracted = extract::extract_all(content, language, rel_str);
@@ -511,12 +528,13 @@ fn index_project_with_id(
                 extracted
                     .kg_edges
                     .extend(extract::detect_routes(content, language, rel_str));
-                (
-                    rel_str.clone(),
+                ExtractedFile {
+                    texts: text::symbol_texts(content, &extracted.symbols),
                     extracted,
-                    language.clone(),
-                    cheap_fp.clone(),
-                )
+                    path: rel_str,
+                    language,
+                    fingerprint: cheap_fp,
+                }
             })
             .collect();
         let extract_ms = t_extract.elapsed().as_millis();
@@ -532,8 +550,16 @@ fn index_project_with_id(
              DROP TRIGGER IF EXISTS symbols_fts_update;",
         )?;
 
-        for (rel_str, extracted, language, cheap_fp) in &extracted_files {
-            match index_file_in_tx(&tx, project_id, rel_str, cheap_fp, language, extracted) {
+        for f in &extracted_files {
+            match index_file_in_tx(
+                &tx,
+                project_id,
+                f.path,
+                f.fingerprint,
+                f.language,
+                &f.extracted,
+                &f.texts,
+            ) {
                 Ok(n) => {
                     stats.files_indexed += 1;
                     stats.symbols_indexed += n;
@@ -541,7 +567,7 @@ fn index_project_with_id(
                 Err(e) => {
                     stats.errors += 1;
                     if verbose {
-                        eprintln!("  ⚠ Failed to index {rel_str}: {e}");
+                        eprintln!("  ⚠ Failed to index {}: {e}", f.path);
                     }
                 }
             }
@@ -770,7 +796,7 @@ fn file_fingerprint(content: &str) -> String {
 /// (#807). 4 records the contents of Rust `mod name { .. }` blocks and the default
 /// methods of traits (#877). 5 records calls and methods for every AST language, and
 /// reads `.cs`, `.tsx` and C++ headers with their own grammar (#878).
-const EXTRACTOR_VERSION: u32 = 5;
+const EXTRACTOR_VERSION: u32 = 6;
 
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]

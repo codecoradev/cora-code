@@ -1069,7 +1069,13 @@ fn handle_brain_search(params: &serde_json::Value) -> ToolResult {
     // Same session step as `cora brain` (backend + vector store), but with
     // project-only config: no env/global/API keys (#563).
     crate::index::session::configure_for_search(crate::index::session::ConfigSource::ProjectOnly);
-    match crate::index::brain::brain_search_report(&conn, project_id, query, limit, true) {
+    match crate::index::brain::brain_search_report(
+        &conn,
+        project_id,
+        query,
+        limit,
+        crate::index::brain::QueryKind::Question,
+    ) {
         Ok(report) => {
             let results = report.results;
             if results.is_empty() {

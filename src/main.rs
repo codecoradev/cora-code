@@ -486,8 +486,13 @@ async fn main() -> Result<()> {
             index::session::configure_for_search(index::session::ConfigSource::Full(
                 cli.global.config.as_deref(),
             ));
-            let report =
-                index::brain::brain_search_report(&conn, project_id, &query_str, limit, true)?;
+            let report = index::brain::brain_search_report(
+                &conn,
+                project_id,
+                &query_str,
+                limit,
+                index::brain::QueryKind::Question,
+            )?;
             let diag = &report.diagnostics;
             let results = report.results;
 
@@ -496,8 +501,9 @@ async fn main() -> Result<()> {
             eprintln!(
                 "{}",
                 format!(
-                    "signals: keyword={} vector={} graph={} (terms: {})",
+                    "signals: keyword={} text={} vector={} graph={} (terms: {})",
                     diag.fts_hits,
+                    diag.text_hits,
                     diag.vector_hits,
                     diag.graph_hits,
                     diag.terms.join(", ")

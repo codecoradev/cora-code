@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`cora brain` searches the code itself, not only names (#880).** The words in the body of a symbol and in the comment above it are now a fourth search signal, next to names and signatures, meaning and the call graph. It also serves the MCP tool `brain_search`, the prompt hook and the meaning-based results of `cora explore`. Measured with commit titles as questions (a hit is a file the commit changed): on `uteke` the right file came first for 71% of 80 commits (56% before) and in the top three for 90% (72%); on this repository 78% (61%) and 95% (82%). On 25 hand-written questions the top three had it for 72% (40%). Searching for a symbol by name did not get worse. The index database grows by about 15%. Existing indexes are re-extracted once. The `score` values in the JSON output are larger than before; only their order has a meaning.
+
 ### Fixed
 
 - **Code inside a Rust `mod name { .. }` block is indexed (#877).** The extractor recorded the module name and skipped its body, so most inline unit tests were missing from `search`, `callers` and `impact`. The body is now read like a file, at any depth, and so are the default methods of a `trait`. On a 389-file Rust workspace the index went from 675 to 2,762 of 2,766 test functions, and callers in test code from 24% to 99%; the database there grew from 8.7 MB to 15.6 MB. The dead-code check of `cora review` now skips inline tests and trait methods, as `cora dead-code` already did. Existing indexes are re-extracted once.

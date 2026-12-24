@@ -1,6 +1,6 @@
 //! Brain Mode — hybrid search combining FTS5 + a code embedding model + graph proximity.
 //!
-//! RRF fusion (k=60) merges 3 signal sources into ranked results.
+//! RRF fusion (k=10) merges 4 signal sources into ranked results.
 //! Pattern adopted from uteke `doc_search_hybrid()`.
 //!
 //! Vectors are stored one vecq file per project and model (`index::vector`), rebuilt
@@ -17,7 +17,12 @@ use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
 /// RRF constant (standard value from Cormack et al. 2009).
-const RRF_K: f32 = 60.0;
+const RRF_K: f32 = 10.0;
+
+/// The text of a symbol answers a question better than its name and signature
+/// do, so it counts twice. This and [`RRF_K`] were chosen by measurement (#880):
+/// more weight ranks questions a little better and plain symbol names worse.
+const TEXT_WEIGHT: f32 = 2.0;
 
 /// A brain search result with provenance information.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -30,7 +35,7 @@ pub struct BrainResult {
     pub signature: String,
     /// Fused RRF score (higher = better).
     pub score: f32,
-    /// Which signals contributed: fts, vector, graph.
+    /// Which signals contributed: fts, vector, graph, text.
     pub signals: Vec<String>,
 }
 
@@ -47,7 +52,7 @@ pub enum VectorState {
     /// The index was built with other dimensions than the active embedding.
     DimsMismatch,
     /// The code embedding model is not available (or `brain.embedding: off`):
-    /// the vector signal is off, keyword and graph signals answer alone.
+    /// the vector signal is off, the other signals answer alone.
     Off,
 }
 
@@ -59,6 +64,8 @@ pub struct BrainDiagnostics {
     pub fts_hits: usize,
     pub vector_hits: usize,
     pub graph_hits: usize,
+    /// Matches in function bodies and comments (questions only).
+    pub text_hits: usize,
     pub vector: VectorState,
     /// Embedding tier the project was indexed with (`static` is text-only).
     pub embedding_tier: Option<String>,
@@ -70,8 +77,8 @@ impl BrainDiagnostics {
         let mut out = Vec::new();
         match self.vector {
             VectorState::IndexEmpty => out.push(
-                "vector index is empty or not loaded: results come from keyword and graph \
-                 signals only (run `cora index`)"
+                "vector index is empty or not loaded: results come from keyword, text and \
+                 graph signals only (run `cora index`)"
                     .to_string(),
             ),
             VectorState::DimsMismatch => out.push(
@@ -81,13 +88,13 @@ impl BrainDiagnostics {
             ),
             VectorState::Off => out.push(
                 "vector signal is off (the code embedding model is not available): results come \
-                 from keyword and graph signals only. Run `cora index` with network access once \
+                 from keyword, text and graph signals only. Run `cora index` with network access once \
                  to download the model, or see CORA_EMBED_MODEL_DIR"
                     .to_string(),
             ),
             _ => {}
         }
-        if self.fts_hits == 0 && self.vector_hits > 0 {
+        if self.fts_hits == 0 && self.text_hits == 0 && self.vector_hits > 0 {
             out.push("no keyword matches: every result comes from the vector signal".to_string());
         }
         out
@@ -229,31 +236,43 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     Ok(count)
 }
 
-/// Hybrid brain search: FTS5 + vector KNN + graph proximity → RRF fusion.
+/// Hybrid brain search: FTS5 + vector KNN + graph proximity → RRF fusion. A
+/// question ([`brain_search_report`]) also searches the text of the symbols.
 pub fn brain_search(
     conn: &Connection,
     project_id: i64,
     query: &str,
     limit: usize,
 ) -> Result<Vec<BrainResult>> {
-    Ok(brain_search_report(conn, project_id, query, limit, false)?.results)
+    Ok(brain_search_report(conn, project_id, query, limit, QueryKind::Name)?.results)
+}
+
+/// What the text of a brain search is, which decides how it is searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    /// Words of one symbol name: a match needs all of them. That finds nothing
+    /// for a sentence and left only the (noisy) vector signal (#717).
+    Name,
+    /// The name and signature of a symbol, to find similar ones. It is reduced
+    /// to its content words, and a symbol matching more of them ranks higher.
+    Signature,
+    /// A question: like [`Self::Signature`], and the text of the symbols is
+    /// searched too. A signature must not do that, its `pub`, `fn` and `str`
+    /// are in every body.
+    Question,
 }
 
 /// `brain_search` that also reports which signals found what.
-///
-/// With `natural`, the query is a question: it is reduced to its content words
-/// and a symbol matching more of them ranks higher. The plain mode requires
-/// every word in one symbol name, which finds nothing for a sentence and left
-/// only the (noisy) vector signal (#717).
 pub fn brain_search_report(
     conn: &Connection,
     project_id: i64,
     query: &str,
     limit: usize,
-    natural: bool,
+    kind: QueryKind,
 ) -> Result<BrainReport> {
     let limit = limit.min(50);
     let fetch_limit = limit * 2;
+    let natural = kind != QueryKind::Name;
 
     let terms = if natural {
         question_terms(query)
@@ -267,6 +286,16 @@ pub fn brain_search_report(
     };
     let (vec_hits, vector_state) = vector_search_state(project_id, query, fetch_limit);
     let graph_hits = graph_proximity_search(conn, project_id, &fts_hits, fetch_limit);
+    let text_hits = if kind == QueryKind::Question {
+        crate::index::text::search(conn, project_id, query, STOP_WORDS, fetch_limit).unwrap_or_else(
+            |e| {
+                tracing::warn!("text search error: {e}");
+                Vec::new()
+            },
+        )
+    } else {
+        Vec::new()
+    };
 
     let embedding_tier: Option<String> = conn
         .query_row(
@@ -276,27 +305,19 @@ pub fn brain_search_report(
         )
         .ok();
     // ── RRF Fusion ──────────────────────────────────────────────────────
+    let signals: [(&str, f32, Vec<i64>); 4] = [
+        ("fts", 1.0, fts_hits.iter().map(|h| h.0).collect()),
+        ("vector", 1.0, vec_hits.iter().map(|h| h.0).collect()),
+        ("graph", 1.0, graph_hits.iter().map(|h| h.0).collect()),
+        ("text", TEXT_WEIGHT, text_hits.iter().map(|h| h.0).collect()),
+    ];
     let mut fused: HashMap<i64, (f32, Vec<String>)> = HashMap::new();
-
-    for (rank, (id, _score)) in fts_hits.iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank as f32 + 1.0));
-        let entry = fused.entry(*id).or_insert((0.0, Vec::new()));
-        entry.0 += rrf;
-        entry.1.push("fts".into());
-    }
-
-    for (rank, (id, _sim)) in vec_hits.iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank as f32 + 1.0));
-        let entry = fused.entry(*id).or_insert((0.0, Vec::new()));
-        entry.0 += rrf;
-        entry.1.push("vector".into());
-    }
-
-    for (rank, (id, _depth)) in graph_hits.iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank as f32 + 1.0));
-        let entry = fused.entry(*id).or_insert((0.0, Vec::new()));
-        entry.0 += rrf;
-        entry.1.push("graph".into());
+    for (name, weight, hits) in &signals {
+        for (rank, id) in hits.iter().enumerate() {
+            let entry = fused.entry(*id).or_default();
+            entry.0 += weight / (RRF_K + (rank as f32 + 1.0));
+            entry.1.push((*name).to_string());
+        }
     }
 
     let mut ranked: Vec<_> = fused.into_iter().collect();
@@ -318,6 +339,7 @@ pub fn brain_search_report(
             fts_hits: fts_hits.len(),
             vector_hits: vec_hits.len(),
             graph_hits: graph_hits.len(),
+            text_hits: text_hits.len(),
             vector: vector_state,
             embedding_tier,
         },
@@ -422,7 +444,7 @@ pub fn semantic_matches(
     if room == 0 || text.split_whitespace().count() < 2 {
         return Vec::new();
     }
-    let Ok(report) = brain_search_report(conn, project_id, text, 50, true) else {
+    let Ok(report) = brain_search_report(conn, project_id, text, 50, QueryKind::Question) else {
         return Vec::new();
     };
     report
@@ -692,7 +714,7 @@ pub fn tzif() {}
     fn the_web_search_question_finds_its_answer_by_keyword() {
         let (conn, pid) = fixture();
         let q = "how does web_search pick its backend and read env";
-        let report = brain_search_report(&conn, pid, q, 5, true).unwrap();
+        let report = brain_search_report(&conn, pid, q, 5, QueryKind::Question).unwrap();
         // Only the keyword signal is under test: a vector index on disk (the
         // developer's own) may add hits that carry no `fts` signal.
         let got: Vec<&str> = report
@@ -721,13 +743,46 @@ pub fn tzif() {}
         assert!(report.diagnostics.fts_hits >= 3);
     }
 
+    /// #880: the words of a question that are only in a comment or a body.
+    #[test]
+    fn a_question_finds_a_function_by_its_body_and_comment() {
+        let (conn, pid) = db();
+        let other = conn
+            .query_row(
+                "INSERT INTO projects (root_path, name) VALUES ('/o', 'o') RETURNING id",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        let source = "fn alpha() {\n    parkingMeter();\n}\n\n/// Retries when the server is overloaded.\nfn beta() {}\n";
+        crate::index::index_file(&conn, pid, "a.rs", source, "rs").unwrap();
+        crate::index::index_file(&conn, other, "a.rs", source, "rs").unwrap();
+        let find = |q: &str| -> Vec<String> {
+            let report = brain_search_report(&conn, pid, q, 5, QueryKind::Question).unwrap();
+            let by_text = |r: &BrainResult| r.signals.iter().any(|s| s == "text");
+            let hits = report.results.into_iter().filter(by_text);
+            hits.map(|r| r.name).collect()
+        };
+        assert_eq!(find("what happens on a server overload"), ["beta"]);
+        assert_eq!(find("where is the parking handled"), ["alpha"]);
+
+        // A changed file and a deleted project take their text along.
+        crate::index::index_file(&conn, pid, "a.rs", "fn alpha() {}\n", "rs").unwrap();
+        assert!(find("server overload parking").is_empty());
+        crate::index::schema::delete_project(&conn, other).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM symbol_text", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     /// The plain mode needs every word in one name, so the same sentence finds
     /// nothing by keyword; that is the failure the natural mode fixes.
     #[test]
     fn plain_mode_finds_nothing_for_a_sentence() {
         let (conn, pid) = fixture();
         let q = "how does web_search pick its backend and read env";
-        let plain = brain_search_report(&conn, pid, q, 5, false).unwrap();
+        let plain = brain_search_report(&conn, pid, q, 5, QueryKind::Name).unwrap();
         assert_eq!(plain.diagnostics.fts_hits, 0);
     }
 
@@ -738,6 +793,7 @@ pub fn tzif() {}
             fts_hits: 2,
             vector_hits: 0,
             graph_hits: 0,
+            text_hits: 0,
             vector: VectorState::IndexEmpty,
             embedding_tier: None,
         };
@@ -769,7 +825,7 @@ pub fn tzif() {}
     #[test]
     fn a_search_reports_the_signals_that_answered() {
         let (conn, pid) = fixture();
-        let report = brain_search_report(&conn, pid, "web_search", 5, true).unwrap();
+        let report = brain_search_report(&conn, pid, "web_search", 5, QueryKind::Question).unwrap();
         assert!(report.diagnostics.fts_hits >= 1);
         assert_eq!(report.diagnostics.terms[0], "web_search");
     }
@@ -781,6 +837,7 @@ pub fn tzif() {}
             fts_hits: 0,
             vector_hits: 4,
             graph_hits: 0,
+            text_hits: 0,
             vector: VectorState::Used,
             embedding_tier: Some("potion".to_string()),
         };
@@ -799,6 +856,7 @@ pub fn tzif() {}
             fts_hits: 3,
             vector_hits: 0,
             graph_hits: 0,
+            text_hits: 0,
             vector: VectorState::Off,
             embedding_tier: None,
         };
