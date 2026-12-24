@@ -59,7 +59,7 @@ pub fn find_cora_file(start: &Path) -> std::result::Result<Option<(PathBuf, Cora
 /// so both give the same ignore patterns for a project.
 pub fn load_project_only(start: &Path) -> std::result::Result<Config, CoraError> {
     let mut config = Config::default();
-    let mut root = start.to_path_buf();
+    let mut root = crate::engine::index_bridge::IndexBridge::resolve_root(start);
     if let Some((path, cora)) = find_cora_file(start)? {
         cora.merge_into(&mut config)?;
         root = path.parent().unwrap_or(start).to_path_buf();
@@ -374,8 +374,12 @@ pub fn load_config(
     // #829: ecosystem markers at the project root decide which language
     // built-in ignores are in force. Runs after every source is merged, so
     // `ignore.defaults`/`ignore.keep` keep exactly their documented effect.
-    // The root is the directory holding the effective .cora.yaml, else cwd.
-    let root = config_dir.or_else(|| std::env::current_dir().ok());
+    // The root is the directory holding the effective .cora.yaml, else the
+    // project root found from the cwd, so a subdirectory gives the same set.
+    let root = config_dir.or_else(|| {
+        let cwd = std::env::current_dir().ok()?;
+        Some(crate::engine::index_bridge::IndexBridge::resolve_root(&cwd))
+    });
     if let Some(root) = root {
         crate::config::markers::drop_inactive_marker_gated(&mut config, &root);
     }
@@ -926,6 +930,19 @@ mod tests {
 
     fn project_file(base_url: &str) -> CoraFile {
         CoraFile::from_str(&format!("provider:\n  base_url: {base_url}\n")).unwrap()
+    }
+
+    #[test]
+    fn a_subdirectory_has_the_ignore_patterns_of_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("cmd")).unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module m\n").unwrap();
+        let ignored = |start: &Path| load_project_only(start).unwrap().ignore.files;
+        let root = ignored(dir.path());
+        assert!(root.iter().any(|p| p == "**/*.pb.go"), "{root:?}");
+        assert!(!root.iter().any(|p| p == "**/bin/**"), "{root:?}");
+        assert_eq!(ignored(&dir.path().join("cmd")), root);
     }
 
     #[test]

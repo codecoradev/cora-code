@@ -218,7 +218,9 @@ pub fn refresh_for_query(start: &Path, config: &Config) -> Option<String> {
     let root = bridge.root().to_path_buf();
     let indexed = bridge.parts().is_some_and(|(conn, id)| {
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE project_id = ?1)",
+            "SELECT index_config_hash IS NOT NULL
+                 OR EXISTS(SELECT 1 FROM files WHERE project_id = ?1)
+             FROM projects WHERE id = ?1",
             [id],
             |r| r.get(0),
         )
@@ -502,6 +504,14 @@ mod tests {
             .unwrap()
             .index(false)
             .unwrap();
+        assert_eq!(names(), ["alpha"]);
+
+        // A project without any file left is still an indexed one.
+        fs::remove_file(root.join("src/a.rs")).unwrap();
+        assert_eq!(refresh(), None);
+        assert!(names().is_empty());
+        fs::write(root.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        assert_eq!(refresh(), None);
         assert_eq!(names(), ["alpha"]);
 
         fs::write(root.join("src/new.rs"), "pub fn brand_new() {}\n").unwrap();
