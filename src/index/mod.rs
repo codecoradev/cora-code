@@ -756,8 +756,9 @@ fn file_fingerprint(content: &str) -> String {
 ///
 /// History: 2 records function values passed as arguments and the functions named in
 /// serde attributes as calls (#802). 3 records the parent scope of each definition
-/// (#807).
-const EXTRACTOR_VERSION: u32 = 3;
+/// (#807). 4 records the contents of Rust `mod name { .. }` blocks and the default
+/// methods of traits (#877).
+const EXTRACTOR_VERSION: u32 = 4;
 
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]
