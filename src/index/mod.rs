@@ -614,12 +614,11 @@ fn index_project_with_id(
         let t_db = std::time::Instant::now();
         let tx = write_transaction(conn)?;
 
-        // Disable FTS5 triggers during bulk insert to avoid 3x write amplification.
-        tx.execute_batch(
-            "DROP TRIGGER IF EXISTS symbols_fts_insert;\
-             DROP TRIGGER IF EXISTS symbols_fts_delete;\
-             DROP TRIGGER IF EXISTS symbols_fts_update;",
-        )?;
+        // The names of the new symbols are added to the full-text index in one
+        // statement below: a trigger per row writes far more.
+        tx.execute_batch("DROP TRIGGER IF EXISTS symbols_fts_insert;")?;
+        let last_id: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM symbols", [], |r| r.get(0))?;
 
         for f in &extracted_files {
             match index_file_in_tx(
@@ -644,32 +643,14 @@ fn index_project_with_id(
             }
         }
 
-        // Rebuild FTS5 index from the content table in one shot.
-        // 'rebuild' tells FTS5 to discard its data and re-read from the
-        // external content table (symbols) — much cheaper than per-row triggers.
-        tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])?;
-
-        // Recreate FTS5 triggers for incremental updates after bulk load
+        tx.execute(
+            "INSERT INTO symbols_fts(rowid, name, signature, file)
+             SELECT id, name, signature, file FROM symbols WHERE id > ?1",
+            [last_id],
+        )?;
         tx.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS symbols_fts_insert
-             AFTER INSERT ON symbols
+            "CREATE TRIGGER symbols_fts_insert AFTER INSERT ON symbols
              BEGIN
-                 INSERT INTO symbols_fts(rowid, name, signature, file)
-                 VALUES (new.id, new.name, new.signature, new.file);
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS symbols_fts_delete
-             AFTER DELETE ON symbols
-             BEGIN
-                 INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, file)
-                 VALUES ('delete', old.id, old.name, old.signature, old.file);
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS symbols_fts_update
-             AFTER UPDATE ON symbols
-             BEGIN
-                 INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, file)
-                 VALUES ('delete', old.id, old.name, old.signature, old.file);
                  INSERT INTO symbols_fts(rowid, name, signature, file)
                  VALUES (new.id, new.name, new.signature, new.file);
              END;",

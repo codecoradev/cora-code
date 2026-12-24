@@ -11,24 +11,20 @@ pub(crate) fn node_text(node: &tree_sitter::Node, source: &str) -> String {
     node.utf8_text(source.as_bytes()).unwrap_or("").to_string()
 }
 
+/// The first and the last line of a node. Read from its byte range: this runs
+/// for every symbol, so it must not go through the lines of the whole file.
 pub(crate) fn signature_for_node(node: &tree_sitter::Node, source: &str) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let start_row = node.start_position().row;
-    let end_row = node.end_position().row;
-    let start_col = node.start_position().column;
-    let end_col = node.end_position().column;
-    if start_row >= lines.len() {
-        return String::new();
+    let text = byte_slice(source, node.start_byte(), node.end_byte());
+    let line = |l: &str| l.strip_suffix('\r').unwrap_or(l).to_string();
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text.to_string();
+    };
+    let first = line(first);
+    let last = rest.rsplit_once('\n').map_or(rest, |(_, last)| last);
+    if last.is_empty() && node.end_byte() >= source.len() {
+        return first; // the node ends with the file's final newline
     }
-    let first = byte_slice(lines[start_row], start_col, lines[start_row].len());
-    if start_row == end_row {
-        byte_slice(lines[start_row], start_col, end_col).to_string()
-    } else if end_row < lines.len() {
-        let last = byte_slice(lines[end_row], 0, end_col);
-        format!("{first}\n...\n{last}")
-    } else {
-        first.to_string()
-    }
+    format!("{first}\n...\n{last}")
 }
 
 /// Slice a line by tree-sitter's byte columns, clamped to UTF-8 char
@@ -380,5 +376,31 @@ pub(crate) fn token_tree_calls(
                 caller_type: self_type.map(str::to_string),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first and the last line of a node, whatever the line endings are.
+    #[test]
+    fn a_signature_is_the_first_and_the_last_line_of_the_node() {
+        let signature = |source: &str| {
+            let language = crate::index::get_language("rs").unwrap();
+            let tree = crate::index::parse(source.as_bytes(), language).unwrap();
+            let node = find_child_by_kind(&tree.root_node(), &["function_item"]).unwrap();
+            signature_for_node(&node, source)
+        };
+        assert_eq!(signature("mod m;\n fn a() {}  // é\n"), "fn a() {}");
+        assert_eq!(signature("fn a() {\n  1;\n  }\n"), "fn a() {\n...\n  }");
+        assert_eq!(signature("fn é() {\r\n}\r\n"), "fn é() {\n...\n}");
+        let root = |source: &str| {
+            let language = crate::index::get_language("rs").unwrap();
+            let tree = crate::index::parse(source.as_bytes(), language).unwrap();
+            signature_for_node(&tree.root_node(), source)
+        };
+        assert_eq!(root("mod a;\nmod b;\n"), "mod a;");
+        assert_eq!(root("mod a;\nmod b;"), "mod a;\n...\nmod b;");
     }
 }

@@ -156,12 +156,11 @@ fn project_vector_path(project_id: i64) -> std::path::PathBuf {
     vector::project_file(project_id, active_backend().tag())
 }
 
-/// Embed every symbol of a project and replace its vector file.
+/// Bring the project's vector file in line with its symbols and replace it.
 ///
-/// The project's whole vector file is rebuilt (embedding is tens of thousands
-/// of symbols per second), so it never holds a vector of a symbol that no longer
-/// exists, and nothing is shared with other projects. Returns the number of
-/// symbols embedded.
+/// Only new symbols are embedded, and vectors of symbols that no longer exist
+/// are removed; nothing is shared with other projects. Returns the number of
+/// symbols of the project.
 pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     if active_backend() == Backend::Off {
         // No model, no vectors: drop what an earlier model left so nothing stale is read.
@@ -187,27 +186,39 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         return Ok(0);
     }
 
-    let texts: Vec<String> = rows
-        .iter()
-        .map(|(_, name, signature)| {
-            if signature.is_empty() || signature == name {
-                name.clone()
-            } else {
-                format!("{name} {signature}")
-            }
-        })
-        .collect();
-
-    let t_compute = std::time::Instant::now();
-    let vectors = embed_batch_dispatch(&texts);
-    let compute_ms = t_compute.elapsed().as_millis();
-    let dims = vectors.first().map_or_else(active_dims, Vec::len);
+    let embed = |positions: &[usize]| {
+        let texts: Vec<String> = positions
+            .iter()
+            .map(|i| {
+                let (_, name, signature) = &rows[*i];
+                if signature.is_empty() || signature == name {
+                    name.clone()
+                } else {
+                    format!("{name} {signature}")
+                }
+            })
+            .collect();
+        embed_batch_dispatch(&texts)
+    };
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let dims = active_dims();
     let count = rows.len();
+    // A vector file may be older than this database (`cora.db` deleted by hand,
+    // or an interrupted first run): its ids then mean other symbols.
+    let embedded_before: bool = conn.query_row(
+        "SELECT last_embedded_at IS NOT NULL FROM projects WHERE id = ?1",
+        rusqlite::params![project_id],
+        |row| row.get(0),
+    )?;
 
     let t_write = std::time::Instant::now();
-    ProjectVectors::build(dims, rows.iter().map(|r| r.0).zip(vectors))
-        .save(&path)
-        .context("save the project's vectors")?;
+    let vectors = if embedded_before {
+        ProjectVectors::refresh(&path, dims, &ids, embed)
+    } else {
+        let all: Vec<usize> = (0..count).collect();
+        ProjectVectors::build(dims, ids.iter().copied().zip(embed(&all)))
+    };
+    vectors.save(&path).context("save the project's vectors")?;
     vector::forget(&path);
     let write_ms = t_write.elapsed().as_millis();
 
@@ -231,7 +242,7 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     )?;
 
     tracing::info!(
-        "Embedded {count} symbols for project {project_id} (embed {compute_ms} ms, write {write_ms} ms, provider={provider}, dims={dims})",
+        "Embedded {count} symbols for project {project_id} ({write_ms} ms, provider={provider}, dims={dims})",
     );
     Ok(count)
 }
