@@ -3,12 +3,12 @@
 // ! Provides proper AST-based symbol and edge extraction using tree-sitter.
 // ! Only compiled when the `tree-sitter` feature is enabled.
 
+use crate::index::callee::callee;
 use crate::index::edge::{AstEdge, EdgeKind};
 use crate::index::extract::ExtractedDef;
 use crate::index::matcher::{
-    callee_qualifier, find_child_by_kind, first_type_identifier, function_references,
-    local_bindings, node_name, node_text, node_trait, node_type, normalize_callee_name,
-    serde_attribute_calls, signature_for_node, token_tree_calls,
+    find_child_by_kind, first_type_identifier, function_references, local_bindings, node_name,
+    node_text, node_trait, node_type, serde_attribute_calls, signature_for_node, token_tree_calls,
 };
 use crate::index::symbols::SymbolKind;
 use std::collections::HashSet;
@@ -91,6 +91,7 @@ pub fn extract(content: &str, language: &str, file_path: &str) -> (Vec<AstNode>,
         return extract_svelte(content, file_path);
     }
 
+    let language = grammar_for(language, file_path, content);
     let lang = match get_language(language) {
         Some(l) => l,
         None => return (Vec::new(), Vec::new()),
@@ -101,7 +102,7 @@ pub fn extract(content: &str, language: &str, file_path: &str) -> (Vec<AstNode>,
         None => return (Vec::new(), Vec::new()),
     };
 
-    match language {
+    let (nodes, mut edges) = match language {
         "rs" => extract_rust(&tree.root_node(), content, file_path),
         "go" => extract_go(&tree.root_node(), content, file_path),
         "py" | "pyi" => extract_python(&tree.root_node(), content, file_path),
@@ -109,16 +110,87 @@ pub fn extract(content: &str, language: &str, file_path: &str) -> (Vec<AstNode>,
             extract_typescript(&tree.root_node(), content, file_path)
         }
         "java" => extract_java(&tree.root_node(), content, file_path),
-        "c" | "h" => extract_c(&tree.root_node(), content, file_path),
-        "cpp" | "cc" | "cxx" | "hpp" | "hxx" => extract_cpp(&tree.root_node(), content, file_path),
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hxx" => {
+            extract_cpp(&tree.root_node(), content, file_path)
+        }
         "cs" => extract_csharp(&tree.root_node(), content, file_path),
         "rb" => extract_ruby(&tree.root_node(), content, file_path),
         "php" => extract_php(&tree.root_node(), content, file_path),
         "scala" | "sc" => extract_scala(&tree.root_node(), content, file_path),
         _ => (Vec::new(), Vec::new()),
+    };
+    if language != "rs" {
+        clear_inherited_qualifiers(&nodes, &mut edges);
+    }
+    (nodes, edges)
+}
+
+/// The grammar for a file. `language` is the project-wide language key, which
+/// has one key for `.ts` and `.tsx` and one for C and C++ headers; the grammars
+/// differ.
+fn grammar_for<'a>(language: &'a str, file_path: &str, content: &str) -> &'a str {
+    let ext = file_path.rsplit('.').next().unwrap_or("");
+    match language {
+        "ts" if ext.eq_ignore_ascii_case("tsx") => "tsx",
+        "h" if !ext.eq_ignore_ascii_case("h") => "cpp",
+        "h" if content.lines().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("class ") || l.starts_with("namespace ") || l.starts_with("template")
+        }) =>
+        {
+            "cpp"
+        }
+        _ => language,
     }
 }
+
+/// `self.save()` goes through the enclosing class only when that class defines
+/// `save`. An inherited method lives on a type this file may not show, so the
+/// call becomes ambiguous rather than wrong. Rust has no inheritance.
+fn clear_inherited_qualifiers(nodes: &[AstNode], edges: &mut [AstEdge]) {
+    let own: HashSet<(&str, &str)> = nodes
+        .iter()
+        .filter_map(|n| Some((n.parent.as_deref()?, n.name.as_str())))
+        .collect();
+    for e in edges.iter_mut().filter(|e| e.kind == EdgeKind::Calls) {
+        if let Some(q) = e.qualifier.as_deref()
+            && e.caller_type.as_deref() == Some(q)
+            && !own.contains(&(q, e.target.as_str()))
+        {
+            e.qualifier = None;
+        }
+    }
+}
+
 // ─── Helpers ───────────────────────────────────────────────────────────
+
+/// Record a function or a method and the calls in its body. With an `owner` it
+/// is a method of that class.
+fn push_callable(
+    node: &tree_sitter::Node,
+    name: String,
+    owner: Option<&str>,
+    source: &str,
+    file_path: &str,
+    nodes: &mut Vec<AstNode>,
+    edges: &mut Vec<AstEdge>,
+) {
+    if name.is_empty() {
+        return;
+    }
+    extract_calls_in_impl(node, source, file_path, &name, owner, edges);
+    nodes.push(AstNode {
+        name,
+        kind: match owner {
+            Some(_) => SymbolKind::Method,
+            None => SymbolKind::Function,
+        },
+        file: file_path.to_string(),
+        line: (node.start_position().row + 1) as u32,
+        signature: signature_for_node(node, source),
+        parent: owner.map(str::to_string),
+    });
+}
 
 // ─── Rust ──────────────────────────────────────────────────────────────
 
@@ -346,22 +418,16 @@ fn extract_calls_in_impl(
         locals: &HashSet<String>,
         edges: &mut Vec<AstEdge>,
     ) {
-        if node.kind() == "call_expression" {
-            if let Some(fn_node) = node.child_by_field_name("function") {
-                let raw = node_text(&fn_node, source);
-                let callee = normalize_callee_name(&raw);
-                if !callee.is_empty() {
-                    edges.push(AstEdge {
-                        source: caller.to_string(),
-                        kind: EdgeKind::Calls,
-                        target: callee.to_string(),
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        qualifier: callee_qualifier(&fn_node, source, self_type),
-                        caller_type: self_type.map(str::to_string),
-                    });
-                }
-            }
+        if let Some(callee) = callee(node, source, self_type) {
+            edges.push(AstEdge {
+                source: caller.to_string(),
+                kind: EdgeKind::Calls,
+                target: callee.name,
+                file: file_path.to_string(),
+                line: (node.start_position().row + 1) as u32,
+                qualifier: callee.qualifier,
+                caller_type: self_type.map(str::to_string),
+            });
         }
         // `.map(helper)`, `.map(Type::make)`: a function passed as a value is called
         // by the function that passes it, although there is no `call_expression`.
@@ -534,23 +600,27 @@ fn extract_python(
 ) -> (Vec<AstNode>, Vec<AstEdge>) {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    let mut cursor = root.walk();
+    walk_python(root, None, source, file_path, &mut nodes, &mut edges);
+    (nodes, edges)
+}
 
-    for child in root.children(&mut cursor) {
+/// The definitions in a file, or in the body of the class `owner`.
+fn walk_python(
+    parent: &tree_sitter::Node,
+    owner: Option<&str>,
+    source: &str,
+    file_path: &str,
+    nodes: &mut Vec<AstNode>,
+    edges: &mut Vec<AstEdge>,
+) {
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        // `@decorator` wraps the definition it applies to.
+        let child = child.child_by_field_name("definition").unwrap_or(child);
         match child.kind() {
             "function_definition" => {
                 let name = node_name(&child, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (child.start_position().row + 1) as u32,
-                        signature: signature_for_node(&child, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(&child, source, file_path, &name, &mut edges);
-                }
+                push_callable(&child, name, owner, source, file_path, nodes, edges);
             }
             "class_definition" => {
                 let name = node_name(&child, source);
@@ -587,29 +657,8 @@ fn extract_python(
                         signature: signature_for_node(&child, source),
                         parent: None,
                     });
-                    // Extract methods inside class body
                     if let Some(body) = find_child_by_kind(&child, &["block"]) {
-                        let mut mc = body.walk();
-                        if mc.goto_first_child() {
-                            loop {
-                                if mc.node().kind() == "function_definition" {
-                                    let mname = node_name(&mc.node(), source);
-                                    if !mname.is_empty() {
-                                        nodes.push(AstNode {
-                                            name: mname,
-                                            kind: SymbolKind::Method,
-                                            file: file_path.to_string(),
-                                            line: (mc.node().start_position().row + 1) as u32,
-                                            signature: signature_for_node(&mc.node(), source),
-                                            parent: Some(name.clone()),
-                                        });
-                                    }
-                                }
-                                if !mc.goto_next_sibling() {
-                                    break;
-                                }
-                            }
-                        }
+                        walk_python(&body, Some(&name), source, file_path, nodes, edges);
                     }
                 }
             }
@@ -627,7 +676,6 @@ fn extract_python(
             _ => {}
         }
     }
-    (nodes, edges)
 }
 
 // ─── TypeScript ─────────────────────────────────────────────────────
@@ -664,7 +712,7 @@ fn extract_typescript(
                     extract_calls_from_node(node, source, file_path, &name, edges);
                 }
             }
-            "class_declaration" => {
+            "class_declaration" | "abstract_class_declaration" => {
                 let name = node_name(node, source);
                 if !name.is_empty() {
                     let line = (node.start_position().row + 1) as u32;
@@ -779,24 +827,27 @@ fn extract_typescript(
                     });
                     if let Some(body) = find_child_by_kind(node, &["class_body"]) {
                         let mut mc = body.walk();
-                        if mc.goto_first_child() {
-                            loop {
-                                if mc.node().kind() == "method_definition" {
-                                    let mname = node_name(&mc.node(), source);
-                                    if !mname.is_empty() {
-                                        nodes.push(AstNode {
-                                            name: mname,
-                                            kind: SymbolKind::Method,
-                                            file: file_path.to_string(),
-                                            line: (mc.node().start_position().row + 1) as u32,
-                                            signature: signature_for_node(&mc.node(), source),
-                                            parent: Some(name.clone()),
-                                        });
-                                    }
+                        for member in body.children(&mut mc) {
+                            let is_method = match member.kind() {
+                                "method_definition" => true,
+                                // `handle = () => { .. }` (JS and TS name the node differently)
+                                "field_definition" | "public_field_definition" => {
+                                    member.child_by_field_name("value").is_some_and(|v| {
+                                        matches!(v.kind(), "arrow_function" | "function_expression")
+                                    })
                                 }
-                                if !mc.goto_next_sibling() {
-                                    break;
-                                }
+                                _ => false,
+                            };
+                            if is_method {
+                                let mname = member
+                                    .child_by_field_name("name")
+                                    .or_else(|| member.child_by_field_name("property"))
+                                    .map(|n| node_text(&n, source))
+                                    .unwrap_or_default();
+                                let owner = Some(name.as_str());
+                                push_callable(
+                                    &member, mname, owner, source, file_path, nodes, edges,
+                                );
                             }
                         }
                     }
@@ -1044,6 +1095,7 @@ fn extract_svelte(content: &str, file_path: &str) -> (Vec<AstNode>, Vec<AstEdge>
         all_edges.extend(edges);
     }
 
+    clear_inherited_qualifiers(&all_nodes, &mut all_edges);
     (all_nodes, all_edges)
 }
 
@@ -1178,6 +1230,57 @@ fn extract_java(
     let mut edges = Vec::new();
     let mut cursor = root.walk();
 
+    /// Methods, fields and nested types of a class, interface, enum or record.
+    /// An interface method without a body is a declaration and is skipped.
+    fn java_members(
+        ty: &tree_sitter::Node,
+        owner: &str,
+        source: &str,
+        file_path: &str,
+        nodes: &mut Vec<AstNode>,
+        edges: &mut Vec<AstEdge>,
+    ) {
+        let body = ty.child_by_field_name("body").or_else(|| {
+            // The members of an enum sit one level below its constants.
+            (ty.kind() == "enum_body_declarations").then_some(*ty)
+        });
+        let Some(body) = body else {
+            return;
+        };
+        let mut cursor = body.walk();
+        for member in body.children(&mut cursor) {
+            match member.kind() {
+                "method_declaration"
+                    if body.kind() == "interface_body"
+                        && member.child_by_field_name("body").is_none() => {}
+                "method_declaration" | "constructor_declaration" => {
+                    let name = node_name(&member, source);
+                    push_callable(&member, name, Some(owner), source, file_path, nodes, edges);
+                }
+                "field_declaration" => {
+                    let mut fields = member.walk();
+                    for field in member.children(&mut fields) {
+                        let name = node_name(&field, source);
+                        if field.kind() == "variable_declarator" && !name.is_empty() {
+                            nodes.push(AstNode {
+                                name,
+                                kind: SymbolKind::Variable,
+                                file: file_path.to_string(),
+                                line: (field.start_position().row + 1) as u32,
+                                signature: signature_for_node(&field, source),
+                                parent: Some(owner.to_string()),
+                            });
+                        }
+                    }
+                }
+                "enum_body_declarations" => {
+                    java_members(&member, owner, source, file_path, nodes, edges);
+                }
+                _ => walk_java(&member, source, file_path, nodes, edges),
+            }
+        }
+    }
+
     fn walk_java(
         node: &tree_sitter::Node,
         source: &str,
@@ -1186,7 +1289,7 @@ fn extract_java(
         edges: &mut Vec<AstEdge>,
     ) {
         match node.kind() {
-            "class_declaration" => {
+            "class_declaration" | "record_declaration" => {
                 let name = node_name(node, source);
                 if !name.is_empty() {
                     let line = (node.start_position().row + 1) as u32;
@@ -1236,87 +1339,26 @@ fn extract_java(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
-                    // Methods inside class body
-                    if let Some(body) = find_child_by_kind(node, &["class_body", "block"]) {
-                        let mut mc = body.walk();
-                        if mc.goto_first_child() {
-                            loop {
-                                let mn = mc.node();
-                                if mn.kind() == "method_declaration"
-                                    || mn.kind() == "constructor_declaration"
-                                {
-                                    let mname = node_name(&mn, source);
-                                    if !mname.is_empty() {
-                                        nodes.push(AstNode {
-                                            name: mname,
-                                            kind: SymbolKind::Method,
-                                            file: file_path.to_string(),
-                                            line: (mn.start_position().row + 1) as u32,
-                                            signature: signature_for_node(&mn, source),
-                                            parent: Some(name.clone()),
-                                        });
-                                    }
-                                } else if mn.kind() == "field_declaration" {
-                                    let mut fc = mn.walk();
-                                    if fc.goto_first_child() {
-                                        loop {
-                                            if fc.node().kind() == "variable_declarator" {
-                                                let fname = node_name(&fc.node(), source);
-                                                if !fname.is_empty() {
-                                                    nodes.push(AstNode {
-                                                        name: fname,
-                                                        kind: SymbolKind::Variable,
-                                                        file: file_path.to_string(),
-                                                        line: (fc.node().start_position().row + 1)
-                                                            as u32,
-                                                        signature: signature_for_node(
-                                                            &fc.node(),
-                                                            source,
-                                                        ),
-                                                        parent: Some(name.clone()),
-                                                    });
-                                                }
-                                            }
-                                            if !fc.goto_next_sibling() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if !mc.goto_next_sibling() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    java_members(node, &name, source, file_path, nodes, edges);
                 }
             }
             "interface_declaration" => {
                 let name = node_name(node, source);
                 if !name.is_empty() {
                     nodes.push(AstNode {
-                        name,
+                        name: name.clone(),
                         kind: SymbolKind::Interface,
                         file: file_path.to_string(),
                         line: (node.start_position().row + 1) as u32,
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
+                    java_members(node, &name, source, file_path, nodes, edges);
                 }
             }
             "method_declaration" => {
                 let name = node_name(node, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(node, source, file_path, &name, edges);
-                }
+                push_callable(node, name, None, source, file_path, nodes, edges);
             }
             "import_declaration" => {
                 edges.push(AstEdge {
@@ -1333,13 +1375,14 @@ fn extract_java(
                 let name = node_name(node, source);
                 if !name.is_empty() {
                     nodes.push(AstNode {
-                        name,
+                        name: name.clone(),
                         kind: SymbolKind::Enum,
                         file: file_path.to_string(),
                         line: (node.start_position().row + 1) as u32,
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
+                    java_members(node, &name, source, file_path, nodes, edges);
                 }
             }
             _ => {}
@@ -1352,106 +1395,7 @@ fn extract_java(
     (nodes, edges)
 }
 
-// ─── C ─────────────────────────────────────────────────────────────
-
-fn extract_c(
-    root: &tree_sitter::Node,
-    source: &str,
-    file_path: &str,
-) -> (Vec<AstNode>, Vec<AstEdge>) {
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
-    let mut cursor = root.walk();
-
-    for child in root.children(&mut cursor) {
-        match child.kind() {
-            "function_definition" => {
-                let name = node_name(&child, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (child.start_position().row + 1) as u32,
-                        signature: signature_for_node(&child, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(&child, source, file_path, &name, &mut edges);
-                }
-            }
-            "struct_specifier" => {
-                let name = node_name(&child, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name,
-                        kind: SymbolKind::Struct,
-                        file: file_path.to_string(),
-                        line: (child.start_position().row + 1) as u32,
-                        signature: signature_for_node(&child, source),
-                        parent: None,
-                    });
-                }
-            }
-            "enum_specifier" => {
-                let name = node_name(&child, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name,
-                        kind: SymbolKind::Enum,
-                        file: file_path.to_string(),
-                        line: (child.start_position().row + 1) as u32,
-                        signature: signature_for_node(&child, source),
-                        parent: None,
-                    });
-                }
-            }
-            "type_definition" => {
-                let name = node_name(&child, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name,
-                        kind: SymbolKind::TypeAlias,
-                        file: file_path.to_string(),
-                        line: (child.start_position().row + 1) as u32,
-                        signature: signature_for_node(&child, source),
-                        parent: None,
-                    });
-                }
-            }
-            "preproc_include" => {
-                let mut pc = child.walk();
-                if pc.goto_first_child() {
-                    loop {
-                        if pc.node().kind() == "string_literal"
-                            || pc.node().kind() == "system_lib_string"
-                        {
-                            let inc = node_text(&pc.node(), source).trim_matches('"').to_string();
-                            if !inc.is_empty() {
-                                edges.push(AstEdge {
-                                    source: file_path.to_string(),
-                                    kind: EdgeKind::Imports,
-                                    target: inc,
-                                    file: file_path.to_string(),
-                                    line: (child.start_position().row + 1) as u32,
-                                    qualifier: None,
-                                    caller_type: None,
-                                });
-                            }
-                            break;
-                        }
-                        if !pc.goto_next_sibling() {
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (nodes, edges)
-}
-
-// ─── C++ ───────────────────────────────────────────────────────────
+// ─── C and C++ ───────────────────────────────────────────────────────────
 
 fn extract_cpp(
     root: &tree_sitter::Node,
@@ -1460,10 +1404,68 @@ fn extract_cpp(
 ) -> (Vec<AstNode>, Vec<AstEdge>) {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    let mut cursor = root.walk();
+
+    /// The name a definition declares, with the class or namespace it is
+    /// qualified by. The name sits below pointer, reference and function
+    /// declarators: `Foo *A::make(int)` gives `make` and `A`.
+    fn declared_name(def: &tree_sitter::Node, source: &str) -> Option<(String, Option<String>)> {
+        let mut node = def.child_by_field_name("declarator")?;
+        let mut scope = None;
+        loop {
+            node = match node.kind() {
+                "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
+                | "operator_name" => return Some((node_text(&node, source), scope)),
+                "operator_cast" => {
+                    let text = node_text(&node, source);
+                    return Some((text.split('(').next()?.trim().to_string(), scope));
+                }
+                "qualified_identifier" => {
+                    scope = node.child_by_field_name("scope").map(|s| {
+                        let text = node_text(&s, source);
+                        text.split('<').next().unwrap_or("").to_string()
+                    });
+                    node.child_by_field_name("name")?
+                }
+                "template_function" | "template_method" => node.child_by_field_name("name")?,
+                _ => {
+                    let mut c = node.walk();
+                    let inner = node.named_children(&mut c).find(|n| {
+                        n.kind().ends_with("declarator") || n.kind().ends_with("identifier")
+                    });
+                    node.child_by_field_name("declarator").or(inner)?
+                }
+            };
+        }
+    }
+
+    /// `Inner` for `class Outer<T>::Inner { .. }`, the name its methods and its
+    /// constructor calls use.
+    fn type_name(def: &tree_sitter::Node, source: &str) -> String {
+        let mut name = def.child_by_field_name("name");
+        while let Some(n) = name.filter(|n| n.kind() == "qualified_identifier") {
+            name = n.child_by_field_name("name");
+        }
+        name.map(|n| node_text(&n, source)).unwrap_or_default()
+    }
+
+    /// Walk the definitions below `node` that belong to the class `owner`.
+    fn walk_children(
+        node: &tree_sitter::Node,
+        owner: Option<&str>,
+        source: &str,
+        file_path: &str,
+        nodes: &mut Vec<AstNode>,
+        edges: &mut Vec<AstEdge>,
+    ) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            walk_cpp(&child, owner, source, file_path, nodes, edges);
+        }
+    }
 
     fn walk_cpp(
         node: &tree_sitter::Node,
+        owner: Option<&str>,
         source: &str,
         file_path: &str,
         nodes: &mut Vec<AstNode>,
@@ -1471,21 +1473,13 @@ fn extract_cpp(
     ) {
         match node.kind() {
             "function_definition" => {
-                let name = node_name(node, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(node, source, file_path, &name, edges);
+                if let Some((name, scope)) = declared_name(node, source) {
+                    let owner = scope.as_deref().or(owner);
+                    push_callable(node, name, owner, source, file_path, nodes, edges);
                 }
             }
             "class_specifier" => {
-                let name = node_name(node, source);
+                let name = type_name(node, source);
                 if !name.is_empty() {
                     let line = (node.start_position().row + 1) as u32;
                     // Inheritance
@@ -1521,46 +1515,25 @@ fn extract_cpp(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
-                    // Methods inside class body
-                    if let Some(body) =
-                        find_child_by_kind(node, &["field_declaration_list", "class_body"])
-                    {
-                        let mut mc = body.walk();
-                        if mc.goto_first_child() {
-                            loop {
-                                let mn = mc.node();
-                                if mn.kind() == "function_definition" {
-                                    let mname = node_name(&mn, source);
-                                    if !mname.is_empty() {
-                                        nodes.push(AstNode {
-                                            name: mname,
-                                            kind: SymbolKind::Method,
-                                            file: file_path.to_string(),
-                                            line: (mn.start_position().row + 1) as u32,
-                                            signature: signature_for_node(&mn, source),
-                                            parent: Some(name.clone()),
-                                        });
-                                    }
-                                }
-                                if !mc.goto_next_sibling() {
-                                    break;
-                                }
-                            }
-                        }
+                    if let Some(body) = node.child_by_field_name("body") {
+                        walk_children(&body, Some(&name), source, file_path, nodes, edges);
                     }
                 }
             }
             "struct_specifier" => {
-                let name = node_name(node, source);
+                let name = type_name(node, source);
                 if !name.is_empty() {
                     nodes.push(AstNode {
-                        name,
+                        name: name.clone(),
                         kind: SymbolKind::Struct,
                         file: file_path.to_string(),
                         line: (node.start_position().row + 1) as u32,
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
+                    if let Some(body) = node.child_by_field_name("body") {
+                        walk_children(&body, Some(&name), source, file_path, nodes, edges);
+                    }
                 }
             }
             "enum_specifier" => {
@@ -1587,33 +1560,40 @@ fn extract_cpp(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
-                    // Recurse into namespace body
                     if let Some(body) = find_child_by_kind(node, &["declaration_list"]) {
-                        let mut nc = body.walk();
-                        if nc.goto_first_child() {
-                            loop {
-                                walk_cpp(&nc.node(), source, file_path, nodes, edges);
-                                if !nc.goto_next_sibling() {
-                                    break;
-                                }
-                            }
-                        }
+                        walk_children(&body, None, source, file_path, nodes, edges);
                     }
                 }
             }
-            "template_declaration" => {
-                // Unwrap template and recurse into inner declaration
-                let mut tc = node.walk();
-                if tc.goto_first_child() {
-                    loop {
-                        let inner = tc.node();
-                        if inner.kind() != "template" && inner.kind() != ">" {
-                            walk_cpp(&inner, source, file_path, nodes, edges);
-                        }
-                        if !tc.goto_next_sibling() {
-                            break;
-                        }
-                    }
+            // A header keeps all of its code inside an include guard, and often
+            // inside `extern "C"`.
+            "template_declaration"
+            | "preproc_if"
+            | "preproc_ifdef"
+            | "preproc_else"
+            | "preproc_elif"
+            | "linkage_specification"
+            | "declaration_list" => {
+                walk_children(node, owner, source, file_path, nodes, edges);
+            }
+            // A type nested in a class is the type of a field declaration.
+            "field_declaration" => {
+                if let Some(ty) = node.child_by_field_name("type")
+                    && ty.child_by_field_name("body").is_some()
+                {
+                    walk_cpp(&ty, owner, source, file_path, nodes, edges);
+                }
+            }
+            "type_definition" => {
+                if let Some((name, _)) = declared_name(node, source) {
+                    nodes.push(AstNode {
+                        name,
+                        kind: SymbolKind::TypeAlias,
+                        file: file_path.to_string(),
+                        line: (node.start_position().row + 1) as u32,
+                        signature: signature_for_node(node, source),
+                        parent: None,
+                    });
                 }
             }
             "preproc_include" => {
@@ -1647,9 +1627,7 @@ fn extract_cpp(
         }
     }
 
-    for child in root.children(&mut cursor) {
-        walk_cpp(&child, source, file_path, &mut nodes, &mut edges);
-    }
+    walk_children(root, None, source, file_path, &mut nodes, &mut edges);
     (nodes, edges)
 }
 
@@ -1733,25 +1711,31 @@ fn extract_csharp(
                         if mc.goto_first_child() {
                             loop {
                                 let mn = mc.node();
-                                if mn.kind() == "method_declaration"
-                                    || mn.kind() == "constructor_declaration"
-                                {
-                                    let mname = node_name(&mn, source);
-                                    if !mname.is_empty() {
+                                let mname = node_name(&mn, source);
+                                match mn.kind() {
+                                    "method_declaration" | "constructor_declaration" => {
+                                        push_callable(
+                                            &mn,
+                                            mname,
+                                            Some(&name),
+                                            source,
+                                            file_path,
+                                            nodes,
+                                            edges,
+                                        );
+                                    }
+                                    "property_declaration" if !mname.is_empty() => {
+                                        // An accessor body calls like a method does.
+                                        extract_calls_in_impl(
+                                            &mn,
+                                            source,
+                                            file_path,
+                                            &mname,
+                                            Some(&name),
+                                            edges,
+                                        );
                                         nodes.push(AstNode {
                                             name: mname,
-                                            kind: SymbolKind::Method,
-                                            file: file_path.to_string(),
-                                            line: (mn.start_position().row + 1) as u32,
-                                            signature: signature_for_node(&mn, source),
-                                            parent: Some(name.clone()),
-                                        });
-                                    }
-                                } else if mn.kind() == "property_declaration" {
-                                    let pname = node_name(&mn, source);
-                                    if !pname.is_empty() {
-                                        nodes.push(AstNode {
-                                            name: pname,
                                             kind: SymbolKind::Variable,
                                             file: file_path.to_string(),
                                             line: (mn.start_position().row + 1) as u32,
@@ -1759,6 +1743,7 @@ fn extract_csharp(
                                             parent: Some(name.clone()),
                                         });
                                     }
+                                    _ => walk_csharp(&mn, source, file_path, nodes, edges),
                                 }
                                 if !mc.goto_next_sibling() {
                                     break;
@@ -1783,19 +1768,9 @@ fn extract_csharp(
             }
             "method_declaration" => {
                 let name = node_name(node, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(node, source, file_path, &name, edges);
-                }
+                push_callable(node, name, None, source, file_path, nodes, edges);
             }
-            "namespace_declaration" => {
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
                 let name = node_name(node, source);
                 if !name.is_empty() {
                     nodes.push(AstNode {
@@ -1842,70 +1817,86 @@ fn extract_csharp(
 
 // ─── Ruby ──────────────────────────────────────────────────────────
 
-/// Walk a Ruby class/module node to extract method definitions.
-/// Handles the tree-sitter-ruby `body_statement` wrapper that sits
-/// between the class/module node and its method children.
-fn extract_methods_from_ruby_node(
-    parent: &tree_sitter::Node,
+/// Record a Ruby method. A bare name in its body is a call unless the method
+/// assigns it or takes it as a parameter: `b` and `b()` are the same call.
+fn push_ruby_method(
+    method: &tree_sitter::Node,
+    owner: Option<&str>,
     source: &str,
     file_path: &str,
-    parent_name: &str,
     nodes: &mut Vec<AstNode>,
+    edges: &mut Vec<AstEdge>,
 ) {
-    let mut mc = parent.walk();
-    if mc.goto_first_child() {
-        loop {
-            let kind = mc.node().kind();
-            if kind == "method" {
-                let mname = if let Some(n) = mc.node().child_by_field_name("name") {
-                    node_text(&n, source)
-                } else {
-                    String::new()
-                };
-                if !mname.is_empty() {
-                    nodes.push(AstNode {
-                        name: mname,
-                        kind: SymbolKind::Method,
-                        file: file_path.to_string(),
-                        line: (mc.node().start_position().row + 1) as u32,
-                        signature: signature_for_node(&mc.node(), source),
-                        parent: Some(parent_name.to_string()),
-                    });
-                }
-            } else if kind == "body_statement" || kind == "singleton_class" {
-                // tree-sitter-ruby wraps class/module contents in body_statement;
-                // recurse one level to find methods inside.
-                let mut inner = mc.node().walk();
-                if inner.goto_first_child() {
-                    loop {
-                        if inner.node().kind() == "method" {
-                            let mname = if let Some(n) = inner.node().child_by_field_name("name") {
-                                node_text(&n, source)
-                            } else {
-                                String::new()
-                            };
-                            if !mname.is_empty() {
-                                nodes.push(AstNode {
-                                    name: mname,
-                                    kind: SymbolKind::Method,
-                                    file: file_path.to_string(),
-                                    line: (inner.node().start_position().row + 1) as u32,
-                                    signature: signature_for_node(&inner.node(), source),
-                                    parent: Some(parent_name.to_string()),
-                                });
-                            }
-                        }
-                        if !inner.goto_next_sibling() {
-                            break;
-                        }
-                    }
-                }
-            }
-            if !mc.goto_next_sibling() {
-                break;
-            }
+    fn identifiers<'t>(node: tree_sitter::Node<'t>, out: &mut Vec<tree_sitter::Node<'t>>) {
+        if node.kind() == "identifier" {
+            out.push(node);
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            identifiers(child, out);
         }
     }
+    /// Whether this name is written here (assigned, or a parameter), not read.
+    fn binds(id: &tree_sitter::Node) -> bool {
+        let mut child = *id;
+        while let Some(parent) = child.parent() {
+            match parent.kind() {
+                "assignment" | "operator_assignment" => {
+                    return parent.child_by_field_name("left") == Some(child);
+                }
+                "method_parameters" | "block_parameters" | "lambda_parameters"
+                | "exception_variable" => return true,
+                "left_assignment_list"
+                | "rest_assignment"
+                | "destructured_left_assignment"
+                | "destructured_parameter"
+                | "splat_parameter"
+                | "hash_splat_parameter"
+                | "block_parameter" => {}
+                "optional_parameter" | "keyword_parameter" => {
+                    return parent.child_by_field_name("name") == Some(child);
+                }
+                "for" => return parent.child_by_field_name("pattern") == Some(child),
+                _ => return false,
+            }
+            child = parent;
+        }
+        false
+    }
+
+    let name = method
+        .child_by_field_name("name")
+        .map(|n| node_text(&n, source))
+        .unwrap_or_default();
+    if name.is_empty() {
+        return;
+    }
+    let mut found = Vec::new();
+    identifiers(*method, &mut found);
+    let locals: HashSet<String> = found
+        .iter()
+        .filter(|id| binds(id))
+        .map(|id| node_text(id, source))
+        .collect();
+    for id in found {
+        let callee = node_text(&id, source);
+        let named_by_parent = id.parent().is_some_and(|p| {
+            p.child_by_field_name("method") == Some(id) || p.child_by_field_name("name") == Some(id)
+        });
+        if named_by_parent || locals.contains(&callee) {
+            continue;
+        }
+        edges.push(AstEdge {
+            source: name.clone(),
+            kind: EdgeKind::Calls,
+            target: callee,
+            file: file_path.to_string(),
+            line: (id.start_position().row + 1) as u32,
+            qualifier: owner.map(str::to_string),
+            caller_type: owner.map(str::to_string),
+        });
+    }
+    push_callable(method, name, owner, source, file_path, nodes, edges);
 }
 
 fn extract_ruby(
@@ -1917,12 +1908,11 @@ fn extract_ruby(
     let mut edges = Vec::new();
     let mut cursor = root.walk();
 
-    /// Visit the classes and modules nested in a class or module body (the usual
-    /// `module Outer; class Inner; def run` layout, #791). Only `class` and `module`
-    /// children are walked: their methods are already taken by
-    /// `extract_methods_from_ruby_node`, and walking a `method` again would index it twice.
-    fn walk_ruby_nested(
+    /// The methods, classes and modules in the body of the class or module
+    /// `owner` (the usual `module Outer; class Inner; def run` layout, #791).
+    fn walk_ruby_body(
         node: &tree_sitter::Node,
+        owner: &str,
         source: &str,
         file_path: &str,
         nodes: &mut Vec<AstNode>,
@@ -1932,8 +1922,14 @@ fn extract_ruby(
         for child in node.children(&mut cursor) {
             match child.kind() {
                 "class" | "module" => walk_ruby(&child, source, file_path, nodes, edges),
-                // tree-sitter-ruby wraps the body of a class or module in body_statement.
-                "body_statement" => walk_ruby_nested(&child, source, file_path, nodes, edges),
+                "method" | "singleton_method" => {
+                    push_ruby_method(&child, Some(owner), source, file_path, nodes, edges);
+                }
+                // tree-sitter-ruby wraps the body of a class or module in
+                // body_statement; `class << self` holds more methods of the class.
+                "body_statement" | "singleton_class" => {
+                    walk_ruby_body(&child, owner, source, file_path, nodes, edges);
+                }
                 _ => {}
             }
         }
@@ -1983,9 +1979,7 @@ fn extract_ruby(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
-                    // Methods inside class (tree-sitter-ruby wraps them in body_statement)
-                    extract_methods_from_ruby_node(node, source, file_path, &name, nodes);
-                    walk_ruby_nested(node, source, file_path, nodes, edges);
+                    walk_ruby_body(node, &name, source, file_path, nodes, edges);
                 }
             }
             "module" => {
@@ -2003,28 +1997,11 @@ fn extract_ruby(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
-                    // Methods inside module (same body_statement wrapping)
-                    extract_methods_from_ruby_node(node, source, file_path, &name, nodes);
-                    walk_ruby_nested(node, source, file_path, nodes, edges);
+                    walk_ruby_body(node, &name, source, file_path, nodes, edges);
                 }
             }
             "method" => {
-                let name = if let Some(n) = node.child_by_field_name("name") {
-                    node_text(&n, source)
-                } else {
-                    String::new()
-                };
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(node, source, file_path, &name, edges);
-                }
+                push_ruby_method(node, None, source, file_path, nodes, edges);
             }
             "require" => {
                 edges.push(AstEdge {
@@ -2057,6 +2034,28 @@ fn extract_php(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut cursor = root.walk();
+
+    /// The methods of a class, trait or enum.
+    fn php_methods(
+        ty: &tree_sitter::Node,
+        owner: &str,
+        source: &str,
+        file_path: &str,
+        nodes: &mut Vec<AstNode>,
+        edges: &mut Vec<AstEdge>,
+    ) {
+        let lists = ["declaration_list", "enum_declaration_list", "class_body"];
+        let Some(body) = find_child_by_kind(ty, &lists) else {
+            return;
+        };
+        let mut cursor = body.walk();
+        for member in body.children(&mut cursor) {
+            if member.kind() == "method_declaration" {
+                let name = node_name(&member, source);
+                push_callable(&member, name, Some(owner), source, file_path, nodes, edges);
+            }
+        }
+    }
 
     fn walk_php(
         node: &tree_sitter::Node,
@@ -2122,32 +2121,24 @@ fn extract_php(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
-                    // Methods
-                    if let Some(body) =
-                        find_child_by_kind(node, &["declaration_list", "class_body"])
-                    {
-                        let mut mc = body.walk();
-                        if mc.goto_first_child() {
-                            loop {
-                                if mc.node().kind() == "method_declaration" {
-                                    let mname = node_name(&mc.node(), source);
-                                    if !mname.is_empty() {
-                                        nodes.push(AstNode {
-                                            name: mname,
-                                            kind: SymbolKind::Method,
-                                            file: file_path.to_string(),
-                                            line: (mc.node().start_position().row + 1) as u32,
-                                            signature: signature_for_node(&mc.node(), source),
-                                            parent: Some(name.clone()),
-                                        });
-                                    }
-                                }
-                                if !mc.goto_next_sibling() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    php_methods(node, &name, source, file_path, nodes, edges);
+                }
+            }
+            "trait_declaration" | "enum_declaration" => {
+                let name = node_name(node, source);
+                if !name.is_empty() {
+                    nodes.push(AstNode {
+                        name: name.clone(),
+                        kind: match node.kind() {
+                            "trait_declaration" => SymbolKind::Trait,
+                            _ => SymbolKind::Enum,
+                        },
+                        file: file_path.to_string(),
+                        line: (node.start_position().row + 1) as u32,
+                        signature: signature_for_node(node, source),
+                        parent: None,
+                    });
+                    php_methods(node, &name, source, file_path, nodes, edges);
                 }
             }
             "interface_declaration" => {
@@ -2165,17 +2156,7 @@ fn extract_php(
             }
             "function_definition" | "method_declaration" => {
                 let name = node_name(node, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(node, source, file_path, &name, edges);
-                }
+                push_callable(node, name, None, source, file_path, nodes, edges);
             }
             "namespace_definition" => {
                 let name = if let Some(n) = node.child_by_field_name("name") {
@@ -2192,6 +2173,13 @@ fn extract_php(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
+                }
+                // `namespace N { .. }`; the `namespace N;` form has no body.
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for child in body.children(&mut cursor) {
+                        walk_php(&child, source, file_path, nodes, edges);
+                    }
                 }
             }
             "use_declaration" => {
@@ -2226,8 +2214,26 @@ fn extract_scala(
     let mut edges = Vec::new();
     let mut cursor = root.walk();
 
+    /// Walk the definitions in the body of a class, object or trait.
+    fn walk_body(
+        node: &tree_sitter::Node,
+        owner: &str,
+        source: &str,
+        file_path: &str,
+        nodes: &mut Vec<AstNode>,
+        edges: &mut Vec<AstEdge>,
+    ) {
+        if let Some(body) = find_child_by_kind(node, &["template_body"]) {
+            let mut cursor = body.walk();
+            for child in body.children(&mut cursor) {
+                walk_scala(&child, Some(owner), source, file_path, nodes, edges);
+            }
+        }
+    }
+
     fn walk_scala(
         node: &tree_sitter::Node,
+        owner: Option<&str>,
         source: &str,
         file_path: &str,
         nodes: &mut Vec<AstNode>,
@@ -2272,34 +2278,26 @@ fn extract_scala(
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
+                    walk_body(node, &name, source, file_path, nodes, edges);
                 }
             }
             "trait_definition" => {
                 let name = node_name(node, source);
                 if !name.is_empty() {
                     nodes.push(AstNode {
-                        name,
+                        name: name.clone(),
                         kind: SymbolKind::Trait,
                         file: file_path.to_string(),
                         line: (node.start_position().row + 1) as u32,
                         signature: signature_for_node(node, source),
                         parent: None,
                     });
+                    walk_body(node, &name, source, file_path, nodes, edges);
                 }
             }
             "function_definition" => {
                 let name = node_name(node, source);
-                if !name.is_empty() {
-                    nodes.push(AstNode {
-                        name: name.clone(),
-                        kind: SymbolKind::Function,
-                        file: file_path.to_string(),
-                        line: (node.start_position().row + 1) as u32,
-                        signature: signature_for_node(node, source),
-                        parent: None,
-                    });
-                    extract_calls_from_node(node, source, file_path, &name, edges);
-                }
+                push_callable(node, name, owner, source, file_path, nodes, edges);
             }
             "import_declaration" => {
                 edges.push(AstEdge {
@@ -2330,7 +2328,7 @@ fn extract_scala(
     }
 
     for child in root.children(&mut cursor) {
-        walk_scala(&child, source, file_path, &mut nodes, &mut edges);
+        walk_scala(&child, None, source, file_path, &mut nodes, &mut edges);
     }
     (nodes, edges)
 }
@@ -2351,6 +2349,233 @@ mod tests {
             "CJK function must survive extraction: {:?}",
             nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    /// Call edges `caller -> callee (qualifier)` of one file, read the way the
+    /// indexer does: the language comes from the path.
+    fn calls_in(path: &str, code: &str) -> Vec<String> {
+        let language = crate::engine::diff_parser::detect_language(path);
+        extract(code, language, path)
+            .1
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                format!(
+                    "{} -> {} ({})",
+                    e.source,
+                    e.target,
+                    e.qualifier.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    fn symbols_in(path: &str, code: &str) -> Vec<String> {
+        let language = crate::engine::diff_parser::detect_language(path);
+        extract(code, language, path)
+            .0
+            .iter()
+            .map(|n| match &n.parent {
+                Some(p) => format!("{p}#{}", n.name),
+                None => n.name.clone(),
+            })
+            .collect()
+    }
+
+    /// #878: every language with AST support gives the call graph a plain call,
+    /// and a call from a method where the language has classes. A new language
+    /// belongs in this table.
+    #[test]
+    fn test_every_ast_language_has_call_edges() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "a.rs",
+                "fn low() {}\nfn up() { low() }\nstruct A;\nimpl A { fn a(&self) { self.b() } fn b(&self) {} }",
+                &["up -> low (-)", "a -> b (A)"],
+            ),
+            (
+                "a.go",
+                "package a\nfunc low() {}\nfunc up() { low() }\nfunc (t T) m() { t.n() }",
+                &["up -> low (-)", "m -> n (-)"],
+            ),
+            (
+                "a.py",
+                "def low():\n  pass\ndef up():\n  low()\nclass A:\n  def a(self):\n    self.b()\n    low()\n  def b(self):\n    pass\n",
+                &["up -> low (-)", "a -> b (A)", "a -> low (-)"],
+            ),
+            (
+                "a.ts",
+                "function low(): void {}\nfunction up() { low() }\nclass A { a() { this.b(); low() } b() {} c = () => { low() } }",
+                &[
+                    "up -> low (-)",
+                    "a -> b (A)",
+                    "a -> low (-)",
+                    "c -> low (-)",
+                ],
+            ),
+            (
+                "a.tsx",
+                "function low() { return 1 }\nexport const Up = () => <div onClick={() => low()}>x</div>",
+                &["Up -> low (-)"],
+            ),
+            (
+                "a.js",
+                "function low() {}\nfunction up() { low() }\nclass A { a() { this.b() } b() {} c = () => { low() } }",
+                &["up -> low (-)", "a -> b (A)", "c -> low (-)"],
+            ),
+            (
+                "a.svelte",
+                "<script>\nfunction low() {}\nfunction up() { low() }\n</script>",
+                &["up -> low (-)"],
+            ),
+            (
+                "A.java",
+                "class A { static int low() { return 1; } int up() { return low(); } int t() { return this.up(); } int o(B b) { return b.x() + B.y(); } }",
+                &["up -> low (A)", "t -> up (A)", "o -> x (-)", "o -> y (B)"],
+            ),
+            (
+                "a.c",
+                "static int low(void) { return 1; }\nchar *up(void) { low(); return 0; }",
+                &["up -> low (-)"],
+            ),
+            (
+                "a.cpp",
+                "int low() { return 1; }\nclass A { int a() { return this->b() + low(); } int b() { return 1; } };\nint A::c() { return b2->d() + N::e(); }",
+                &["a -> b (A)", "a -> low (-)", "c -> d (-)", "c -> e (N)"],
+            ),
+            (
+                "a.hpp",
+                "class A { int a() { return low(); } };",
+                &["a -> low (-)"],
+            ),
+            (
+                "A.cs",
+                "class A { static int Low() { return 1; } int Up() { return Low(); } int T() => this.Up() + b?.X() + B.Y<int>(); }",
+                &["Up -> Low (A)", "T -> X (-)", "T -> Up (A)", "T -> Y (B)"],
+            ),
+            (
+                "a.rb",
+                "def low\n  1\nend\ndef up\n  low()\nend\nclass A\n  def a(x)\n    y = x\n    b\n    self.b\n    y\n  end\n  def b\n    C.new\n  end\nend\n",
+                &["up -> low (-)", "a -> b (A)", "a -> b (A)", "b -> new (C)"],
+            ),
+            (
+                "a.php",
+                "<?php function low() {} function up() { low(); } class A { function a() { $this->b(); self::b(); \\N\\low(); $x?->d(); } function b() { B::c(); } }",
+                &[
+                    "up -> low (-)",
+                    "a -> b (A)",
+                    "a -> b (A)",
+                    "a -> low (-)",
+                    "a -> d (-)",
+                    "b -> c (B)",
+                ],
+            ),
+            (
+                "a.scala",
+                "object A { def low(): Int = 1\n def up(): Int = low() + this.low()\n def t(): Int = B.y[Int](1) }",
+                &["up -> low (-)", "up -> low (A)", "t -> y (B)"],
+            ),
+        ];
+        for (path, code, want) in cases {
+            assert_eq!(&calls_in(path, code), want, "{path}");
+        }
+    }
+
+    /// #878: `new Type()` makes the function a user of the type.
+    #[test]
+    fn test_constructor_calls_name_the_type() {
+        for (path, code) in [
+            ("a.js", "function up() { return new Low(1) }"),
+            ("a.ts", "function up() { return new Low<number>(1) }"),
+            (
+                "A.java",
+                "class A { Object up() { return new Low<Integer>(1); } }",
+            ),
+            ("A.cs", "class A { object Up() { return new Low(1); } }"),
+            ("a.php", "<?php function up() { return new Low(1); }"),
+            ("a.cpp", "Low *up() { return new Low(1); }"),
+            ("a.scala", "object A { def up() = new Low(1) }"),
+        ] {
+            let calls = calls_in(path, code);
+            assert_eq!(calls.len(), 1, "{path}: {calls:?}");
+            assert!(calls[0].ends_with("-> Low (-)"), "{path}: {calls:?}");
+        }
+    }
+
+    /// #878: a method the class inherits is not one of its own, so the type it is
+    /// defined on stays unknown.
+    #[test]
+    fn test_inherited_self_call_has_no_qualifier() {
+        assert_eq!(
+            calls_in("a.py", "class A(Base):\n  def a(self):\n    self.save()\n"),
+            vec!["a -> save (-)"]
+        );
+        assert_eq!(
+            calls_in(
+                "a.svelte",
+                "<script>\nclass A extends B { a() { this.save() } }\n</script>"
+            ),
+            vec!["a -> save (-)"]
+        );
+        assert_eq!(
+            calls_in("A.java", "class A extends Base { void a() { save(); } }"),
+            vec!["a -> save (-)"]
+        );
+    }
+
+    /// #878: members were found only in the outermost, undecorated form.
+    #[test]
+    fn test_members_in_nested_and_wrapped_definitions() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "a.py",
+                "@app.get('/')\ndef route():\n  pass\n@dataclass\nclass A:\n  @property\n  def p(self):\n    pass\n  class B:\n    def q(self):\n      pass\n",
+                &["route", "A", "A#p", "B", "B#q"],
+            ),
+            (
+                "A.java",
+                "class A { class B { void q() {} } } interface I { void x(); default void d() {} } enum E { ONE; void e() {} }",
+                &["A", "B", "B#q", "I", "I#d", "E", "E#e"],
+            ),
+            (
+                "A.cs",
+                "namespace N; class A { class B { void Q() {} } }",
+                &["N", "A", "B", "B#Q"],
+            ),
+            (
+                "a.h",
+                "#ifndef A_H\n#define A_H\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nstatic inline Foo *make(int n) { return 0; }\n#ifdef __cplusplus\n}\n#endif\n#endif\n",
+                &["make"],
+            ),
+            (
+                "a.cpp",
+                "struct S { template <class T> T get() { return t; } ~S() {} };\nFoo &S::ref() { return f; }\nnamespace n { int free_fn() { return 1; } }",
+                &["S", "S#get", "S#~S", "S#ref", "n", "free_fn"],
+            ),
+            (
+                "b.cpp",
+                "class Outer<T>::Inner { void run() {} };",
+                &["Inner", "Inner#run"],
+            ),
+            (
+                "a.rb",
+                "module M\n  class A\n    def self.make\n    end\n    class << self\n      def build\n      end\n    end\n  end\nend\n",
+                &["M", "A", "A#make", "A#build"],
+            ),
+            (
+                "a.php",
+                "<?php namespace N { trait T { function t() {} } } ",
+                &["N", "T", "T#t"],
+            ),
+            (
+                "a.scala",
+                "trait T { def t(): Int = 1\n def u(): Int }\nclass C { object O { def o() = 1 } }",
+                &["T", "T#t", "C", "O", "O#o"],
+            ),
+        ];
+        for (path, code, want) in cases {
+            assert_eq!(&symbols_in(path, code), want, "{path}");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// True for files that hold tests: a `tests`/`test`/`__tests__`/`spec`
 /// directory, `tests.rs`, `*_test(s).rs|go`, `*.test.*`, `*.spec.*` and
-/// `test_*.py` / `conftest.py`.
+/// `test_*.py` / `conftest.py`, `FooTest.java`, `FooTests.cs` and `*_spec.rb`.
 pub(crate) fn is_test_path(path: &str) -> bool {
     let norm = path.replace('\\', "/");
     let mut parts: Vec<&str> = norm.split('/').collect();
@@ -31,10 +31,51 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     if ext == "py" && stem.starts_with("test_") {
         return true;
     }
+    if matches!(ext, "java" | "cs" | "kt" | "scala" | "php")
+        && (stem.ends_with("Test") || stem.ends_with("Tests"))
+    {
+        return true;
+    }
     stem.ends_with("_test")
+        || (ext == "rb" && stem.ends_with("_spec"))
         || stem.ends_with("_tests")
         || stem.ends_with(".test")
         || stem.ends_with(".spec")
+}
+
+const PHP_MAGIC_METHODS: &[&str] = &[
+    "__construct",
+    "__destruct",
+    "__call",
+    "__callStatic",
+    "__get",
+    "__set",
+    "__isset",
+    "__unset",
+    "__sleep",
+    "__wakeup",
+    "__serialize",
+    "__unserialize",
+    "__toString",
+    "__invoke",
+    "__set_state",
+    "__clone",
+    "__debugInfo",
+];
+
+/// Whether the language calls this method without naming it (#878): a Python
+/// `__enter__`, a PHP `__construct`, a Ruby `initialize`, a C++ destructor and
+/// operators. No call site can ever show up for one.
+pub(crate) fn is_called_by_syntax(name: &str) -> bool {
+    let operator = name
+        .strip_prefix("operator")
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+    operator
+        || (name.len() > 4 && name.starts_with("__") && name.ends_with("__"))
+        || PHP_MAGIC_METHODS.contains(&name)
+        || name.starts_with('~')
+        || name == "initialize"
+        || !name.contains(|c: char| c.is_alphanumeric() || c == '_')
 }
 
 /// Whether a signature declares public API: Rust `pub` (not `pub(crate)`,
@@ -258,6 +299,52 @@ pub(crate) fn load_known_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_files_of_class_based_languages() {
+        for p in [
+            "src/FooTest.java",
+            "a/JsonTests.cs",
+            "t/UserTest.php",
+            "x/a_spec.rb",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
+        for p in [
+            "src/Contest.java",
+            "src/Latest.cs",
+            "src/fooTest.rs",
+            "src/spec.rb",
+        ] {
+            assert!(!is_test_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn methods_the_language_calls() {
+        for n in [
+            "__enter__",
+            "__construct",
+            "~Db",
+            "operator==",
+            "operator()",
+            "operator bool",
+            "[]=",
+            "initialize",
+        ] {
+            assert!(is_called_by_syntax(n), "{n}");
+        }
+        for n in [
+            "operator_count",
+            "operators",
+            "enter",
+            "_private",
+            "__private",
+            "empty?",
+        ] {
+            assert!(!is_called_by_syntax(n), "{n}");
+        }
+    }
 
     fn ls(src: &str) -> Vec<String> {
         src.lines().map(str::to_string).collect()

@@ -228,6 +228,8 @@ Requires schema v3 edges table. Cora uses tree-sitter AST-based edge extraction 
 
 **Cross-project fallback.** If a symbol has no callers in the current project's scope, `cora callers` automatically falls back to a lookup across **all indexed projects** and reports which project each match came from. Useful when a symbol is defined in one repo and consumed from another (e.g. a shared crate consumed via workspace or git dependency).
 
+**Languages.** Every language with AST support in the table above gives calls from functions and methods. `self.f()`, `this.f()` and `Type.f()` are tied to the class; a method that the class inherits, and a call on any other value, has an unknown type and is shown for every `Type::f` query (use `--strict` to leave those out). Two kinds of calls are not recorded: code outside any function (a script's top level, a test callback such as `it("..", () => { .. })`), and Scala methods called without parentheses.
+
 **Static analysis — what it cannot see.** Edges are extracted statically, so they can be missing for:
 
 - **Dynamic dispatch** — trait objects (`dyn Trait`), virtual/interface calls. The concrete callee is only known at runtime.
