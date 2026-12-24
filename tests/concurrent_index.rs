@@ -19,8 +19,12 @@ fn project(dir: &Path, name: &str) -> std::path::PathBuf {
 }
 
 fn index(proj: &Path, home: &Path) -> Child {
+    cora(proj, home, &["index"])
+}
+
+fn cora(proj: &Path, home: &Path, args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_cora"))
-        .arg("index")
+        .args(args)
         .current_dir(proj)
         .env("CODECORA_HOME", home)
         .stdout(Stdio::null())
@@ -78,4 +82,61 @@ fn a_run_waits_for_a_writer_that_takes_longer_than_ten_seconds() {
     assert!(start.elapsed() >= Duration::from_secs(11));
     assert!(said.contains("Waiting for another cora process"), "{said}");
     assert_eq!(symbols(&home), 11);
+}
+
+/// Only the commands that write the index queue behind another writer. A query
+/// in a project that is not indexed yet and a finished review give up soon.
+#[test]
+fn queries_and_reviews_do_not_wait_for_minutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let (a, new) = (project(dir.path(), "a"), project(dir.path(), "new"));
+    succeeds(index(&a, &home));
+    for args in [&["init", "-q"][..], &["add", "."]] {
+        let git = Command::new("git").args(args).current_dir(&a).status();
+        assert!(git.unwrap().success());
+    }
+
+    let writer = rusqlite::Connection::open(home.join("cora-code/cora.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = Instant::now();
+    let mut runs = [
+        cora(&new, &home, &["callers", "x"]),
+        cora(&a, &home, &["review", "--staged", "--no-llm"]),
+    ];
+    for run in &mut runs {
+        while run.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60), "still waiting");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A rebuild keeps the project id that a second run may already be using.
+#[test]
+fn a_run_next_to_a_rebuild_indexes_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let proj = project(dir.path(), "a");
+    let id = || -> i64 {
+        rusqlite::Connection::open(home.join("cora-code/cora.db"))
+            .unwrap()
+            .query_row("SELECT id FROM projects", [], |r| r.get(0))
+            .unwrap()
+    };
+    succeeds(index(&proj, &home));
+    let before = id();
+    for _ in 0..4 {
+        let runs = [
+            cora(&proj, &home, &["index", "--rebuild"]),
+            index(&proj, &home),
+            cora(&proj, &home, &["index", "--rebuild"]),
+        ];
+        for run in runs {
+            let said = succeeds(run);
+            // It may also find every file unchanged and leave the work to the rebuild.
+            assert!(!said.contains("skipped, 10 errors"), "{said}");
+        }
+        assert_eq!((id(), symbols(&home)), (before, 10));
+    }
 }

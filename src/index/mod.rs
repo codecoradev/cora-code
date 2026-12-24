@@ -67,39 +67,62 @@ pub fn open_index_at(db_path: &Path) -> anyhow::Result<Connection> {
 }
 
 /// Exclusive lock on `<db>.lock` between processes, released when the file is
-/// dropped. `None` when the file system has no locks: opening then works as
-/// before, only without the protection.
+/// dropped. `None` when the file system has no locks, or when the lock stayed
+/// taken for as long as [`wait_for_writer`] allows: opening then works as before,
+/// only without the protection.
 fn lock_open_file(db_path: &Path) -> Option<std::fs::File> {
     let mut path = db_path.as_os_str().to_owned();
     path.push(".lock");
-    let locked = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .and_then(|f| fs2::FileExt::lock_exclusive(&f).map(|()| f));
-    match locked {
-        Ok(f) => Some(f),
-        Err(e) => {
-            debug!("could not lock {}: {e}", Path::new(&path).display());
-            None
+    let locked = || -> std::io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        let mut tries = 0;
+        while let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
+            let taken = e.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+            if !taken || !wait_for_writer(tries) {
+                return Err(e);
+            }
+            tries += 1;
         }
-    }
+        Ok(file)
+    };
+    locked()
+        .inspect_err(|e| debug!("could not lock {}: {e}", Path::new(&path).display()))
+        .ok()
 }
 
-/// How often a blocked writer looks again, and for how long in all. Writers
-/// queue instead of failing: another project's index run holds the lock for as
-/// long as its write takes (#876).
+/// How often a blocked process looks again, and how often in all: 10 seconds, so
+/// that queries, reviews and git hooks never hang behind an index run.
 const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-const WRITER_TRIES: i32 = 5 * 60 * 20;
+const WRITER_TRIES: i32 = 10 * 20;
+/// The same for a process that called [`wait_long_for_writers`]: 5 minutes.
+const LONG_WRITER_TRIES: i32 = 5 * 60 * 20;
+
+static LONG_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let this process queue behind other writers instead of failing. For commands
+/// whose job is to write the index: another project's run holds the lock for as
+/// long as its write takes (#876).
+pub(crate) fn wait_long_for_writers() {
+    LONG_WAIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// SQLite busy handler: `tries` is the number of earlier calls for this lock.
 fn wait_for_writer(tries: i32) -> bool {
-    if tries == 20 {
+    let long = LONG_WAIT.load(std::sync::atomic::Ordering::Relaxed);
+    if long && tries == 20 {
         eprintln!("Waiting for another cora process that is writing the index...");
     }
     std::thread::sleep(WRITER_POLL);
-    tries < WRITER_TRIES
+    tries
+        < if long {
+            LONG_WRITER_TRIES
+        } else {
+            WRITER_TRIES
+        }
 }
 
 /// Start a write transaction. It takes the write lock right away: a transaction

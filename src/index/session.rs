@@ -303,8 +303,10 @@ pub struct IndexSession {
 
 impl IndexSession {
     /// Open (creating if needed) the global index for the project containing
-    /// the current directory and configure the process.
+    /// the current directory and configure the process. For the commands that
+    /// write the index: they wait for another writer to finish.
     pub fn open(source: ConfigSource<'_>) -> Result<Self> {
+        super::wait_long_for_writers();
         Self::open_at(&std::env::current_dir()?, source)
     }
 
@@ -375,9 +377,11 @@ impl IndexSession {
 
     /// Drop everything stored for this project and re-register it.
     pub fn rebuild(&mut self) -> Result<()> {
-        super::schema::delete_project(&self.conn, self.project_id)?;
-        self.project_id =
-            super::schema::get_or_create_project(&self.conn, &self.root.to_string_lossy())?;
+        self.project_id = super::schema::reset_project(
+            &self.conn,
+            self.project_id,
+            &self.root.to_string_lossy(),
+        )?;
         Ok(())
     }
 }

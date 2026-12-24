@@ -179,11 +179,16 @@ pub fn persist_on(conn: &Connection, record: &ReviewRecord<'_>) -> PersistOutcom
         Ok(id) => Some(id),
         Err(e) => {
             debug!(error = %e, "failed to save {} to cora.db", record.command);
+            // Another process is writing: do not hold up the review for a
+            // second wait (#876).
+            if is_busy(&e) {
+                return PersistOutcome::default();
+            }
             None
         }
     };
 
-    // Resolution runs even if the insert failed (as it always has).
+    // Resolution also runs when the insert failed for another reason.
     let fps: Vec<String> = record.issues.iter().map(compute_fingerprint).collect();
     let auto_resolved = match store.resolve_stale(record.project_root, &fps) {
         Ok(n) => n,
@@ -200,6 +205,13 @@ pub fn persist_on(conn: &Connection, record: &ReviewRecord<'_>) -> PersistOutcom
         review_id,
         auto_resolved,
     }
+}
+
+/// Another connection held the write lock for the whole wait.
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
 
 /// Read review history for the debt tracker. Degrades to an empty list when
@@ -443,7 +455,7 @@ impl<'a> ReviewStore<'a> {
     ) -> Result<usize> {
         let project_id = schema::get_or_create_project(self.conn, project_root)?;
 
-        let candidates: Vec<(i64, String)> = {
+        let stale: Vec<i64> = {
             let mut stmt = self.conn.prepare(
                 "SELECT f.id, f.fingerprint FROM findings f
                  JOIN reviews r ON f.review_id = r.id
@@ -451,27 +463,34 @@ impl<'a> ReviewStore<'a> {
                    AND f.status = 'open'
                    AND f.fingerprint IS NOT NULL",
             )?;
-            stmt.query_map(rusqlite::params![project_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
+            let open = stmt
+                .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+            open.into_iter()
+                .filter(|(_, fp)| !current_fingerprints.contains(fp))
+                .map(|(id, _)| id)
+                .collect()
         };
+        if stale.is_empty() {
+            return Ok(0);
+        }
 
         let tx = crate::index::write_transaction(self.conn)?;
         let mut resolved = 0;
         {
-            let mut update = tx.prepare("UPDATE findings SET status = 'resolved' WHERE id = ?1")?;
+            // Someone may have closed a finding while this waited for the lock.
+            let mut update = tx.prepare(
+                "UPDATE findings SET status = 'resolved' WHERE id = ?1 AND status = 'open'",
+            )?;
             let mut event = tx.prepare(
                 "INSERT INTO finding_events (finding_id, event_type, note)
                  VALUES (?1, 'auto_resolved', 'No longer found in latest review')",
             )?;
-            for (id, fp) in &candidates {
-                if current_fingerprints.contains(fp) {
-                    continue;
+            for id in &stale {
+                if update.execute([id])? > 0 {
+                    event.execute([id])?;
+                    resolved += 1;
                 }
-                update.execute(rusqlite::params![id])?;
-                event.execute(rusqlite::params![id])?;
-                resolved += 1;
             }
         }
         tx.commit()?;
