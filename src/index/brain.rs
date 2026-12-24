@@ -156,6 +156,15 @@ fn project_vector_path(project_id: i64) -> std::path::PathBuf {
     vector::project_file(project_id, active_backend().tag())
 }
 
+/// Identifies a vector file and the model it was made with.
+fn vectors_stamp(file: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(crate::embed::model_fingerprint());
+    hash.update(file);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Bring the project's vector file in line with its symbols and replace it.
 ///
 /// Only new symbols are embedded, and vectors of symbols that no longer exist
@@ -203,22 +212,22 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
     let dims = active_dims();
     let count = rows.len();
-    // A vector file may be older than this database (`cora.db` deleted by hand,
-    // or an interrupted first run): its ids then mean other symbols.
-    let embedded_before: bool = conn.query_row(
-        "SELECT last_embedded_at IS NOT NULL FROM projects WHERE id = ?1",
+    // The file is only updated when it is the one this database knows, written
+    // with this model. It is not after a change of model, when `cora.db` was
+    // deleted or restored, or after a crash: its ids may then mean other symbols.
+    let stamp: Option<String> = conn.query_row(
+        "SELECT vectors_stamp FROM projects WHERE id = ?1",
         rusqlite::params![project_id],
         |row| row.get(0),
     )?;
+    let old = std::fs::read(&path)
+        .ok()
+        .filter(|bytes| stamp == Some(vectors_stamp(bytes)));
 
     let t_write = std::time::Instant::now();
-    let vectors = if embedded_before {
-        ProjectVectors::refresh(&path, dims, &ids, embed)
-    } else {
-        let all: Vec<usize> = (0..count).collect();
-        ProjectVectors::build(dims, ids.iter().copied().zip(embed(&all)))
-    };
-    vectors.save(&path).context("save the project's vectors")?;
+    let saved = ProjectVectors::refresh(old.as_deref(), dims, &ids, embed)
+        .save(&path)
+        .context("save the project's vectors")?;
     vector::forget(&path);
     let write_ms = t_write.elapsed().as_millis();
 
@@ -231,13 +240,14 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     let tier = active_backend().tier();
     conn.execute(
         "UPDATE projects SET embedding_tier = ?3, embedding_dims = ?1, \
-         embedding_provider = ?4, last_embedded_at = datetime('now') WHERE id = ?2",
+         embedding_provider = ?4, last_embedded_at = datetime('now'), vectors_stamp = ?5 WHERE id = ?2",
         // rusqlite 0.41 binds only i64; dims and limits are small.
         rusqlite::params![
             i64::try_from(dims).unwrap_or(i64::MAX),
             project_id,
             tier,
-            provider
+            provider,
+            vectors_stamp(&saved)
         ],
     )?;
 
@@ -676,6 +686,31 @@ pub fn tzif() {}
 "#;
         crate::index::index_file(&conn, pid, "src/net.rs", src, "rs").unwrap();
         (conn, pid)
+    }
+
+    #[test]
+    fn neighbours_in_the_graph_come_from_the_same_project() {
+        let (conn, a) = db();
+        let b = crate::index::schema::get_or_create_project(&conn, "/tmp/other").unwrap();
+        for (name, project) in [("top", a), ("near", a), ("far", a), ("near", b), ("up", a)] {
+            conn.execute(
+                "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
+                 VALUES (?1, 'function', 'f.rs', 1, '', 'rs', ?2)",
+                rusqlite::params![name, project],
+            )
+            .unwrap();
+        }
+        for (source, target, project) in [("top", "near", a), ("up", "top", a), ("top", "far", b)] {
+            conn.execute(
+                "INSERT INTO edges (source, kind, target, file, line, project_id)
+                 VALUES (?1, 'USES', ?2, 'f.rs', 1, ?3)",
+                rusqlite::params![source, target, project],
+            )
+            .unwrap();
+        }
+        let found = graph_proximity_search(&conn, a, &[(1, 1.0)], 10);
+        let ids: Vec<i64> = found.iter().map(|f| f.0).collect();
+        assert_eq!(ids, [2, 5]);
     }
 
     #[test]

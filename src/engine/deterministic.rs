@@ -274,6 +274,36 @@ mod tests {
         (bridge, dir)
     }
 
+    /// Files are scanned one by one; the findings are ordered over all of them.
+    #[test]
+    fn findings_of_several_files_are_ordered_by_severity() {
+        let entry = |path: &str, content: &str| crate::engine::scanner::FileEntry {
+            path: path.to_string(),
+            content: content.to_string(),
+            lines: content.lines().count(),
+        };
+        let weak = "import hashlib\nh = hashlib.md5(data)\n";
+        let bad = "eval(request.args['x'])\n";
+        let files = [
+            entry("a.py", weak),
+            entry("b.py", bad),
+            entry("c.py", weak),
+            entry("d.py", bad),
+        ];
+        let report = run_files(&files, &Config::default());
+        let all = crate::engine::scan_input::from_entries(&files);
+        let key = |f: &RuleFinding| (f.rule_id.clone(), f.file.clone(), f.line, f.severity);
+        let one_call = security_scanner::scan_security_in(&all, usize::MAX);
+        let got: Vec<_> = report.security.iter().map(key).collect();
+        assert_eq!(got, one_call.iter().map(key).collect::<Vec<_>>());
+        let severities: std::collections::HashSet<_> =
+            got.iter().map(|k| format!("{:?}", k.3)).collect();
+        assert!(
+            severities.len() > 1,
+            "the files differ in severity: {got:?}"
+        );
+    }
+
     const DIFF: &str = "\
 diff --git a/src/app.js b/src/app.js
 --- a/src/app.js

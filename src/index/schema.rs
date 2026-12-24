@@ -145,6 +145,11 @@ fn migrate_v12(conn: &Connection) -> anyhow::Result<()> {
              CREATE INDEX {index} ON {table}({column}, project_id);"
         ))?;
     }
+    // Index runs used to rebuild the full-text index of the names each time and
+    // now only update it, so it must be complete from here on.
+    tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])?;
+    // Which vector file belongs to the ids in this database (`index::brain`).
+    tx.execute_batch("ALTER TABLE projects ADD COLUMN vectors_stamp TEXT;")?;
     tx.execute("INSERT INTO schema_version (version) VALUES (12)", [])?;
     tx.commit()?;
     Ok(())
@@ -641,6 +646,36 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         run_migrations(&conn).unwrap();
         conn
+    }
+
+    /// Index runs no longer rebuild the table of names, so v12 completes it.
+    #[test]
+    fn v12_completes_the_full_text_index_of_the_names() {
+        let conn = mem_conn();
+        let pid = get_or_create_project(&conn, "/tmp/fts").unwrap();
+        conn.execute_batch(
+            "DELETE FROM schema_version WHERE version = 12;
+             ALTER TABLE projects DROP COLUMN vectors_stamp;
+             DROP TRIGGER symbols_fts_insert;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
+             VALUES ('forgotten', 'function', 'f.rs', 1, '', 'rs', ?1)",
+            [pid],
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbols_fts WHERE symbols_fts MATCH 'forgotten'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+        // Deleting a row the table does not have fails as a damaged database.
+        conn.execute("DELETE FROM symbols", []).unwrap();
     }
 
     /// A lookup by name inside a project must not read the whole project.

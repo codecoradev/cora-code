@@ -24,7 +24,7 @@ pub(crate) fn signature_for_node(node: &tree_sitter::Node, source: &str) -> Stri
     if last.is_empty() && node.end_byte() >= source.len() {
         return first; // the node ends with the file's final newline
     }
-    format!("{first}\n...\n{last}")
+    format!("{first}\n...\n{}", line(last))
 }
 
 /// Slice a line by tree-sitter's byte columns, clamped to UTF-8 char
@@ -401,6 +401,7 @@ mod tests {
             signature_for_node(&tree.root_node(), source)
         };
         assert_eq!(root("mod a;\nmod b;\n"), "mod a;");
+        assert_eq!(root("mod a;\r\n// b\r"), "mod a;\n...\n// b");
         assert_eq!(root("mod a;\nmod b;"), "mod a;\n...\nmod b;");
     }
 }

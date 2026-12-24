@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use model2vec_rs::model::StaticModel;
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -18,6 +19,7 @@ use std::sync::OnceLock;
 pub struct PotionModel {
     model: StaticModel,
     dim: usize,
+    fingerprint: [u8; 32],
 }
 
 impl PotionModel {
@@ -29,15 +31,21 @@ impl PotionModel {
         };
         let tokenizer = read("tokenizer.json")?;
         let tokenizer = without_padding_token(&tokenizer).unwrap_or(tokenizer);
-        let model = StaticModel::from_bytes(
-            tokenizer,
-            read("model.safetensors")?,
-            read("config.json")?,
-            None,
-        )
-        .with_context(|| format!("load the embedding model from {}", dir.display()))?;
+        let weights = read("model.safetensors")?;
+        let fingerprint = fingerprint(&tokenizer, &weights);
+        let model = StaticModel::from_bytes(tokenizer, weights, read("config.json")?, None)
+            .with_context(|| format!("load the embedding model from {}", dir.display()))?;
         let dim = model.dim();
-        Ok(Self { model, dim })
+        Ok(Self {
+            model,
+            dim,
+            fingerprint,
+        })
+    }
+
+    /// Differs between models, also when their dimensions are the same.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
 
     /// Number of dimensions of every embedding.
@@ -63,6 +71,19 @@ impl PotionModel {
             .pop()
             .unwrap_or_else(|| vec![0.0; self.dim])
     }
+}
+
+/// Hash of the model files. Of large weights only a part of each block is read:
+/// all 32 MB would take longer than loading the model.
+fn fingerprint(tokenizer: &[u8], weights: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(tokenizer);
+    hash.update(weights.len().to_le_bytes());
+    let part = if weights.len() > 1 << 20 { 64 } else { 4096 };
+    for block in weights.chunks(4096) {
+        hash.update(&block[..part.min(block.len())]);
+    }
+    hash.finalize().into()
 }
 
 /// The tokenizer without its `[PAD]` entry, or `None` when there is none.
@@ -140,6 +161,22 @@ mod tests {
         let batch = m.embed_batch(&["send http request".to_string(), "zzz qqq".to_string()]);
         assert_eq!(batch[0], m.embed("send http request"));
         assert!(batch.iter().flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn the_padding_entry_is_dropped_and_nothing_else() {
+        let json = br#"{"model":{"vocab":{"[PAD]":0,"a":1}},"added_tokens":[{"content":"[PAD]"},{"content":"[UNK]"}]}"#;
+        let got: serde_json::Value =
+            serde_json::from_slice(&without_padding_token(json).unwrap()).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "model": {"vocab": {"[PAD]": 0, "a": 1}},
+                "added_tokens": [{"content": "[UNK]"}]
+            })
+        );
+        assert!(without_padding_token(br#"{"added_tokens":[]}"#).is_none());
+        assert!(without_padding_token(b"junk").is_none());
     }
 
     #[test]

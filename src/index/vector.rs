@@ -53,6 +53,7 @@ pub enum Loaded {
 
 impl ProjectVectors {
     /// Build a project's vectors from `(symbol id, vector)` pairs.
+    #[cfg(test)]
     pub fn build(dims: usize, items: impl IntoIterator<Item = (i64, Vec<f32>)>) -> Self {
         let mut index = VecqIndex::with_residual(dims, SEED);
         for (id, v) in items {
@@ -65,7 +66,7 @@ impl ProjectVectors {
         Self { index }
     }
 
-    /// The vectors of `ids` (ascending): the file at `path` without those that
+    /// The vectors of `ids` (ascending): the file `old` without those that
     /// are gone and with the missing ones added, or a new build when there is
     /// no usable file. `embed` gets positions in `ids`. The saved file is the
     /// same either way.
@@ -73,13 +74,13 @@ impl ProjectVectors {
     /// A symbol id always stands for the same text: a changed symbol gets a new
     /// id, and ids are never used twice.
     pub fn refresh(
-        path: &Path,
+        old: Option<&[u8]>,
         dims: usize,
         ids: &[i64],
         embed: impl Fn(&[usize]) -> Vec<Vec<f32>>,
     ) -> Self {
-        let mut index = match read_file(path, dims) {
-            Loaded::Ready(old) => Arc::into_inner(old).map(|v| v.index),
+        let mut index = match old.map(|bytes| parse(bytes, dims)) {
+            Some(Loaded::Ready(old)) => Arc::into_inner(old).map(|v| v.index),
             _ => None,
         }
         .unwrap_or_else(|| VecqIndex::with_residual(dims, SEED));
@@ -101,15 +102,16 @@ impl ProjectVectors {
         Self { index }
     }
 
-    /// Write the file atomically: a temporary file in the same directory, then a rename.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Write the file atomically: a temporary file in the same directory, then a
+    /// rename. Returns what was written.
+    pub fn save(&self, path: &Path) -> Result<Vec<u8>> {
         let dir = path.parent().context("vector file has no directory")?;
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let tmp = path.with_extension(format!("{EXT}.tmp-{}", std::process::id()));
-        std::fs::write(&tmp, self.index.to_bytes())
-            .with_context(|| format!("write {}", tmp.display()))?;
+        let bytes = self.index.to_bytes();
+        std::fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
-        Ok(())
+        Ok(bytes)
     }
 
     /// The `k` nearest symbols of the project as `(symbol id, similarity)`,
@@ -154,7 +156,11 @@ fn read_file(path: &Path, dims: usize) -> Loaded {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
         Err(e) => return Loaded::Unreadable(e.to_string()),
     };
-    match VecqIndex::from_bytes(&bytes) {
+    parse(&bytes, dims)
+}
+
+fn parse(bytes: &[u8], dims: usize) -> Loaded {
+    match VecqIndex::from_bytes(bytes) {
         Ok(index) if index.dim() != dims => Loaded::DimsMismatch {
             file: index.dim(),
             wanted: dims,
@@ -266,7 +272,8 @@ mod tests {
 
         let refresh = |ids: &[i64]| {
             let embedded = std::cell::RefCell::new(0);
-            let v = ProjectVectors::refresh(&path, 32, ids, |positions| {
+            let old = std::fs::read(&path).unwrap();
+            let v = ProjectVectors::refresh(Some(&old), 32, ids, |positions| {
                 *embedded.borrow_mut() += positions.len();
                 positions.iter().map(|i| vec_of(ids[*i])).collect()
             });
