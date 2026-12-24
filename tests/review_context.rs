@@ -165,6 +165,8 @@ fn a_running_mcp_session_sees_files_added_after_the_index() {
     use std::io::{BufRead, BufReader};
 
     let (_guard, proj, home) = sandbox(None);
+    std::fs::create_dir_all(proj.join("src/bin")).unwrap();
+    std::fs::write(proj.join("src/bin/tool.rs"), "fn zz_in_bin() {}\n").unwrap();
     let cora = || {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cora"));
         c.current_dir(&proj)
@@ -181,6 +183,7 @@ fn a_running_mcp_session_sees_files_added_after_the_index() {
             .unwrap()
             .success()
     );
+    // The refresh must cover the same files as `cora index`, `src/bin` included.
     let mut child = cora()
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -189,20 +192,22 @@ fn a_running_mcp_session_sees_files_added_after_the_index() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut search = |id: u32| {
+    let mut search = |id: u32, query: &str| {
         let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-            "name":"cora.search_symbols","arguments":{"query":"zz_brand_new"}}});
+            "name":"cora.search_symbols","arguments":{"query":query}}});
         writeln!(stdin, "{call}").unwrap();
         lines.next().unwrap().unwrap()
     };
 
-    let before = search(1);
+    let before = search(1, "zz_brand_new");
     assert!(before.contains("No symbols found"), "{before}");
     std::fs::write(proj.join("src/zz.rs"), "pub fn zz_brand_new() {}\n").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(600));
-    let after = search(2);
+    let after = search(2, "zz_brand_new");
     assert!(after.contains("src/zz.rs"), "{after}");
     assert!(!after.contains("Note:"), "{after}");
+    let bin = search(3, "zz_in_bin");
+    assert!(bin.contains("src/bin/tool.rs"), "{bin}");
 
     drop(stdin);
     child.wait().unwrap();

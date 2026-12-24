@@ -54,6 +54,20 @@ pub fn find_cora_file(start: &Path) -> std::result::Result<Option<(PathBuf, Cora
     }
 }
 
+/// Defaults plus the `.cora.yaml` found from `start`: no env, no global config,
+/// no API keys (#563). The built-in ignores are gated like in [`load_config`],
+/// so both give the same ignore patterns for a project.
+pub fn load_project_only(start: &Path) -> std::result::Result<Config, CoraError> {
+    let mut config = Config::default();
+    let mut root = start.to_path_buf();
+    if let Some((path, cora)) = find_cora_file(start)? {
+        cora.merge_into(&mut config)?;
+        root = path.parent().unwrap_or(start).to_path_buf();
+    }
+    crate::config::markers::drop_inactive_marker_gated(&mut config, &root);
+    Ok(config)
+}
+
 /// Load the global config from `~/.codecora/cora-code/config.yaml`.
 /// Returns `None` if the file doesn't exist or can't be parsed.
 fn load_global_config() -> std::result::Result<Option<CoraFile>, CoraError> {
