@@ -212,12 +212,18 @@ mod tests {
     use super::*;
     use crate::engine::diff_parser::parse_diff;
 
-    const ROOT: &str = "/fixture/proj";
-
     /// In-memory index: an unused import and an uncalled function in
-    /// `src/app.js`, plus a caller of `important_api`.
-    fn fixture_bridge() -> IndexBridge {
-        let root = std::path::Path::new(ROOT);
+    /// `src/app.js`, plus a caller of `important_api`. The directory holds the
+    /// source file the import check reads.
+    fn fixture_bridge() -> (IndexBridge, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.js"),
+            "import leftpad from 'leftpad';\nfunction orphan_helper() {}\n",
+        )
+        .unwrap();
         let conn = rusqlite::Connection::open_in_memory().expect("db");
         crate::index::schema::run_migrations(&conn).expect("migrations");
         let pid = crate::index::ensure_project(&conn, root).expect("project");
@@ -239,7 +245,8 @@ mod tests {
             [pid],
         )
         .unwrap();
-        IndexBridge::from_connection(conn, root).expect("bridge")
+        let bridge = IndexBridge::from_connection(conn, root).expect("bridge");
+        (bridge, dir)
     }
 
     const DIFF: &str = "\
@@ -263,7 +270,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn runs_every_family_without_an_llm() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
+        let report = run(&chunks, &Config::default(), &fixture_bridge().0, None);
 
         assert!(!report.secrets.is_empty(), "secrets scanner");
         assert!(!report.security.is_empty(), "security scanner");
@@ -310,7 +317,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn context_is_ordered_and_optional() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
+        let report = run(&chunks, &Config::default(), &fixture_bridge().0, None);
 
         let ctx = report.context(Some("STATIC")).expect("context");
         assert!(ctx.starts_with("STATIC\n\n"));
@@ -371,7 +378,7 @@ diff --git a/src/api.js b/src/api.js
         let chunks = parse_diff(DIFF);
         let mut config = Config::default();
         config.ignore.files.push("src/**".to_string());
-        let report = run(&chunks, &config, &fixture_bridge(), None);
+        let report = run(&chunks, &config, &fixture_bridge().0, None);
         assert!(report.index_unused.is_empty());
         assert!(report.index_dead.is_empty());
         assert!(report.index_breaking.is_empty());
@@ -382,7 +389,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn merge_into_keeps_issues_first_and_skips_covered_locations() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
+        let report = run(&chunks, &Config::default(), &fixture_bridge().0, None);
         let total = report.len();
         let first = report.secrets[0].clone();
         let llm = vec![ReviewIssue::new(

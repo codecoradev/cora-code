@@ -381,7 +381,7 @@ pub fn format_rule_context(findings: &[RuleFinding]) -> String {
         return String::new();
     }
 
-    let mut ctx = String::from("Static rule engine findings (pre-verified):\n");
+    let mut ctx = String::from("Static rule engine findings (pattern matches, not verified):\n");
     ctx.push_str("---\n");
 
     for f in findings {

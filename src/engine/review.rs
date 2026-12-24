@@ -374,6 +374,12 @@ pub fn prepare(
             index_bridge,
         ) {
             Some(brain_ctx) if !brain_ctx.is_empty() => {
+                // The brain context shares `max_context_tokens` with the
+                // cross-file context, and keeps a quarter when that used it all.
+                let budget = config.context_chain.max_context_tokens.saturating_mul(4);
+                let left = budget.saturating_sub(context_chain.text.len());
+                let brain_ctx =
+                    crate::engine::enclosing::cut_at_line(brain_ctx, left.max(budget / 4));
                 debug!(
                     brain_context_len = brain_ctx.len(),
                     "brain enrichment applied"

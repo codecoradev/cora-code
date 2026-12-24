@@ -331,8 +331,8 @@ fn walk_rust_items(
                 }
                 rust_methods(&child, &type_n, source, file_path, nodes, edges);
             }
-            // Imports inside a `mod` block are left out: `find_unused_imports` would
-            // report the `use super::*` of every test module (#881).
+            // Imports inside a `mod` block are left out: the edge would claim them
+            // for the whole file.
             "use_declaration" if parent.kind() == "source_file" => {
                 if let Some(arg) = child.child_by_field_name("argument") {
                     edges.push(AstEdge {
