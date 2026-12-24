@@ -2,7 +2,6 @@
 /// before the AI review pass. Zero false negatives for well-defined patterns.
 use regex::Regex;
 use std::sync::LazyLock;
-use tracing::debug;
 
 use crate::engine::Severity;
 #[cfg(test)]
@@ -138,11 +137,17 @@ pub fn scan_secrets_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<RuleF
         // the high-confidence list included: a credential written into a
         // comment is prose, not a committed secret. Deliberate, not an
         // oversight — #579's fixture-path scan keeps working on code lines.
-        let skip = file.secret_skip_lines();
-
         for &(line_no, content) in &file.lines {
             // Inline test blocks behave like fixture paths (#663).
-            if skip.contains(&line_no) {
+            let is_test = is_fixture || file.test_lines.contains(&line_no);
+            // Most files have no match at all: only look for comments, which
+            // takes a parse of the file, once a line has one.
+            let matches = crate::engine::secret_patterns::find_high_confidence(content).is_some()
+                || (!is_test && COMPILED.iter().any(|(re, _)| re.is_match(content)));
+            if !matches {
+                continue;
+            }
+            if file.secret_skip_lines().contains(&line_no) {
                 // Comment lines: generic shapes are prose (#845), but a real
                 // credential pasted into a comment is still a leaked secret
                 // — the high-confidence list stays live here (review
@@ -169,7 +174,7 @@ pub fn scan_secrets_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<RuleF
                 }
                 continue;
             }
-            if is_fixture || file.test_lines.contains(&line_no) {
+            if is_test {
                 if let Some((pat, matched)) =
                     crate::engine::secret_patterns::find_high_confidence(content)
                 {
@@ -226,7 +231,6 @@ pub fn scan_secrets_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<RuleF
     findings.sort_by_key(|a| a.severity);
     findings.truncate(max_findings);
 
-    debug!(findings = findings.len(), "secrets pre-scan complete");
     findings
 }
 

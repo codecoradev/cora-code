@@ -187,7 +187,9 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
         // Comment-only lines and Markdown prose are skipped by the
         // secret/injection rules (#845); the other families keep scanning
         // them, so this is a per-rule decision below.
-        let skip = file.secret_skip_lines();
+        // The lines are only computed once a pattern matched: that takes a
+        // parse of the file.
+        let in_comment = |line_no: &u32| file.secret_skip_lines().contains(line_no);
 
         // Skip the noisy general rules for test/spec/fixture/mock/example files
         // and for documentation (security patterns are designed for source code,
@@ -218,7 +220,10 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
             // pattern (injection, eval, weak crypto, ...) still applies, so
             // wrapping code in a test-looking block does not hide it (#663).
             let in_test_block = file.test_lines.contains(&line_no);
-            if in_test_block && !skip.contains(&line_no) {
+            if in_test_block
+                && crate::engine::secret_patterns::find_high_confidence(content).is_some()
+                && !in_comment(&line_no)
+            {
                 high_confidence_line(path, line_no, content, &mut findings);
                 if findings.len() >= max_findings {
                     findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
@@ -230,14 +235,14 @@ pub fn scan_security_in(files: &[ScanFile<'_>], max_findings: usize) -> Vec<Rule
                 if in_test_block && rule_id == "crypto/hardcoded-secret" {
                     continue;
                 }
-                // Comment-only lines / Markdown prose are out of scope for
-                // the secret & injection families (#845).
-                if skip.contains(&line_no)
-                    && crate::engine::comment_context::is_secret_or_injection_rule(rule_id)
-                {
-                    continue;
-                }
                 if regex.is_match(content) {
+                    // Comment-only lines / Markdown prose are out of scope for
+                    // the secret & injection families (#845).
+                    if crate::engine::comment_context::is_secret_or_injection_rule(rule_id)
+                        && in_comment(&line_no)
+                    {
+                        continue;
+                    }
                     // Apply post-match filter to suppress known false positives
                     if post_match_filter_for_path(rule_id, content, path) {
                         debug!(
@@ -290,9 +295,11 @@ fn scan_high_confidence_secrets(
     let path = file.path;
     // Comment-only lines and Markdown prose are out of scope here too (#845):
     // the emitted id (`secrets/high-confidence-in-test-or-doc`) is a secret rule.
-    let skip = file.secret_skip_lines();
     for &(line_no, content) in &file.lines {
-        if line_no == 0 || skip.contains(&line_no) {
+        if line_no == 0
+            || crate::engine::secret_patterns::find_high_confidence(content).is_none()
+            || file.secret_skip_lines().contains(&line_no)
+        {
             continue;
         }
         high_confidence_line(path, line_no, content, findings);

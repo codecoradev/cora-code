@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The code intelligence commands are much faster, with the same results.** Measured on a 389-file Rust workspace with 56,000 calls:
+
+  | Command | Before | After |
+  |---|---|---|
+  | `cora scan --no-llm` | 17.4 s | 0.45 s |
+  | `cora dead-code` | 12.4 s | 0.06 s |
+  | `cora review --no-llm` | 1.3 s | 0.10 s |
+  | `cora impact` | 0.43 to 0.93 s | 0.01 to 0.02 s |
+  | `cora brain`, `cora explore`, prompt hook | 0.9 s | 0.10 to 0.12 s |
+  | `cora index` after one edit (8 projects in the index) | 0.55 s | 0.24 s |
+
+  Lookups of a name inside a project read the whole project before; they now use an index on both columns (the database is migrated on first use and gets smaller). A scan parses each file at most once, only when a pattern matched in it, and uses all cores. An index run after an edit writes only the changed files instead of the names of all projects and all vectors of the project. The embedding model loads in 90 ms instead of 130 ms.
 - **`cora brain` searches the code itself, not only names (#880).** The words in the body of a symbol and in the comment above it are now a fourth search signal, next to names and signatures, meaning and the call graph. It also serves the MCP tool `brain_search`, the prompt hook and the meaning-based results of `cora explore`. Measured with commit titles as questions (a hit is a file the commit changed): on `uteke` the right file came first for 71% of 80 commits (56% before) and in the top three for 90% (72%); on this repository 78% (61%) and 95% (82%). On 25 hand-written questions the top three had it for 72% (40%). Searching for a symbol by name did not get worse. The index database grows by about 15%. Existing indexes are re-extracted once. The `score` values in the JSON output are larger than before; only their order has a meaning.
 
 ### Fixed

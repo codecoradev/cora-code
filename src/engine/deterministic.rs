@@ -129,6 +129,11 @@ pub fn run_files(
     secrets.sort_by_key(|f| f.severity);
     let mut security = scan_all(&scan_files, security_scanner::scan_security_in);
     security.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    tracing::debug!(
+        secrets = secrets.len(),
+        security = security.len(),
+        "secrets and security scan complete"
+    );
     DeterministicReport {
         rules: rules::run_rules_in(&scan_files, &uncapped_rules),
         secrets,

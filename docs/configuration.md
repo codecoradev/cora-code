@@ -612,7 +612,7 @@ brain:
 | `CORA_EMBED_MODEL_URL` | Fetch the files from this base URL instead of the Hugging Face hub (an internal mirror). The pinned hashes still apply |
 | `CORA_EMBED_OFFLINE=1` | Never touch the network; use the model only if it is already downloaded |
 
-> **One vector file per project and model.** Vectors live in `<data dir>/vectors/<project id>.<model>.vecq` and are rebuilt from the project's symbols after every index run that changed them. Changing `brain.embedding`, or the first run after the code model became available, re-embeds the project on the next `cora index` even when no file changed; the file of a model no longer used is removed. `brain.vector_store` and `brain.vector_bits` were removed: a config that still sets them loads and warns once.
+> **One vector file per project and model.** Vectors live in `<data dir>/vectors/<project id>.<model>.vecq` and are brought in line with the project's symbols after every index run that changed them (only new symbols are embedded). Changing `brain.embedding`, or the first run after the code model became available, re-embeds the project on the next `cora index` even when no file changed; the file of a model no longer used is removed. `brain.vector_store` and `brain.vector_bits` were removed: a config that still sets them loads and warns once.
 
 ## Inline Suppression (`cora-ignore`)
 
