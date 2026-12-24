@@ -370,3 +370,39 @@ fn a_vector_file_that_does_not_fit_is_built_again() {
     let updated = std::fs::read(file()).unwrap();
     assert_eq!(updated, built_from_nothing(&other), "after a restore");
 }
+
+/// Runs at the same time must not replace a newer vector file with an older one.
+#[test]
+fn concurrent_runs_leave_the_vectors_of_the_last_state() {
+    let (_g, proj, home) = sandbox();
+    let model = fixture_model();
+    let run = || {
+        let mut c = cora(&proj, &home);
+        c.arg("index")
+            .env("CORA_EMBED_MODEL_DIR", &model)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        c.spawn().unwrap()
+    };
+    let many = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("pub fn read_file_{i}() {{}}\n"))
+            .collect()
+    };
+    for round in 0..6 {
+        std::fs::write(proj.join("many.rs"), many(1500 + round)).unwrap();
+        let runs: Vec<_> = (0..4).map(|_| run()).collect();
+        for mut r in runs {
+            assert!(r.wait().unwrap().success());
+        }
+        let dir = home.join("cora-code").join("vectors");
+        let file = dir.join(&vector_files(&home)[0]);
+        let left = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(run().wait().unwrap().success());
+        assert!(
+            left == std::fs::read(&file).unwrap(),
+            "round {round}: vectors of an older state"
+        );
+    }
+}

@@ -179,8 +179,11 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         return Ok(0);
     }
     let path = project_vector_path(project_id);
+    // One process at a time from reading the symbols to replacing the file:
+    // otherwise the one that read first can replace a newer file with its own.
+    let tx = super::write_transaction(conn)?;
     let mut stmt =
-        conn.prepare("SELECT id, name, signature FROM symbols WHERE project_id = ?1 ORDER BY id")?;
+        tx.prepare("SELECT id, name, signature FROM symbols WHERE project_id = ?1 ORDER BY id")?;
     let rows: Vec<(i64, String, String)> = stmt
         .query_map(rusqlite::params![project_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -215,7 +218,7 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     // The file is only updated when it is the one this database knows, written
     // with this model. It is not after a change of model, when `cora.db` was
     // deleted or restored, or after a crash: its ids may then mean other symbols.
-    let stamp: Option<String> = conn.query_row(
+    let stamp: Option<String> = tx.query_row(
         "SELECT vectors_stamp FROM projects WHERE id = ?1",
         rusqlite::params![project_id],
         |row| row.get(0),
@@ -238,7 +241,7 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
 
     let provider = active_provider_name();
     let tier = active_backend().tier();
-    conn.execute(
+    tx.execute(
         "UPDATE projects SET embedding_tier = ?3, embedding_dims = ?1, \
          embedding_provider = ?4, last_embedded_at = datetime('now'), vectors_stamp = ?5 WHERE id = ?2",
         // rusqlite 0.41 binds only i64; dims and limits are small.
@@ -250,6 +253,8 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
             vectors_stamp(&saved)
         ],
     )?;
+    drop(stmt);
+    tx.commit()?;
 
     tracing::info!(
         "Embedded {count} symbols for project {project_id} ({write_ms} ms, provider={provider}, dims={dims})",
