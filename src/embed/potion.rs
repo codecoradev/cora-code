@@ -32,8 +32,9 @@ impl PotionModel {
         let tokenizer = read("tokenizer.json")?;
         let tokenizer = without_padding_token(&tokenizer).unwrap_or(tokenizer);
         let weights = read("model.safetensors")?;
-        let fingerprint = fingerprint(&tokenizer, &weights);
-        let model = StaticModel::from_bytes(tokenizer, weights, read("config.json")?, None)
+        let config = read("config.json")?;
+        let fingerprint = fingerprint(&[&config, &tokenizer], &weights);
+        let model = StaticModel::from_bytes(tokenizer, weights, config, None)
             .with_context(|| format!("load the embedding model from {}", dir.display()))?;
         let dim = model.dim();
         Ok(Self {
@@ -75,9 +76,9 @@ impl PotionModel {
 
 /// Hash of the model files. Of large weights only a part of each block is read:
 /// all 32 MB would take longer than loading the model.
-fn fingerprint(tokenizer: &[u8], weights: &[u8]) -> [u8; 32] {
+fn fingerprint(small: &[&[u8]], weights: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(tokenizer);
+    small.iter().for_each(|file| hash.update(file));
     hash.update(weights.len().to_le_bytes());
     let part = if weights.len() > 1 << 20 { 64 } else { 4096 };
     for block in weights.chunks(4096) {

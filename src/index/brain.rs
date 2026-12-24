@@ -165,6 +165,20 @@ fn vectors_stamp(file: &[u8]) -> String {
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Before the stamp of a file that lacks the latest symbols.
+const OUTDATED: &str = "outdated:";
+
+/// Note in the transaction that changes symbols that the vector file no longer
+/// has them all, so a later run catches up when this one cannot.
+pub(super) fn mark_outdated(conn: &Connection, project_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE projects SET vectors_stamp = ?2 || vectors_stamp
+         WHERE id = ?1 AND substr(vectors_stamp, 1, length(?2)) != ?2",
+        rusqlite::params![project_id, OUTDATED],
+    )?;
+    Ok(())
+}
+
 /// Bring the project's vector file in line with its symbols and replace it.
 ///
 /// Only new symbols are embedded, and vectors of symbols that no longer exist
@@ -223,9 +237,10 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         rusqlite::params![project_id],
         |row| row.get(0),
     )?;
+    let stamp = stamp.as_deref().map(|s| s.trim_start_matches(OUTDATED));
     let old = std::fs::read(&path)
         .ok()
-        .filter(|bytes| stamp == Some(vectors_stamp(bytes)));
+        .filter(|bytes| stamp == Some(vectors_stamp(bytes).as_str()));
 
     let t_write = std::time::Instant::now();
     let saved = ProjectVectors::refresh(old.as_deref(), dims, &ids, embed)
@@ -439,18 +454,25 @@ fn fts5_terms_search(
         .collect()
 }
 
-/// True when the project's vector file for the active model is missing, from an
-/// older format or built with other dimensions: it must be (re)built even if no
+/// True when the project's vector file is missing or is not the one written for
+/// the present symbols with the active model: it must be updated even if no
 /// source file changed since the last `cora index`, for example on the first run
-/// after the model changed.
-pub fn project_needs_embedding(project_id: i64) -> bool {
+/// after the model changed or after a run that could not write it.
+pub fn project_needs_embedding(conn: &Connection, project_id: i64) -> bool {
     if active_backend() == Backend::Off {
         return false;
     }
-    !matches!(
-        vector::load_cached(&project_vector_path(project_id), active_dims()),
-        Loaded::Ready(_)
-    )
+    let stamp: Option<String> = conn
+        .query_row(
+            "SELECT vectors_stamp FROM projects WHERE id = ?1",
+            rusqlite::params![project_id],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    match std::fs::read(project_vector_path(project_id)) {
+        Ok(bytes) => stamp != Some(vectors_stamp(&bytes)),
+        Err(_) => true,
+    }
 }
 
 /// Meaning-based matches for a multi-word query, to complete a keyword search

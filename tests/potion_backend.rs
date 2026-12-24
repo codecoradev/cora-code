@@ -354,6 +354,15 @@ fn a_vector_file_that_does_not_fit_is_built_again() {
     index(&other);
     let updated = std::fs::read(file()).unwrap();
     assert_eq!(updated, built_from_nothing(&other), "after a new model");
+    // Also when no source file changed.
+    index(&model);
+    let updated = std::fs::read(file()).unwrap();
+    assert_eq!(
+        updated,
+        built_from_nothing(&model),
+        "back to the first model"
+    );
+    index(&other);
 
     // `cora.db` goes back in time and hands out the same ids again.
     let db = home.join("cora-code").join("cora.db");

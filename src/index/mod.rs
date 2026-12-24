@@ -656,6 +656,7 @@ fn index_project_with_id(
              END;",
         )?;
 
+        brain::mark_outdated(&tx, project_id)?;
         tx.commit()?;
         tracing::debug!(
             "extract={}ms (rayon), db={}ms, files={}",
@@ -697,7 +698,7 @@ fn index_project_with_id(
     // model became the default) also needs a re-embed, files unchanged or not.
     if stats.files_indexed > 0
         || stats.files_pruned > 0
-        || brain::project_needs_embedding(project_id)
+        || brain::project_needs_embedding(conn, project_id)
     {
         match brain::embed_project(conn, project_id) {
             Ok(n) => {
@@ -824,6 +825,7 @@ fn prune_paths(conn: &Connection, project_id: i64, paths: &[String]) -> anyhow::
             rusqlite::params![path, project_id],
         )?;
     }
+    brain::mark_outdated(&tx, project_id)?;
     tx.commit()?;
 
     info!("Pruned {} deleted files from index", paths.len());
@@ -889,6 +891,39 @@ mod tests {
     /// Create a test project and return its project_id.
     fn test_project(conn: &Connection) -> i64 {
         schema::get_or_create_project(conn, "/tmp/test-project").unwrap()
+    }
+
+    /// The step that updates the vectors can be skipped (another process has the
+    /// lock), so the change of the symbols itself has to leave a note.
+    #[test]
+    fn a_change_of_symbols_marks_the_vectors_as_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        schema::run_migrations(&conn).unwrap();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        let run = || {
+            conn.execute("UPDATE projects SET vectors_stamp = 'x'", [])
+                .unwrap();
+            index_project_with_id(&conn, pid, dir.path(), false, None, None).unwrap();
+            let stamp: String = conn
+                .query_row("SELECT vectors_stamp FROM projects", [], |r| r.get(0))
+                .unwrap();
+            stamp
+        };
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        assert_eq!(run(), "outdated:x");
+        assert_eq!(run(), "x", "nothing changed");
+        std::fs::remove_file(dir.path().join("a.rs")).unwrap();
+        assert_eq!(run(), "outdated:x");
+        brain::mark_outdated(&conn, pid).unwrap();
+        let once: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE vectors_stamp = 'outdated:x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(once, 1, "marked twice is marked once");
     }
 
     #[test]
