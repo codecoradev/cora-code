@@ -6,7 +6,8 @@
 //! speaks up when the answer is clear from the text: re-exports, glob and
 //! side-effect imports, and Rust names that may be a trait are left alone.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -37,7 +38,7 @@ pub(crate) fn unused_names(root: &Path, file: &str, source: &str, line: u32) -> 
     let statement = &tail[..len];
     let names = match ext {
         "rs" => {
-            if allows_unused(&source[..start]) {
+            if allows_unused(source, &source[..start]) {
                 return Vec::new();
             }
             rust_names(statement)
@@ -55,10 +56,18 @@ pub(crate) fn unused_names(root: &Path, file: &str, source: &str, line: u32) -> 
         .into_iter()
         .filter(|n| !mentions(before, &n.name) && !mentions(after, &n.name))
         .collect();
-    // `use super::*` in a child module file sees the private imports of this one.
+    // Child modules can use the private imports of this file.
     if ext == "rs" && !unused.is_empty() {
-        for child in child_modules(root, file, source) {
-            unused.retain(|n| !mentions(&child, &n.name));
+        let Some(children) = child_modules(root, file, source) else {
+            return Vec::new();
+        };
+        let module = module_name(file);
+        for child in &children {
+            let sees_parent = child.contains("super::");
+            unused.retain(|n| {
+                !(sees_parent && mentions(child, &n.name)
+                    || mentions(child, &format!("{module}::{}", n.name)))
+            });
         }
     }
     unused
@@ -90,25 +99,33 @@ fn statement_len(ext: &str, tail: &str) -> Option<usize> {
             if !tail.starts_with("import ") && !tail.starts_with("from ") {
                 return None;
             }
-            let eol = tail.find('\n').unwrap_or(tail.len());
-            match tail[..eol].find('(') {
-                Some(_) => tail.find(')').map(|i| i + 1),
-                None => {
-                    let mut end = 0;
-                    for l in tail.split_inclusive('\n') {
-                        end += l.len();
-                        if !l.trim_end().ends_with('\\') {
-                            break;
-                        }
-                    }
-                    let statement = &tail[..end];
-                    Some(statement.find('#').unwrap_or(statement.trim_end().len()))
-                }
-            }
+            Some(python_statement_len(tail))
         }
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "svelte" => JS.find(tail).map(|m| m.end()),
         _ => None,
     }
+}
+
+/// Length up to the `;`, comment or line end that closes a Python statement.
+/// Parentheses and a trailing backslash continue it on the next line.
+fn python_statement_len(tail: &str) -> usize {
+    let (mut depth, mut comment, mut previous) = (0i32, false, ' ');
+    for (i, c) in tail.char_indices() {
+        match c {
+            '\n' if depth <= 0 && previous != '\\' => return i,
+            '\n' => comment = false,
+            _ if comment => {}
+            '#' | ';' if depth <= 0 => return i,
+            '#' => comment = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if c != '\r' {
+            previous = c;
+        }
+    }
+    tail.len()
 }
 
 /// Whether `name` occurs in `text` as a whole word. `$` is not a word
@@ -161,13 +178,21 @@ fn strip_comments(s: &str) -> String {
 
 // ─── Rust ────────────────────────────────────────────────────────────────
 
-/// `#[allow(unused_imports)]` (or `unused`) on the item that starts after `before`.
-fn allows_unused(before: &str) -> bool {
-    before
-        .lines()
-        .rev()
-        .take_while(|l| l.trim_start().starts_with("#[") || l.trim().is_empty())
-        .any(|l| l.contains("unused"))
+/// `allow(unused_imports)` (or `unused`) for the whole file, or in an attribute
+/// of the item that starts after `before`.
+fn allows_unused(source: &str, before: &str) -> bool {
+    static FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"#!\[[^\]]*\bunused(?:_imports)?\b[^\]]*\]").expect("static regex")
+    });
+    if FILE.is_match(source) {
+        return true;
+    }
+    // Attributes and comments directly above: at most a few lines.
+    let lines: Vec<&str> = before.lines().rev().take(20).collect();
+    let above: Vec<&str> = lines.into_iter().rev().collect();
+    let above = strip_comments(&above.join("\n"));
+    let item = above.rfind([';', '}']).map_or(0, |i| i + 1);
+    above[item..].contains("#[") && above[item..].contains("unused")
 }
 
 fn rust_names(statement: &str) -> Vec<UnusedName> {
@@ -222,7 +247,8 @@ fn balanced(s: &str) -> Option<usize> {
 
 /// Whether an unused-looking Rust name may still be needed: a trait is used
 /// through its methods and never named. `project_kinds` are the kinds of the
-/// project's own symbols of that name.
+/// project's own symbols of that name; they say nothing about a path into another
+/// crate (`base64::Engine` next to an own `struct Engine`).
 pub(crate) fn may_be_rust_trait(name: &UnusedName, project_kinds: &[String]) -> bool {
     /// Modules of the standard library that hold traits.
     const STD_TRAIT_MODULES: &[&str] = &[
@@ -237,41 +263,84 @@ pub(crate) fn may_be_rust_trait(name: &UnusedName, project_kinds: &[String]) -> 
         return false;
     }
     let mut segments = name.path.split("::");
-    if matches!(segments.next(), Some("std" | "core" | "alloc")) {
-        return segments
+    match segments.next() {
+        Some("std" | "core" | "alloc") => segments
             .next()
-            .is_none_or(|m| STD_TRAIT_MODULES.contains(&m));
+            .is_none_or(|m| STD_TRAIT_MODULES.contains(&m)),
+        Some("crate" | "self" | "super") => {
+            project_kinds.is_empty() || project_kinds.iter().any(|k| k == "trait")
+        }
+        _ => true,
     }
-    project_kinds.is_empty() || project_kinds.iter().any(|k| k == "trait")
 }
 
-/// Text of the files behind `mod name;` declarations that look into `super`.
-fn child_modules(root: &Path, file: &str, source: &str) -> Vec<String> {
+/// The name child modules use for this file in a path: `crate::store::helper`.
+fn module_name(file: &str) -> &str {
+    let path = Path::new(file);
+    match path.file_stem().and_then(|s| s.to_str()) {
+        Some("lib" | "main") | None => "crate",
+        Some("mod") => path
+            .parent()
+            .and_then(|p| p.file_name()?.to_str())
+            .unwrap_or("crate"),
+        Some(stem) => stem,
+    }
+}
+
+/// Most child module files looked at, and the size limit of each.
+const MAX_CHILD_FILES: usize = 256;
+const MAX_CHILD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Text of the files behind `mod name;` declarations, and of their children.
+/// `None` when one of them cannot be read safely, so nothing can be said.
+fn child_modules(root: &Path, file: &str, source: &str) -> Option<Vec<String>> {
     static MOD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;").expect("static regex")
+        Regex::new(r"(?m)^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+            .expect("static regex")
     });
     static PATH: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"#\[path\s*=\s*"([^"]+)"\]"#).expect("static regex"));
-    let path = root.join(file);
-    let dir = path.parent().unwrap_or(root);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let own = if matches!(stem, "mod" | "lib" | "main") {
-        dir.to_path_buf()
-    } else {
-        dir.join(stem)
+    let declared = |path: &Path, source: &str| -> Vec<PathBuf> {
+        let source = strip_comments(source);
+        let dir = path.parent().unwrap_or(root);
+        // `mod x;` is next to a crate root or mod.rs, else in a directory named
+        // after the file. Any file in tests/, benches/ or src/bin/ can be a crate
+        // root, so look in both places.
+        let own = dir.join(path.file_stem().unwrap_or_default());
+        let mut files = Vec::new();
+        for c in MOD.captures_iter(&source) {
+            for base in [dir, own.as_path()] {
+                files.push(base.join(format!("{}.rs", &c[1])));
+                files.push(base.join(&c[1]).join("mod.rs"));
+            }
+        }
+        files.extend(PATH.captures_iter(&source).map(|c| dir.join(&c[1])));
+        files
     };
-    let named = MOD.captures_iter(source).flat_map(|c| {
-        [
-            own.join(format!("{}.rs", &c[1])),
-            own.join(&c[1]).join("mod.rs"),
-        ]
-    });
-    let by_path = PATH.captures_iter(source).map(|c| dir.join(&c[1]));
-    named
-        .chain(by_path)
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .filter(|s| s.contains("super::"))
-        .collect()
+
+    let root_real = root.canonicalize().ok()?;
+    let mut seen: HashSet<PathBuf> = root.join(file).canonicalize().into_iter().collect();
+    let mut queue = declared(&root.join(file), source);
+    let mut texts = Vec::new();
+    while let Some(path) = queue.pop() {
+        let Ok(real) = path.canonicalize() else {
+            continue; // the other candidate locations
+        };
+        if !seen.insert(real.clone()) {
+            continue;
+        }
+        // The paths come from repository text: stay inside the project and never
+        // open a device or a pipe.
+        let safe = real.starts_with(&root_real)
+            && std::fs::metadata(&real).is_ok_and(|m| m.is_file() && m.len() <= MAX_CHILD_BYTES);
+        if !safe || texts.len() == MAX_CHILD_FILES {
+            return None;
+        }
+        let text = std::fs::read_to_string(&real).ok()?;
+        queue.extend(declared(&path, &text));
+        texts.push(text);
+    }
+    Some(texts)
 }
 
 // ─── Other languages ─────────────────────────────────────────────────────
@@ -309,10 +378,14 @@ fn python_names(statement: &str, comment: &str) -> Vec<UnusedName> {
 
 fn js_names(statement: &str) -> Vec<UnusedName> {
     let text = strip_comments(statement);
-    let Some(end) = text.rfind("from") else {
+    let head = text.split(['\'', '"']).next().unwrap_or("").trim_end();
+    let Some(clause) = head
+        .strip_prefix("import")
+        .and_then(|h| h.strip_suffix("from"))
+    else {
         return Vec::new();
     };
-    let clause = text["import".len()..end].trim();
+    let clause = clause.trim();
     let clause = clause.strip_prefix("type ").unwrap_or(clause);
     let mut out = Vec::new();
     for part in split_commas(clause) {
@@ -328,7 +401,7 @@ fn js_names(statement: &str) -> Vec<UnusedName> {
         }
     }
     // The classic JSX transform uses these without naming them.
-    out.retain(|n| !matches!(n.name.as_str(), "React" | "h" | "jsx"));
+    out.retain(|n| !matches!(n.name.as_str(), "React" | "h" | "jsx" | "Fragment"));
     out
 }
 
@@ -370,6 +443,31 @@ mod tests {
                 &[],
             ),
             ("a.rs", "#[allow(unused_imports)]\nuse a::b;\n", &[]),
+            (
+                "a.rs",
+                "#![allow(dead_code, unused_imports)]\nuse a::b;\n",
+                &[],
+            ),
+            (
+                "a.rs",
+                "#[allow(\n    unused_imports\n)]\n// why; because\nuse a::b;\nuse a::c;\n",
+                &["c"],
+            ),
+            (
+                "a.py",
+                "import os, sys; print(os.name, sys.argv)\nimport re  # (\nre.x\nfrom a import (b,  # )\n    c)\n",
+                &["b", "c"],
+            ),
+            (
+                "a.ts",
+                "import { one, two } from './from-utils';\n",
+                &["one", "two"],
+            ),
+            (
+                "a.jsx",
+                "import { h, Fragment } from 'preact';\nexport const A = () => <>x</>;\n",
+                &[],
+            ),
             (
                 "a.py",
                 "from __future__ import annotations\nimport os.path, sys\nfrom a import (\n    b,  # x\n    c as d,\n    e as e,\n)\nfrom q import z  # noqa: F401\nos.path.join(b)\n",
@@ -418,6 +516,64 @@ mod tests {
         assert_eq!(names, ["other"]);
     }
 
+    /// Names of `use crate::x::{helper, other};` left unused in `file`, given the
+    /// other files of the project.
+    fn unused_with(file: &str, mods: &str, others: &[(&str, &str)]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!("use crate::x::{{helper, other}};\n{mods}\n");
+        for (path, text) in others.iter().chain([&(file, source.as_str())]) {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        unused_names(dir.path(), file, &source, 1)
+            .into_iter()
+            .map(|n| n.name)
+            .collect()
+    }
+
+    #[test]
+    fn child_modules_are_found_wherever_they_are_declared() {
+        let uses = "use super::*;\nfn t() { helper(); }\n";
+        let one_line = "#[cfg(test)] mod tests;";
+        assert_eq!(
+            unused_with("src/store.rs", one_line, &[("src/store/tests.rs", uses)]),
+            ["other"]
+        );
+        // By full path, without `super`.
+        let full = "fn t() { crate::store::helper(); }\n";
+        assert_eq!(
+            unused_with("src/store.rs", "mod a;", &[("src/store/a.rs", full)]),
+            ["other"]
+        );
+        // A grandchild.
+        let deep = "use super::super::*;\nfn t() { helper(); }\n";
+        assert_eq!(
+            unused_with(
+                "src/store.rs",
+                "mod a;",
+                &[("src/store/a.rs", "mod b;\n"), ("src/store/a/b.rs", deep)]
+            ),
+            ["other"]
+        );
+        // An integration test is a crate root of its own.
+        assert_eq!(
+            unused_with("tests/it.rs", "mod common;", &[("tests/common.rs", uses)]),
+            ["other"]
+        );
+    }
+
+    #[test]
+    fn a_path_attribute_never_leads_out_of_the_project() {
+        for path in ["/dev/zero", "../../../../../../../../etc/passwd"] {
+            let mods = format!("#[path = \"{path}\"]\nmod a;");
+            assert!(unused_with("src/store.rs", &mods, &[]).is_empty());
+            // Only a comment: not a module at all.
+            let mods = format!("// #[path = \"{path}\"]");
+            assert_eq!(unused_with("src/store.rs", &mods, &[]), ["helper", "other"]);
+        }
+    }
+
     #[test]
     fn a_name_that_may_be_a_trait_is_not_judged() {
         let name = |path: &str| UnusedName {
@@ -427,6 +583,11 @@ mod tests {
         let kinds = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(may_be_rust_trait(&name("anyhow::Context"), &[]));
         assert!(may_be_rust_trait(&name("std::io::Read"), &[]));
+        // An own struct of that name says nothing about another crate's trait.
+        assert!(may_be_rust_trait(
+            &name("base64::Engine"),
+            &kinds(&["struct"])
+        ));
         assert!(may_be_rust_trait(&name("crate::Judge"), &kinds(&["trait"])));
         assert!(!may_be_rust_trait(
             &name("crate::Report"),
