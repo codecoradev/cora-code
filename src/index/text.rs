@@ -199,11 +199,16 @@ mod tests {
     fn symbols_on_one_line_store_it_once() {
         let line = (0..50).map(|i| format!("fn f{i}() {{}} "));
         let source = format!("// shared\n{}\nfn last() {{}}\n", line.collect::<String>());
-        let got = texts(&source);
+        // Built by hand: the extractor without tree-sitter finds one per line.
+        let mut def = crate::index::extract::extract_all("fn f() {}\n", "rs", "a.rs").symbols;
+        let mut defs = vec![def.remove(0); 51];
+        defs[..50].iter_mut().for_each(|d| d.line = 2);
+        defs[50].line = 3;
+        let got = symbol_texts(&source, &defs);
         assert_eq!(got.len(), 51);
-        let with_text: Vec<_> = got.iter().filter(|t| !t.1.is_empty()).collect();
+        let with_text: Vec<_> = got.iter().filter(|t| !t.is_empty()).collect();
         assert_eq!(with_text.len(), 2, "{with_text:?}");
-        assert_eq!(with_text[1].1, "fn last() {}\n");
+        assert_eq!(with_text[1], "fn last() {}\n");
     }
 
     #[test]
