@@ -297,7 +297,7 @@ impl<'a> ReviewStore<'a> {
     /// Runs in one transaction; with `dry_run` the transaction is rolled back,
     /// so the report is exactly what a real run would remove.
     pub fn prune(&self, opts: &PruneOptions<'_>) -> Result<PruneReport> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::index::write_transaction(self.conn)?;
         let mut report = PruneReport {
             dry_run: opts.dry_run,
             ..PruneReport::default()
@@ -372,7 +372,7 @@ impl<'a> ReviewStore<'a> {
             })
             .unwrap_or((0, 0, 0.0));
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::index::write_transaction(self.conn)?;
 
         tx.execute(
             "INSERT INTO reviews
@@ -457,7 +457,7 @@ impl<'a> ReviewStore<'a> {
             .collect::<rusqlite::Result<_>>()?
         };
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::index::write_transaction(self.conn)?;
         let mut resolved = 0;
         {
             let mut update = tx.prepare("UPDATE findings SET status = 'resolved' WHERE id = ?1")?;
@@ -578,7 +578,7 @@ impl<'a> ReviewStore<'a> {
 
     /// Status update + audit event in one transaction.
     fn transition(&self, id: i64, status: &str, event: &str, note: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::index::write_transaction(self.conn)?;
         tx.execute(
             "UPDATE findings SET status = ?2 WHERE id = ?1",
             rusqlite::params![id, status],

@@ -528,12 +528,16 @@ pub fn get_or_create_project(conn: &Connection, root_path: &str) -> anyhow::Resu
         .and_then(|n| n.to_str())
         .unwrap_or("unknown");
 
+    // Another process may add the same project at this moment (#876).
     conn.execute(
-        "INSERT INTO projects (root_path, name) VALUES (?1, ?2)",
+        "INSERT OR IGNORE INTO projects (root_path, name) VALUES (?1, ?2)",
         rusqlite::params![root_path, name],
     )?;
-
-    Ok(conn.last_insert_rowid())
+    Ok(conn.query_row(
+        "SELECT id FROM projects WHERE root_path = ?1",
+        rusqlite::params![root_path],
+        |row| row.get(0),
+    )?)
 }
 
 /// Remove a project and all its associated data (CASCADE).

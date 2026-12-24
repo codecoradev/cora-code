@@ -166,6 +166,10 @@ impl ContextRefresh {
     }
 }
 
+/// How long a review or scan waits for another writer before it uses the index
+/// as it is.
+const CONTEXT_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// Bring the index (and the vectors) of the project containing `start` up to
 /// date before a review or scan reads it (`context_chain.auto_index`). `None`
 /// when disabled or when it could not be done; the caller then reads whatever
@@ -177,6 +181,7 @@ pub fn refresh_for_context(start: &Path, config: &Config) -> Option<ContextRefre
     let run = || -> Result<ContextRefresh> {
         let bridge = IndexBridge::open_or_create(start)?;
         let session = IndexSession::from_bridge(bridge, Some(config))?;
+        session.conn.busy_timeout(CONTEXT_LOCK_WAIT)?;
         let stats = session.index(false)?;
         let summary = session.summary()?;
         Ok(ContextRefresh {
