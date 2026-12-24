@@ -276,8 +276,44 @@ pub fn list_tools() -> Vec<Tool> {
     .collect()
 }
 
-/// Dispatch a tool call to the appropriate handler.
+/// Tools that answer from the symbol index and do not refresh it themselves.
+const INDEX_QUERY_TOOLS: &[&str] = &[
+    "cora.search_symbols",
+    "cora.find_callers",
+    "cora.find_impact",
+    "cora.find_affected_tests",
+    "cora.index_status",
+    "cora.brain_search",
+    "cora.dead_code",
+    "cora.query",
+];
+
+/// Dispatch a tool call. An index query first picks up changed files, and its
+/// result ends with a note when that was not possible (#879).
 pub fn handle_tool_call(name: &str, params: &serde_json::Value) -> ToolResult {
+    let note = INDEX_QUERY_TOOLS
+        .contains(&name)
+        .then(refresh_index)
+        .flatten();
+    let mut result = dispatch(name, params);
+    if let Some(note) = note {
+        result.content.extend(ToolResult::text(note).content);
+    }
+    result
+}
+
+fn refresh_index() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    // Project config only: no env, no global config, no API keys (#563).
+    match load_project_config() {
+        Ok(config) => crate::index::session::refresh_for_query(&cwd, &config),
+        Err(e) => Some(format!(
+            "Note: the index was not refreshed because the project config could not be read ({e:#})."
+        )),
+    }
+}
+
+fn dispatch(name: &str, params: &serde_json::Value) -> ToolResult {
     match name {
         // Review & Security
         "cora.list_rules" => handle_list_rules(),
@@ -1244,8 +1280,6 @@ fn handle_query(params: &serde_json::Value) -> ToolResult {
 
 /// Load project config safely (no API keys exposed).
 pub(super) fn load_project_config() -> anyhow::Result<crate::config::schema::Config> {
-    let mut config = crate::config::schema::Config::default();
-
     // Tests are hermetic by construction: discovery only couples a test to
     // whatever repo it happens to run in (this repository ships its own
     // dogfood .cora.yaml, which once broke the max_findings cap test), and
@@ -1257,16 +1291,12 @@ pub(super) fn load_project_config() -> anyhow::Result<crate::config::schema::Con
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false)
     {
-        return Ok(config);
+        return Ok(crate::config::schema::Config::default());
     }
 
-    let cwd = std::env::current_dir()?;
-
-    if let Some((_, cora)) = crate::config::loader::find_cora_file(&cwd)? {
-        cora.merge_into(&mut config)?;
-    }
-
-    Ok(config)
+    Ok(crate::config::loader::load_project_only(
+        &std::env::current_dir()?,
+    )?)
 }
 
 #[cfg(test)]

@@ -471,7 +471,7 @@ fn index_project_with_id(
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let size = metadata.len();
         let cheap_fp = format!("v{EXTRACTOR_VERSION}:{mtime}:{size}");
@@ -487,7 +487,12 @@ fn index_project_with_id(
         // Only read file content when we know it changed
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(_) => {
+                // Not readable as text (any more): symbols stored for an
+                // earlier version are pruned below instead of staying stale.
+                walked.remove(&rel_str);
+                continue;
+            }
         };
 
         files_to_index.push((rel_str, content, language.to_string(), cheap_fp));
@@ -591,11 +596,14 @@ fn index_project_with_id(
         .collect();
     stats.files_pruned = prune_paths(conn, project_id, &stale)?;
 
-    // Update project's last_indexed timestamp
-    conn.execute(
+    // Update project's last_indexed timestamp. Only informational, so another
+    // writer holding the lock must not fail the run or skip the embedding step.
+    if let Err(e) = conn.execute(
         "UPDATE projects SET last_indexed = datetime('now') WHERE id = ?1",
         rusqlite::params![project_id],
-    )?;
+    ) {
+        tracing::debug!("could not store last_indexed: {e}");
+    }
 
     info!(
         "Index complete: {} files scanned, {} indexed, {} symbols, {} errors",
