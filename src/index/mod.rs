@@ -18,6 +18,7 @@ mod dead_filters;
 mod edge;
 mod extract;
 pub mod graph;
+pub(crate) mod imports;
 #[cfg(feature = "tree-sitter")]
 mod matcher;
 pub mod queries;

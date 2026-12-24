@@ -191,8 +191,8 @@ pub fn scan_unused_imports(
                         severity: Severity::Minor,
                         title: format!("[index-unused-import] Unused import: {}", u.target),
                         body: format!(
-                            "Import `{}` is never used in this file. \
-                                 Consider removing it to keep imports clean.",
+                            "No use of the imported `{}` was found in the text of this file. \
+                                 Check it, then remove the import.",
                             u.target
                         ),
                     });
@@ -593,8 +593,8 @@ pub fn scan_project_index(
                             )
                             .with_type("index")
                             .with_body(format!(
-                                "Import `{}` is never used in this file. \
-                                 Consider removing it to keep imports clean.",
+                                "No use of the imported `{}` was found in the text of this file. \
+                                 Check it, then remove the import.",
                                 u.target
                             ))
                             .with_rule_id("index-unused-import"),
@@ -1341,11 +1341,14 @@ mod tests {
 
     #[test]
     fn unused_imports_require_additions() {
-        let root = std::path::Path::new("/fixture/proj");
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
         let conn = rusqlite::Connection::open_in_memory().expect("db");
         crate::index::schema::run_migrations(&conn).expect("migrations");
         let pid = crate::index::ensure_project(&conn, root).expect("project");
         for file in ["src/a.rs", "src/b.rs"] {
+            std::fs::write(root.join(file), "use crate::lodash;\n").unwrap();
             conn.execute(
                 "INSERT INTO edges (source, kind, target, file, line, project_id) \
                  VALUES (?1, 'IMPORTS', 'lodash', ?1, 1, ?2)",
