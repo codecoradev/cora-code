@@ -306,7 +306,7 @@ impl IndexSession {
     /// the current directory and configure the process. For the commands that
     /// write the index: they wait for another writer to finish.
     pub fn open(source: ConfigSource<'_>) -> Result<Self> {
-        super::wait_long_for_writers();
+        super::wait_long_for_writers(true);
         Self::open_at(&std::env::current_dir()?, source)
     }
 

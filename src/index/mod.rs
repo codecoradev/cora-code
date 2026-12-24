@@ -58,7 +58,7 @@ pub fn open_index_at(db_path: &Path) -> anyhow::Result<Connection> {
     // One opener at a time: PRAGMA journal_mode and migrations on the same file
     // must not interleave, neither between threads (#604) nor processes (#876).
     let _guard = schema::open_lock();
-    let _file_guard = lock_open_file(db_path);
+    let _file_guard = lock_open_file(db_path)?;
     apply_pragmas(&mut conn)?;
     schema::run_migrations_locked(&conn)?;
 
@@ -67,38 +67,44 @@ pub fn open_index_at(db_path: &Path) -> anyhow::Result<Connection> {
 }
 
 /// Exclusive lock on `<db>.lock` between processes, released when the file is
-/// dropped. `None` when the file system has no locks, or when the lock stayed
-/// taken for as long as [`wait_for_writer`] allows: opening then works as before,
-/// only without the protection.
-fn lock_open_file(db_path: &Path) -> Option<std::fs::File> {
+/// dropped. An error when it stays taken for as long as [`wait_for_writer`]
+/// allows: opening anyway would run migrations next to the holder's. `None` when
+/// the file system has no locks, which leaves only SQLite's own.
+fn lock_open_file(db_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
     let mut path = db_path.as_os_str().to_owned();
     path.push(".lock");
-    let locked = || -> std::io::Result<std::fs::File> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)?;
-        let mut tries = 0;
-        while let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
-            let taken = e.raw_os_error() == fs2::lock_contended_error().raw_os_error();
-            if !taken || !wait_for_writer(tries) {
-                return Err(e);
-            }
-            tries += 1;
-        }
-        Ok(file)
+    let unavailable = |e: std::io::Error| {
+        debug!("could not lock {}: {e}", Path::new(&path).display());
+        Ok(None)
     };
-    locked()
-        .inspect_err(|e| debug!("could not lock {}: {e}", Path::new(&path).display()))
-        .ok()
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => return unavailable(e),
+    };
+    let mut tries = 0;
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return unavailable(e);
+        }
+        anyhow::ensure!(
+            wait_for_writer(tries),
+            "another cora process is still opening the index; try again when it is done"
+        );
+        tries += 1;
+    }
+    Ok(Some(file))
 }
 
 /// How often a blocked process looks again, and how often in all: 10 seconds, so
 /// that queries, reviews and git hooks never hang behind an index run.
 const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 const WRITER_TRIES: i32 = 10 * 20;
-/// The same for a process that called [`wait_long_for_writers`]: 5 minutes.
+/// The same while [`wait_long_for_writers`] is on: 5 minutes.
 const LONG_WRITER_TRIES: i32 = 5 * 60 * 20;
 
 static LONG_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -106,8 +112,8 @@ static LONG_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Let this process queue behind other writers instead of failing. For commands
 /// whose job is to write the index: another project's run holds the lock for as
 /// long as its write takes (#876).
-pub(crate) fn wait_long_for_writers() {
-    LONG_WAIT.store(true, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn wait_long_for_writers(on: bool) {
+    LONG_WAIT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// SQLite busy handler: `tries` is the number of earlier calls for this lock.

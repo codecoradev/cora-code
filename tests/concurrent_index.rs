@@ -1,5 +1,6 @@
 //! Several cora processes share one index database (#876).
 
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -139,4 +140,59 @@ fn a_run_next_to_a_rebuild_indexes_its_files() {
         }
         assert_eq!((id(), symbols(&home)), (before, 10));
     }
+}
+
+/// Going on without the lock would run the migrations a second time.
+#[test]
+fn a_query_that_does_not_get_the_open_lock_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let proj = project(dir.path(), "a");
+    succeeds(index(&proj, &home));
+    let lock = std::fs::File::create(home.join("cora-code/cora.db.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = cora(&proj, &home, &["callers", "x"]).wait_with_output();
+    let out = out.unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("still opening the index"), "{said}");
+}
+
+/// `cora serve` indexes with the long wait, then answers with the short one.
+#[test]
+fn a_running_server_does_not_wait_for_minutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let proj = project(dir.path(), "a");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_cora"))
+        .arg("serve")
+        .current_dir(&proj)
+        .env("CODECORA_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let stdout = std::io::BufReader::new(server.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
+    let limit = Duration::from_secs(60);
+    replies.recv_timeout(limit).expect("the server is up");
+
+    let writer = rusqlite::Connection::open(home.join("cora-code/cora.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let diff = "diff --git a/src/f0.rs b/src/f0.rs\n--- a/src/f0.rs\n+++ b/src/f0.rs\n@@ -1 +1 @@\n-x\n+y\n";
+    let call = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "cora.review_finalize", "arguments": {"diff": diff, "issues": []}}});
+    writeln!(stdin, "{call}").unwrap();
+    let reply = replies.recv_timeout(limit);
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(reply.expect("an answer").contains("should_block"));
 }
