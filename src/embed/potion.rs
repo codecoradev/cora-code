@@ -9,6 +9,8 @@
 
 use anyhow::{Context, Result};
 use model2vec_rs::model::StaticModel;
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -21,9 +23,19 @@ pub struct PotionModel {
 impl PotionModel {
     /// Load `config.json`, `tokenizer.json` and `model.safetensors` from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.to_str().context("model path is not valid UTF-8")?;
-        let model = StaticModel::from_pretrained(path, None, None, None)
-            .with_context(|| format!("load the embedding model from {}", dir.display()))?;
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read(&path).with_context(|| format!("read {}", path.display()))
+        };
+        let tokenizer = read("tokenizer.json")?;
+        let tokenizer = without_padding_token(&tokenizer).unwrap_or(tokenizer);
+        let model = StaticModel::from_bytes(
+            tokenizer,
+            read("model.safetensors")?,
+            read("config.json")?,
+            None,
+        )
+        .with_context(|| format!("load the embedding model from {}", dir.display()))?;
         let dim = model.dim();
         Ok(Self { model, dim })
     }
@@ -51,6 +63,27 @@ impl PotionModel {
             .pop()
             .unwrap_or_else(|| vec![0.0; self.dim])
     }
+}
+
+/// The tokenizer without its `[PAD]` entry, or `None` when there is none.
+///
+/// Padding is never used here, but the flags of that entry keep the library off
+/// its fast path: it then reads the 1 MB vocabulary three times, which took most
+/// of the 130 ms every command needed to load the model. A literal `[pad]` in the
+/// text becomes the word `pad` instead of the padding token.
+fn without_padding_token(tokenizer: &[u8]) -> Option<Vec<u8>> {
+    // Raw values: the vocabulary is copied, not parsed.
+    let mut json: BTreeMap<&str, &RawValue> = serde_json::from_slice(tokenizer).ok()?;
+    let mut added: Vec<serde_json::Value> =
+        serde_json::from_str(json.get("added_tokens")?.get()).ok()?;
+    let before = added.len();
+    added.retain(|t| t["content"] != "[PAD]");
+    if added.len() == before {
+        return None;
+    }
+    let added = serde_json::value::to_raw_value(&added).ok()?;
+    json.insert("added_tokens", &added);
+    serde_json::to_vec(&json).ok()
 }
 
 static MODEL: OnceLock<PotionModel> = OnceLock::new();
