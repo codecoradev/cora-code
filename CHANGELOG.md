@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The code intelligence commands are much faster, with the same results.** Measured on a 389-file Rust workspace with 56,000 calls:
+- **The code intelligence commands are much faster, with the same results.** (#888) Measured on a 389-file Rust workspace with 56,000 calls:
 
   | Command | Before | After |
   |---|---|---|
