@@ -169,9 +169,15 @@ pub fn find_callers_opts(
         }
         None => {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT cg.caller, cg.file, cg.line, cg.qualifier, cg.caller_type
-                 FROM call_graph cg
-                 WHERE (cg.callee = ?1 OR cg.qualifier = ?1) AND cg.project_id = ?2
+                // Two lookups instead of an `OR`, which reads every call.
+                "SELECT caller, file, line, qualifier, caller_type
+                 FROM call_graph
+                 WHERE id IN (
+                     SELECT id FROM call_graph WHERE callee = ?1 AND project_id = ?2
+                     UNION
+                     SELECT id FROM call_graph WHERE qualifier = ?1 AND project_id = ?2)
+                 GROUP BY caller, file, line, qualifier, caller_type
+                 ORDER BY MIN(id)
                  LIMIT ?3",
             )?;
             stmt.query_map(rusqlite::params![q.name, project_id, limit as i64], map)?
@@ -195,10 +201,12 @@ pub fn find_callers_cross_project(
     let pattern = symbol_name;
 
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT cg.caller, cg.file, cg.line, p.root_path
+        "SELECT cg.caller, cg.file, cg.line, p.root_path
          FROM call_graph cg
          JOIN projects p ON cg.project_id = p.id
          WHERE cg.callee = ?1
+         GROUP BY cg.caller, cg.file, cg.line, p.root_path
+         ORDER BY MIN(cg.id)
          LIMIT ?2",
     )?;
 
@@ -1199,6 +1207,41 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         super::super::schema::run_migrations(&conn).unwrap();
         conn
+    }
+
+    /// Callers come in the order they were indexed, from the asked project only,
+    /// whether the name is the callee or the type of the call.
+    #[test]
+    fn callers_keep_their_order_and_their_project() {
+        let conn = mem_conn();
+        let a = super::super::schema::get_or_create_project(&conn, "/tmp/a").unwrap();
+        let b = super::super::schema::get_or_create_project(&conn, "/tmp/b").unwrap();
+        for (caller, callee, qualifier, project) in [
+            ("z", "Store", None, b),
+            ("y", "open", Some("Store"), a),
+            ("m", "Store", None, a),
+            ("m", "Store", None, a),
+            ("other", "open", Some("Store"), b),
+            ("c", "Store", None, a),
+        ] {
+            conn.execute(
+                "INSERT INTO call_graph (caller, callee, file, line, project_id, qualifier)
+                 VALUES (?1, ?2, 'f.rs', 1, ?3, ?4)",
+                rusqlite::params![caller, callee, project, qualifier],
+            )
+            .unwrap();
+        }
+        let names = |symbol: &str, limit| -> Vec<String> {
+            let found = find_callers(&conn, a, symbol, limit).unwrap();
+            found.into_iter().map(|c| c.caller).collect()
+        };
+        assert_eq!(names("Store", 10), ["y", "m", "c"]);
+        assert_eq!(names("Store", 2), ["y", "m"]);
+        assert_eq!(names("Store::open", 10), ["y"]);
+        // All projects: also in the order of indexing, not by project.
+        let all = find_callers_cross_project(&conn, "Store", 2).unwrap();
+        let all: Vec<_> = all.iter().map(|c| c.caller.as_str()).collect();
+        assert_eq!(all, ["z", "m"]);
     }
 
     /// Create a test project and return its project_id.

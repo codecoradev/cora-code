@@ -156,12 +156,34 @@ fn project_vector_path(project_id: i64) -> std::path::PathBuf {
     vector::project_file(project_id, active_backend().tag())
 }
 
-/// Embed every symbol of a project and replace its vector file.
+/// Identifies a vector file and the model it was made with.
+fn vectors_stamp(file: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(crate::embed::model_fingerprint());
+    hash.update(file);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Before the stamp of a file that lacks the latest symbols.
+const OUTDATED: &str = "outdated:";
+
+/// Note in the transaction that changes symbols that the vector file no longer
+/// has them all, so a later run catches up when this one cannot.
+pub(super) fn mark_outdated(conn: &Connection, project_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE projects SET vectors_stamp = ?2 || vectors_stamp
+         WHERE id = ?1 AND substr(vectors_stamp, 1, length(?2)) != ?2",
+        rusqlite::params![project_id, OUTDATED],
+    )?;
+    Ok(())
+}
+
+/// Bring the project's vector file in line with its symbols and replace it.
 ///
-/// The project's whole vector file is rebuilt (embedding is tens of thousands
-/// of symbols per second), so it never holds a vector of a symbol that no longer
-/// exists, and nothing is shared with other projects. Returns the number of
-/// symbols embedded.
+/// Only new symbols are embedded, and vectors of symbols that no longer exist
+/// are removed; nothing is shared with other projects. Returns the number of
+/// symbols of the project.
 pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     if active_backend() == Backend::Off {
         // No model, no vectors: drop what an earlier model left so nothing stale is read.
@@ -171,8 +193,11 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         return Ok(0);
     }
     let path = project_vector_path(project_id);
+    // One process at a time from reading the symbols to replacing the file:
+    // otherwise the one that read first can replace a newer file with its own.
+    let tx = super::write_transaction(conn)?;
     let mut stmt =
-        conn.prepare("SELECT id, name, signature FROM symbols WHERE project_id = ?1 ORDER BY id")?;
+        tx.prepare("SELECT id, name, signature FROM symbols WHERE project_id = ?1 ORDER BY id")?;
     let rows: Vec<(i64, String, String)> = stmt
         .query_map(rusqlite::params![project_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -187,25 +212,38 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         return Ok(0);
     }
 
-    let texts: Vec<String> = rows
-        .iter()
-        .map(|(_, name, signature)| {
-            if signature.is_empty() || signature == name {
-                name.clone()
-            } else {
-                format!("{name} {signature}")
-            }
-        })
-        .collect();
-
-    let t_compute = std::time::Instant::now();
-    let vectors = embed_batch_dispatch(&texts);
-    let compute_ms = t_compute.elapsed().as_millis();
-    let dims = vectors.first().map_or_else(active_dims, Vec::len);
+    let embed = |positions: &[usize]| {
+        let texts: Vec<String> = positions
+            .iter()
+            .map(|i| {
+                let (_, name, signature) = &rows[*i];
+                if signature.is_empty() || signature == name {
+                    name.clone()
+                } else {
+                    format!("{name} {signature}")
+                }
+            })
+            .collect();
+        embed_batch_dispatch(&texts)
+    };
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let dims = active_dims();
     let count = rows.len();
+    // The file is only updated when it is the one this database knows, written
+    // with this model. It is not after a change of model, when `cora.db` was
+    // deleted or restored, or after a crash: its ids may then mean other symbols.
+    let stamp: Option<String> = tx.query_row(
+        "SELECT vectors_stamp FROM projects WHERE id = ?1",
+        rusqlite::params![project_id],
+        |row| row.get(0),
+    )?;
+    let stamp = stamp.as_deref().map(|s| s.trim_start_matches(OUTDATED));
+    let old = std::fs::read(&path)
+        .ok()
+        .filter(|bytes| stamp == Some(vectors_stamp(bytes).as_str()));
 
     let t_write = std::time::Instant::now();
-    ProjectVectors::build(dims, rows.iter().map(|r| r.0).zip(vectors))
+    let saved = ProjectVectors::refresh(old.as_deref(), dims, &ids, embed)
         .save(&path)
         .context("save the project's vectors")?;
     vector::forget(&path);
@@ -218,20 +256,23 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
 
     let provider = active_provider_name();
     let tier = active_backend().tier();
-    conn.execute(
+    tx.execute(
         "UPDATE projects SET embedding_tier = ?3, embedding_dims = ?1, \
-         embedding_provider = ?4, last_embedded_at = datetime('now') WHERE id = ?2",
+         embedding_provider = ?4, last_embedded_at = datetime('now'), vectors_stamp = ?5 WHERE id = ?2",
         // rusqlite 0.41 binds only i64; dims and limits are small.
         rusqlite::params![
             i64::try_from(dims).unwrap_or(i64::MAX),
             project_id,
             tier,
-            provider
+            provider,
+            vectors_stamp(&saved)
         ],
     )?;
+    drop(stmt);
+    tx.commit()?;
 
     tracing::info!(
-        "Embedded {count} symbols for project {project_id} (embed {compute_ms} ms, write {write_ms} ms, provider={provider}, dims={dims})",
+        "Embedded {count} symbols for project {project_id} ({write_ms} ms, provider={provider}, dims={dims})",
     );
     Ok(count)
 }
@@ -413,18 +454,32 @@ fn fts5_terms_search(
         .collect()
 }
 
-/// True when the project's vector file for the active model is missing, from an
-/// older format or built with other dimensions: it must be (re)built even if no
+/// True when the project's vector file is missing or is not the one written for
+/// the present symbols with the active model: it must be updated even if no
 /// source file changed since the last `cora index`, for example on the first run
-/// after the model changed.
-pub fn project_needs_embedding(project_id: i64) -> bool {
+/// after the model changed or after a run that could not write it.
+pub fn project_needs_embedding(conn: &Connection, project_id: i64) -> bool {
     if active_backend() == Backend::Off {
         return false;
     }
-    !matches!(
-        vector::load_cached(&project_vector_path(project_id), active_dims()),
-        Loaded::Ready(_)
-    )
+    let stamp: Option<String> = conn
+        .query_row(
+            "SELECT vectors_stamp FROM projects WHERE id = ?1",
+            rusqlite::params![project_id],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    match std::fs::read(project_vector_path(project_id)) {
+        Ok(bytes) => stamp != Some(vectors_stamp(&bytes)),
+        // Without symbols there is nothing to embed.
+        Err(_) => conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM symbols WHERE project_id = ?1)",
+                rusqlite::params![project_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(true),
+    }
 }
 
 /// Meaning-based matches for a multi-word query, to complete a keyword search
@@ -522,10 +577,16 @@ fn graph_proximity_search(
     };
 
     let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT s.id FROM symbols s
-         JOIN edges e ON (e.target = s.name OR e.source = s.name)
-         WHERE (e.source = ?1 OR e.target = ?1) AND e.project_id = ?2
-         AND s.project_id = ?2 AND s.id != ?3
+        // The names on both ends of the edges of the top match, then their
+        // symbols: joining the two tables on `OR` compares every pair.
+        "WITH near AS (
+             SELECT source, target FROM edges WHERE source = ?1 AND project_id = ?2
+             UNION
+             SELECT source, target FROM edges WHERE target = ?1 AND project_id = ?2)
+         SELECT id FROM symbols
+         WHERE name IN (SELECT source FROM near UNION SELECT target FROM near)
+         AND project_id = ?2 AND id != ?3
+         ORDER BY id
          LIMIT ?4",
     ) else {
         return Vec::new();
@@ -659,6 +720,31 @@ pub fn tzif() {}
 "#;
         crate::index::index_file(&conn, pid, "src/net.rs", src, "rs").unwrap();
         (conn, pid)
+    }
+
+    #[test]
+    fn neighbours_in_the_graph_come_from_the_same_project() {
+        let (conn, a) = db();
+        let b = crate::index::schema::get_or_create_project(&conn, "/tmp/other").unwrap();
+        for (name, project) in [("top", a), ("near", a), ("far", a), ("near", b), ("up", a)] {
+            conn.execute(
+                "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
+                 VALUES (?1, 'function', 'f.rs', 1, '', 'rs', ?2)",
+                rusqlite::params![name, project],
+            )
+            .unwrap();
+        }
+        for (source, target, project) in [("top", "near", a), ("up", "top", a), ("top", "far", b)] {
+            conn.execute(
+                "INSERT INTO edges (source, kind, target, file, line, project_id)
+                 VALUES (?1, 'USES', ?2, 'f.rs', 1, ?3)",
+                rusqlite::params![source, target, project],
+            )
+            .unwrap();
+        }
+        let found = graph_proximity_search(&conn, a, &[(1, 1.0)], 10);
+        let ids: Vec<i64> = found.iter().map(|f| f.0).collect();
+        assert_eq!(ids, [2, 5]);
     }
 
     #[test]

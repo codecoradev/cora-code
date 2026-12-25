@@ -4,6 +4,7 @@ pub mod builtin;
 pub mod matching;
 pub mod types;
 
+use rayon::prelude::*;
 use tracing::debug;
 
 #[cfg(test)]
@@ -139,44 +140,39 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
         "running rules against diff chunks"
     );
 
-    let mut findings = Vec::new();
-
-    for file in files {
+    let scan_file = |file: &ScanFile<'_>| -> Vec<RuleFinding> {
+        let mut findings = Vec::new();
         let file_path = file.path;
-        // Comment-only lines and Markdown prose are out of scope for the
-        // secret/injection rules (#845); every other rule keeps scanning them.
-        let secret_skip = crate::engine::comment_context::secret_skip_lines(file);
-
+        // Language and exclude filters are the same for every line.
+        let rules: Vec<_> = all_rules
+            .iter()
+            .filter(|r| {
+                matching::matches_language(r, file.language)
+                    && !matching::matches_exclude(r, file_path)
+            })
+            .map(|r| {
+                (
+                    r,
+                    crate::engine::comment_context::is_secret_or_injection_rule(&r.id),
+                    !config.include_tests && TEST_EXEMPT_RULES.contains(&r.id.as_str()),
+                )
+            })
+            .collect();
         for &(line_no, content) in &file.lines {
-            for rule in &all_rules {
-                // Check language filter
-                if !matching::matches_language(rule, file.language) {
-                    continue;
-                }
-
-                // Check exclude filter
-                if matching::matches_exclude(rule, file_path) {
-                    continue;
-                }
-
-                // Comments and Markdown prose never match secret/injection
-                // rules (#845).
-                if crate::engine::comment_context::is_secret_or_injection_rule(&rule.id)
-                    && secret_skip.contains(&line_no)
-                {
-                    continue;
-                }
-
+            for &(rule, skips_comments, test_exempt) in &rules {
                 // Test code is exempt from the noisy built-in rules (#663).
-                if !config.include_tests
-                    && file.in_test(line_no)
-                    && TEST_EXEMPT_RULES.contains(&rule.id.as_str())
-                {
+                if test_exempt && file.in_test(line_no) {
                     continue;
                 }
 
                 // Check pattern match
                 if !matching::match_rule_against_line(rule, content) {
+                    continue;
+                }
+
+                // Comments and Markdown prose never match secret/injection
+                // rules; every other rule keeps scanning them (#845).
+                if skips_comments && file.secret_skip_lines().contains(&line_no) {
                     continue;
                 }
 
@@ -200,7 +196,9 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
                 });
             }
         }
-    }
+        findings
+    };
+    let mut findings: Vec<RuleFinding> = files.par_iter().flat_map_iter(scan_file).collect();
 
     // Sort by severity descending (Critical first) then by file + line
     findings.sort_by(|a, b| {

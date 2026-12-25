@@ -469,6 +469,7 @@ pub fn index_project_filtered(
                         rusqlite::params![project_id],
                     )?;
                 }
+                brain::mark_outdated(&tx, project_id)?;
                 tx.execute(
                     "UPDATE projects SET index_config_hash = ?1 WHERE id = ?2",
                     rusqlite::params![new_hash, project_id],
@@ -614,12 +615,11 @@ fn index_project_with_id(
         let t_db = std::time::Instant::now();
         let tx = write_transaction(conn)?;
 
-        // Disable FTS5 triggers during bulk insert to avoid 3x write amplification.
-        tx.execute_batch(
-            "DROP TRIGGER IF EXISTS symbols_fts_insert;\
-             DROP TRIGGER IF EXISTS symbols_fts_delete;\
-             DROP TRIGGER IF EXISTS symbols_fts_update;",
-        )?;
+        // The names of the new symbols are added to the full-text index in one
+        // statement below: a trigger per row writes far more.
+        tx.execute_batch("DROP TRIGGER IF EXISTS symbols_fts_insert;")?;
+        let last_id: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM symbols", [], |r| r.get(0))?;
 
         for f in &extracted_files {
             match index_file_in_tx(
@@ -644,37 +644,20 @@ fn index_project_with_id(
             }
         }
 
-        // Rebuild FTS5 index from the content table in one shot.
-        // 'rebuild' tells FTS5 to discard its data and re-read from the
-        // external content table (symbols) — much cheaper than per-row triggers.
-        tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])?;
-
-        // Recreate FTS5 triggers for incremental updates after bulk load
+        tx.execute(
+            "INSERT INTO symbols_fts(rowid, name, signature, file)
+             SELECT id, name, signature, file FROM symbols WHERE id > ?1",
+            [last_id],
+        )?;
         tx.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS symbols_fts_insert
-             AFTER INSERT ON symbols
+            "CREATE TRIGGER symbols_fts_insert AFTER INSERT ON symbols
              BEGIN
-                 INSERT INTO symbols_fts(rowid, name, signature, file)
-                 VALUES (new.id, new.name, new.signature, new.file);
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS symbols_fts_delete
-             AFTER DELETE ON symbols
-             BEGIN
-                 INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, file)
-                 VALUES ('delete', old.id, old.name, old.signature, old.file);
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS symbols_fts_update
-             AFTER UPDATE ON symbols
-             BEGIN
-                 INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, file)
-                 VALUES ('delete', old.id, old.name, old.signature, old.file);
                  INSERT INTO symbols_fts(rowid, name, signature, file)
                  VALUES (new.id, new.name, new.signature, new.file);
              END;",
         )?;
 
+        brain::mark_outdated(&tx, project_id)?;
         tx.commit()?;
         tracing::debug!(
             "extract={}ms (rayon), db={}ms, files={}",
@@ -716,7 +699,7 @@ fn index_project_with_id(
     // model became the default) also needs a re-embed, files unchanged or not.
     if stats.files_indexed > 0
         || stats.files_pruned > 0
-        || brain::project_needs_embedding(project_id)
+        || brain::project_needs_embedding(conn, project_id)
     {
         match brain::embed_project(conn, project_id) {
             Ok(n) => {
@@ -843,6 +826,7 @@ fn prune_paths(conn: &Connection, project_id: i64, paths: &[String]) -> anyhow::
             rusqlite::params![path, project_id],
         )?;
     }
+    brain::mark_outdated(&tx, project_id)?;
     tx.commit()?;
 
     info!("Pruned {} deleted files from index", paths.len());
@@ -908,6 +892,39 @@ mod tests {
     /// Create a test project and return its project_id.
     fn test_project(conn: &Connection) -> i64 {
         schema::get_or_create_project(conn, "/tmp/test-project").unwrap()
+    }
+
+    /// The step that updates the vectors can be skipped (another process has the
+    /// lock), so the change of the symbols itself has to leave a note.
+    #[test]
+    fn a_change_of_symbols_marks_the_vectors_as_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        schema::run_migrations(&conn).unwrap();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        let run = || {
+            conn.execute("UPDATE projects SET vectors_stamp = 'x'", [])
+                .unwrap();
+            index_project_with_id(&conn, pid, dir.path(), false, None, None).unwrap();
+            let stamp: String = conn
+                .query_row("SELECT vectors_stamp FROM projects", [], |r| r.get(0))
+                .unwrap();
+            stamp
+        };
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        assert_eq!(run(), "outdated:x");
+        assert_eq!(run(), "x", "nothing changed");
+        std::fs::remove_file(dir.path().join("a.rs")).unwrap();
+        assert_eq!(run(), "outdated:x");
+        brain::mark_outdated(&conn, pid).unwrap();
+        let once: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE vectors_stamp = 'outdated:x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(once, 1, "marked twice is marked once");
     }
 
     #[test]

@@ -81,7 +81,7 @@ fn ast_comment_only_lines(file: &ScanFile<'_>) -> Option<HashSet<u32>> {
         .join("\n");
     let tree = crate::index::parse(content.as_bytes(), language)?;
     let mut spans = Vec::new();
-    collect_comment_spans(tree.root_node(), &mut spans);
+    collect_comment_spans(&mut tree.walk(), &mut spans);
     if spans.is_empty() {
         return Some(HashSet::new());
     }
@@ -116,7 +116,8 @@ fn ast_comment_only_lines(file: &ScanFile<'_>) -> Option<HashSet<u32>> {
     Some(skip)
 }
 
-/// Every comment node of `node` and its descendants, as byte spans.
+/// Every comment node at the cursor and below it, as byte spans. The cursor
+/// ends where it started.
 ///
 /// Comment nodes are NOT descended into: some grammars nest comment nodes
 /// inside comment nodes (tree-sitter-rust models doc comments as
@@ -124,15 +125,24 @@ fn ast_comment_only_lines(file: &ScanFile<'_>) -> Option<HashSet<u32>> {
 /// disjoint-sorted assumption the skip lookup relies on — the outer span
 /// already covers everything inside it.
 #[cfg(feature = "tree-sitter")]
-fn collect_comment_spans(node: tree_sitter::Node<'_>, spans: &mut Vec<(usize, usize)>) {
+fn collect_comment_spans(
+    cursor: &mut tree_sitter::TreeCursor<'_>,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    let node = cursor.node();
     if node.kind().contains("comment") {
         spans.push((node.start_byte(), node.end_byte()));
         return;
     }
-    let mut child = 0;
-    while let Some(c) = node.child(child) {
-        collect_comment_spans(c, spans);
-        child += 1;
+    // A cursor, because `Node::child(i)` walks all children before `i`.
+    if cursor.goto_first_child() {
+        loop {
+            collect_comment_spans(cursor, spans);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
     }
 }
 

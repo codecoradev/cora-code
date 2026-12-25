@@ -141,6 +141,11 @@ pub fn active_provider_name() -> &'static str {
     active_backend().provider_name()
 }
 
+/// Identifies the loaded model; empty without one.
+pub fn model_fingerprint() -> &'static [u8] {
+    potion::loaded().map_or(&[], |m| m.fingerprint())
+}
+
 /// Embed one snippet. Empty when the vector signal is off.
 pub fn embed_code_dispatch(code: &str) -> Vec<f32> {
     match (active_backend(), potion::loaded()) {
