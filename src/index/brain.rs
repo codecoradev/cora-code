@@ -381,8 +381,7 @@ pub fn brain_search_report(
     }
 
     if question {
-        let about_tests = terms.iter().any(|t| t.starts_with("test"));
-        weigh_by_file(conn, &mut fused, about_tests);
+        weigh_by_file(conn, &mut fused, &terms, is_about_tests(query));
     }
 
     let mut ranked: Vec<_> = fused.into_iter().collect();
@@ -433,21 +432,41 @@ fn fts5_matches(conn: &Connection, project_id: i64, query: &SymbolQuery) -> Vec<
     }
 }
 
-/// Adjust the scores for a question: test code counts less, unless the question
-/// is about tests, and matches in one file support each other.
+/// Whether a question asks for tests.
+fn is_about_tests(query: &str) -> bool {
+    query.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_lowercase().as_str(),
+            "test" | "tests" | "tested" | "testing" | "unittest" | "unittests" | "pytest"
+        )
+    })
+}
+
+/// Adjust the scores for a question: test code counts less, and matches in one
+/// file support each other. A test counts in full when the question is about
+/// tests or when its name has all the words, so it can be found by its name.
 fn weigh_by_file(
     conn: &Connection,
     fused: &mut HashMap<i64, (f32, Vec<String>)>,
+    terms: &[String],
     about_tests: bool,
 ) {
-    let Ok(mut stmt) = conn.prepare("SELECT file, is_test FROM symbols WHERE id = ?1") else {
+    let Ok(mut stmt) = conn.prepare("SELECT file, is_test, name FROM symbols WHERE id = ?1") else {
         return;
     };
     let mut files: HashMap<String, Vec<(i64, f32)>> = HashMap::new();
     for (id, (score, _)) in fused.iter() {
-        let row = stmt.query_row([id], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)));
-        let Ok((file, is_test)) = row else { continue };
-        let factor = if is_test && !about_tests {
+        let row = stmt.query_row([id], |r| {
+            Ok((r.get(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?))
+        });
+        let Ok((file, is_test, name)) = row else {
+            continue;
+        };
+        let named = || {
+            let name = name.to_lowercase();
+            terms.iter().all(|t| name.contains(t.as_str()))
+        };
+        let factor = if is_test && !about_tests && !named() {
             TEST_FACTOR
         } else {
             1.0
@@ -456,10 +475,11 @@ fn weigh_by_file(
     }
     for matches in files.values_mut() {
         matches.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let others: f32 = matches.iter().skip(1).take(FILE_MATCHES).map(|m| m.1).sum();
-        for (id, score) in matches {
+        for (at, (id, score)) in matches.iter().enumerate() {
+            let others = matches.iter().enumerate().filter(|(other, _)| *other != at);
+            let support: f32 = others.take(FILE_MATCHES).map(|(_, m)| m.1).sum();
             if let Some(entry) = fused.get_mut(id) {
-                entry.0 = *score + FILE_SUPPORT * others;
+                entry.0 = score + FILE_SUPPORT * support;
             }
         }
     }
@@ -991,6 +1011,22 @@ pub fn tzif() {}
         assert_ne!(got[0], "retry", "{got:?}");
         let name = "an_overloaded_server_is_asked_again";
         assert_eq!(best(&conn, pid, name, 5)[0], name);
+        assert_eq!(best(&conn, pid, &name.replace('_', " "), 5)[0], name);
+    }
+
+    #[test]
+    fn a_question_about_tests_is_known_by_its_words() {
+        for q in [
+            "which tests cover it",
+            "Test the cache",
+            "run test_cache",
+            "one two three four five six seven eight nine ten unit tests",
+        ] {
+            assert!(is_about_tests(q), "{q}");
+        }
+        for q in ["the latest version", "testament of a contest", ""] {
+            assert!(!is_about_tests(q), "{q}");
+        }
     }
 
     #[test]
@@ -1014,15 +1050,15 @@ pub fn tzif() {}
             fused.insert(id, (score, vec![]));
         }
         let mut about_tests = fused.clone();
-        weigh_by_file(&conn, &mut fused, false);
-        weigh_by_file(&conn, &mut about_tests, true);
+        weigh_by_file(&conn, &mut fused, &["x".to_string()], false);
+        weigh_by_file(&conn, &mut about_tests, &["x".to_string()], true);
         let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-5, "{got} != {want}");
         near(fused[&1].0, 1.0);
         // The next three: 0.5, the test at half of 0.8, and 0.3.
         near(fused[&2].0, 0.9 + 0.4 * 1.2);
-        near(fused[&4].0, 0.4 + 0.4 * 1.2);
+        near(fused[&4].0, 0.4 + 0.4 * 1.7);
         near(about_tests[&2].0, 0.9 + 0.4 * 1.6);
-        near(about_tests[&4].0, 0.8 + 0.4 * 1.6);
+        near(about_tests[&4].0, 0.8 + 0.4 * 1.7);
     }
 
     #[test]
@@ -1049,15 +1085,27 @@ pub fn tzif() {}
     #[test]
     fn the_first_results_do_not_depend_on_the_limit() {
         let (conn, pid) = db();
-        let mut source = String::new();
-        for i in 0..60 {
-            source.push_str(&format!("fn load_{i}() {{\n    // user profile {i}\n}}\n"));
+        let add = |file: String, source: String| {
+            crate::index::index_file(&conn, pid, &file, &source, "rs").unwrap();
+        };
+        // Four are better by name, four others by body: the one that is good in
+        // both is only seen when enough matches of each are looked at.
+        for i in 0..4 {
+            add(format!("n{i}.rs"), format!("fn profile_{i}() {{}}\n"));
+            let body = "zebra ".repeat(20);
+            add(
+                format!("b{i}.rs"),
+                format!("fn f{i}() {{\n    // {body}\n}}\n"),
+            );
         }
-        crate::index::index_file(&conn, pid, "a.rs", &source, "rs").unwrap();
-        crate::index::index_file(&conn, pid, "b.rs", "fn load_profile() {}\n", "rs").unwrap();
-        let q = "load the user profile";
+        let both = "fn a_much_longer_profile_name() {\n    // a zebra among many other words\n}\n";
+        add("both.rs".into(), both.into());
+        let q = "zebra profile";
         let all = best(&conn, pid, q, 50);
-        assert_eq!(best(&conn, pid, q, 3), all[..3]);
+        assert_eq!(all[0], "a_much_longer_profile_name", "{all:?}");
+        for limit in [1, 2, 5] {
+            assert_eq!(best(&conn, pid, q, limit), all[..limit], "limit {limit}");
+        }
     }
 
     /// The plain mode needs every word in one name, so the same sentence finds

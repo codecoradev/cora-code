@@ -77,12 +77,16 @@ fn test_symbols(content: &str, path: &str, symbols: &[ExtractedDef]) -> Vec<bool
     if crate::index::dead_filters::is_test_path(path) {
         return vec![true; symbols.len()];
     }
-    if !path.ends_with(".rs") {
+    if !path.ends_with(".rs") || !content.contains("test") {
         return vec![false; symbols.len()];
     }
-    let lines: Vec<(u32, &str)> = (1..).zip(content.lines()).collect();
-    let tests = crate::engine::test_context::rust_test_lines(&lines, false);
-    symbols.iter().map(|s| tests.contains(&s.line)).collect()
+    // By the indentation of the enclosing blocks: counting braces loses its way
+    // in the raw strings that tests are full of.
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    symbols
+        .iter()
+        .map(|s| crate::index::dead_filters::rust_context(&lines, s.line).is_test)
+        .collect()
 }
 
 /// First line of the comments and attributes directly above `line`, not before
@@ -201,15 +205,15 @@ mod tests {
 
     #[test]
     fn test_code_is_known_by_its_file_or_its_module() {
-        let source = "fn code() {}\n#[test]\nfn alone() {}\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\nfn after() {}\n";
+        let source = "fn code() {}\n#[test]\nfn alone() {}\n#[cfg(test)]\nmod tests {\n    const T: &str = r#\"{ \"#;\n    fn helper() {}\n}\nfn after() {}\n";
         let marked = |path: &str| -> Vec<String> {
             let defs = crate::index::extract::extract_all(source, "rs", path).symbols;
             let tests = test_symbols(source, path, &defs);
             let marked = defs.into_iter().zip(tests).filter(|d| d.1);
             marked.map(|d| d.0.name).collect()
         };
-        assert_eq!(marked("src/a.rs"), ["alone", "tests", "helper"]);
-        assert_eq!(marked("tests/a.rs").len(), 5);
+        assert_eq!(marked("src/a.rs"), ["alone", "tests", "T", "helper"]);
+        assert_eq!(marked("tests/a.rs").len(), 6);
         let defs = crate::index::extract::extract_all("function f() {}\n", "js", "a.js").symbols;
         assert_eq!(test_symbols("function f() {}\n", "a.js", &defs), [false]);
         assert_eq!(

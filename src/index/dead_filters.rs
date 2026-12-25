@@ -218,7 +218,7 @@ fn attr_marks_test(attr: &str) -> bool {
         || a.starts_with("#[wasm_bindgen_test")
 }
 
-fn rust_context(lines: &[String], line: u32) -> RustContext {
+pub(crate) fn rust_context(lines: &[String], line: u32) -> RustContext {
     let mut ctx = RustContext::default();
     let idx = (line as usize).saturating_sub(1);
     if idx >= lines.len() {
