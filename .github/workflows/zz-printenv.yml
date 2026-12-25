@@ -1,0 +1,253 @@
+name: open-code-review
+
+# A second AI reviewer next to Greptile (issue #44), with the same scope: every pull request and
+# every push. open-code-review (https://github.com/alibaba/open-code-review) keeps its built-in
+# Rust rules and adds ours from .opencodereview/rule.json, with REVIEW.md as background. It
+# comments on the lines it flags and approves when nothing is left to fix (the last step). Its
+# comments and its approval are advice: main still needs a maintainer's approval as code owner
+# (CONTRIBUTING.md).
+#
+# Setup:
+# - Claude, with no API key stored: the job trades its GitHub OIDC token for a short-lived Claude
+#   API token (Workload Identity Federation). A rule in the Claude Console trusts pull_request
+#   runs of this repository, and the repository variables ANTHROPIC_FEDERATION_RULE_ID (fdrl_…)
+#   and ANTHROPIC_ORGANIZATION_ID name it.
+# - GitHub: comments and approvals come from the `discovery-reviewer` GitHub App, installed on
+#   this repository only, with pull requests (write) and contents (write). Its client ID and
+#   private key are the REVIEW_APP_CLIENT_ID variable and the REVIEW_APP_PRIVATE_KEY secret;
+#   generate a new key in the app's settings if one leaks. The workflow token can't approve:
+#   that needs the repository setting that lets Actions approve pull requests, which would let
+#   every workflow approve.
+#   Contents is write only because GitHub lets a token resolve review threads only when it can
+#   push (resolve_outdated below). The `main` ruleset protects main, and the `tags` ruleset
+#   lets only discovery-releaser create, move or delete tags, so this token can't start a
+#   release. It can't edit workflow files either (no workflows permission), and no workflow runs
+#   on a push to a branch other than main.
+#
+# To pause the reviewer without a commit, disable this workflow in the Actions tab
+# (`gh workflow disable open-code-review`).
+#
+# Only branches in this repository are reviewed. On `pull_request`, GitHub gives fork pull
+# requests neither the app's key nor an OIDC token, and this workflow must never switch to
+# `pull_request_target` to get them: maintainers review fork pull requests themselves.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+# A newer push replaces a review still running for the same pull request. checkpoint_range (below)
+# then reviews from the last completed review, so nothing is skipped.
+concurrency:
+  group: open-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: open-code-review
+    # Dependabot and the release bot are skipped, like Greptile's excludeAuthors.
+    if: >-
+      github.repository == 'bridge-demo/cora-code'
+      && github.event.pull_request.user.type != 'Bot'
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Comments and the approval go through the app's token, so the workflow token only reads.
+    permissions:
+      contents: read # the action checks the repository out to read the diff and its context
+      id-token: write # the OIDC token traded for a Claude API token
+    steps:
+      # From the base branch: a change to REVIEW.md or docs/product.md applies to the pull
+      # requests after it merges, so a pull request can't rewrite the rules it's reviewed by.
+      # .opencodereview/rule.json is different: the action checks out the merge commit, so a
+      # pull request's own rule.json applies to its review.
+      - name: Read REVIEW.md and docs/product.md from the base branch
+        id: guide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guide=""
+          for file in REVIEW.md docs/product.md; do
+            if text=$(gh api "repos/$REPO/contents/$file?ref=$BASE_SHA" -H 'Accept: application/vnd.github.raw'); then
+              guide+="${guide:+$'\n\n'}$text"
+            else
+              echo "::warning::$file isn't on the base branch yet; reviewing without it."
+            fi
+          done
+          delimiter="REVIEW_MD_$(openssl rand -hex 16)"
+          { echo "text<<$delimiter"; printf '%s\n' "$guide"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+
+      # Lasts an hour, longer than the job's 30-minute limit. Scoped to this repository.
+      - name: Get a token for the discovery-reviewer app
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-contents: write # to resolve threads; see the top of the file
+
+      # The Claude token lives at most about ten minutes (twice what is left of GitHub's
+      # five-minute OIDC token), and open-code-review reads it once, so this step runs last before
+      # the review. A review that outlasts it fails on a 401: the log shows the lifetime granted.
+      - name: Get a Claude API token
+        id: claude
+        env:
+          RULE_ID: fdrl_xxxx
+          ORG_ID: org_xxxx
+        run: |
+          if [ -z "$RULE_ID" ] || [ -z "$ORG_ID" ]; then
+            echo "::error::Set the repository variables ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_ORGANIZATION_ID."
+            exit 1
+          fi
+          jwt=$(curl -sS --fail-with-body \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value)
+          echo "::add-mask::$jwt"
+          request=$(jq -n --arg jwt "$jwt" --arg rule "$RULE_ID" --arg org "$ORG_ID" '{
+            grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            assertion: $jwt, federation_rule_id: $rule, organization_id: $org }')
+          if ! response=$(curl -sS --fail-with-body https://api.anthropic.com/v1/oauth/token \
+            -H 'content-type: application/json' --data "$request"); then
+            echo "::error::Token exchange refused: $(jq -r '[.error, .error_description] | map(select(.)) | join(": ")' <<<"$response" 2>/dev/null)"
+            # The claims the rule matched against, to fix the rule. Not the signed token itself.
+            python3 -c 'import base64, json, sys
+          payload = sys.stdin.read().split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          keys = ("sub", "repository", "repository_id", "repository_owner_id", "event_name", "aud")
+          print("GitHub token claims:", json.dumps({k: claims.get(k) for k in keys}))' <<<"$jwt"
+            exit 1
+          fi
+          token=$(jq -r .access_token <<<"$response")
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+          echo "Claude API token granted for $(jq -r .expires_in <<<"$response") seconds"
+
+      - name: Review
+        id: review
+        # When Dependabot bumps this SHA, set ocr_version to the same release, and check that the
+        # approval step below still finds the report.
+        uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+        with:
+          # Only the action's GitHub steps (range, posting) use this token. The model's tools only
+          # read the checkout, with no shell, and its process gets the Claude token alone.
+          github_token: ${{ steps.app.outputs.token }}
+          ocr_version: 1.14.9
+          llm_protocol: anthropic
+          llm_use_anthropic: "true" # required by the action; llm_protocol above wins
+          llm_url: https://api.anthropic.com
+          llm_auth_header: authorization # sends Authorization: Bearer <token>
+          llm_auth_token: ${{ steps.claude.outputs.token }}
+          # Sonnet, not Opus: Greptile also reviews every pull request, and Sonnet costs half.
+          llm_model: claude-sonnet-5-5
+          # The action's default body turns thinking off, which Claude Sonnet 5.5 rejects.
+          # - Adaptive thinking at medium effort, set explicitly because Sonnet 5.5 defaults to
+          #   high: open-code-review caps each reply at 16,384 tokens, thinking included.
+          # - drop_block: when a long review outgrows its context, open-code-review summarizes the
+          #   older turns and keeps the recent ones, and the API may refuse thinking replayed after
+          #   that edit. drop_block drops the outdated thinking instead; it needs the beta header.
+          llm_extra_body: '{"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},"output_config":{"effort":"medium"}}'
+          llm_extra_headers: anthropic-beta=thinking-binding-controls-2026-08-01
+          background: ${{ steps.guide.outputs.text }}
+          # Hard cap on tokens per run; their benchmark averages about 350K per review.
+          max_tokens_budget: "600000"
+          # On a new push, review only the commits since the last completed review.
+          checkpoint_range: "true"
+          sticky_summary: "true"
+          # Don't repeat a comment already posted on the same lines.
+          incremental: "true"
+          # Resolve the app's own threads once GitHub marks them outdated (their lines changed),
+          # unless someone replied or this run flags the same lines again. A thread on unchanged
+          # lines stays open until a person resolves it.
+          resolve_outdated: "true"
+
+      # alibaba/open-code-review#2075: when git can't find the merge base, the action reviews
+      # HEAD..HEAD and posts a green summary without reviewing anything. The action exports
+      # MERGE_BASE and HEAD_SHA to the job environment; fail the job when they match, so an empty
+      # review shows up red. If a future version stops exporting them, this fails too: check the
+      # action before relaxing it.
+      - name: Check that the pull request was reviewed
+        run: |
+          if [ -z "${MERGE_BASE:-}" ] || [ -z "${HEAD_SHA:-}" ] || [ "$MERGE_BASE" = "$HEAD_SHA" ]; then
+            echo "::error::open-code-review found no merge base for this pull request, so it reviewed nothing (alibaba/open-code-review#2075)."
+            exit 1
+          fi
+          echo "Reviewed ${MERGE_BASE}..${HEAD_SHA}"
+
+      # Approve, like Greptile, when nothing above low severity is left to fix:
+      # - this run covered every file it chose: the action records the head as its new checkpoint
+      #   only then;
+      # - this run found nothing above low, a finding without a severity included;
+      # - no earlier comment of the app above low is still open. checkpoint_range reviews only the
+      #   new commits, so an earlier finding counts until its thread is resolved or its lines change
+      #   (GitHub marks the thread outdated, and the new lines were reviewed in this run).
+      # Otherwise the comments speak for themselves. No "changes requested": that would block the
+      # pull request until the app dismissed it. main dismisses approvals on every push, so each
+      # push gets a new decision.
+      # Resolving a thread starts no workflow, so after resolving the last one without a push,
+      # re-run this check (CONTRIBUTING.md). The action then reviews nothing new: it does that only
+      # when its last finished review covered this commit with the same settings. This step
+      # checks the threads again. A finding of that review that GitHub couldn't place on a line,
+      # and that only the summary comment lists, isn't checked again.
+      - name: Approve when nothing is left to fix
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP: ${{ steps.app.outputs.app-slug }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          RANGE_REASON: ${{ steps.review.outputs.range_reason }}
+          COVERED: ${{ steps.review.outputs.checkpoint_after }}
+        run: |
+          # HEAD_SHA is the pull request's head, exported by the action; the step above fails the
+          # job when it's missing.
+          if [ "$RANGE_REASON" = "same_head_noop" ]; then
+            echo "Re-run at $HEAD_SHA, which the last review covered: checking its threads again."
+            found=0
+          elif [ "$COVERED" != "$HEAD_SHA" ]; then
+            echo "Not approving: the review didn't finish every file at $HEAD_SHA (see the summary comment)."
+            exit 0
+          else
+            # The action's report. Its path isn't an output of the action, so a new version can
+            # move it: this fails then, instead of approving without reading it.
+            shopt -s nullglob
+            reports=("$RUNNER_TEMP"/ocr-review.*/ocr-result.json)
+            if [ "${#reports[@]}" -ne 1 ]; then
+              echo "::error::Expected one ocr-result.json under RUNNER_TEMP, found ${#reports[@]}."
+              exit 1
+            fi
+            found=$(jq '[.comments[]? | select((.severity // "" | ascii_downcase) != "low")] | length' "${reports[0]}")
+          fi
+          # GraphQL names a bot without "[bot]". A comment's first line is a badge such as
+          # img.shields.io/badge/bug-low-green; anything without a low badge counts.
+          # shellcheck disable=SC2016 # $owner and the rest are GraphQL variables
+          open=$(gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $pr) {
+                  reviewThreads(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { isResolved isOutdated comments(first: 1) { nodes { author { login } body } } }
+                  }
+                }
+              }
+            }' --jq '.data.repository.pullRequest.reviewThreads.nodes[]
+              | select((.isResolved or .isOutdated) | not) | .comments.nodes[0]
+              | {login: .author.login, body}' \
+            | jq -s --arg app "$APP" '[.[] | select(.login == $app or .login == "\($app)[bot]")
+              | select(.body | test("img\\.shields\\.io/badge/([a-z]+-)?low-green\\)") | not)] | length')
+          if [ "$found" -gt 0 ] || [ "$open" -gt 0 ]; then
+            echo "Not approving: this run found $found finding(s) above low severity, and $open open thread(s) of the app are above low."
+            exit 0
+          fi
+          approved=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate \
+            | jq -s --arg app "${APP}[bot]" --arg head "$HEAD_SHA" \
+              '[add[] | select(.user.login == $app and .state == "APPROVED" and .commit_id == $head)] | length')
+          if [ "$approved" -gt 0 ]; then
+            echo "Already approved $HEAD_SHA."
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls/$PR/reviews" -f event=APPROVE -f commit_id="$HEAD_SHA" \
+            -f body="open-code-review found nothing above low severity left to fix. A maintainer still reviews before merge." \
+            --jq '"Approved \(.commit_id): \(.html_url)"'
