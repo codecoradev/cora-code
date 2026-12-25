@@ -469,6 +469,7 @@ pub fn index_project_filtered(
                         rusqlite::params![project_id],
                     )?;
                 }
+                brain::mark_outdated(&tx, project_id)?;
                 tx.execute(
                     "UPDATE projects SET index_config_hash = ?1 WHERE id = ?2",
                     rusqlite::params![new_hash, project_id],

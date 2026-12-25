@@ -379,3 +379,30 @@ fn a_vector_file_that_does_not_fit_is_built_again() {
     let updated = std::fs::read(file()).unwrap();
     assert_eq!(updated, built_from_nothing(&other), "after a restore");
 }
+
+/// Ignoring every file removes the vectors with the symbols.
+#[test]
+fn a_project_without_symbols_has_no_vector_file() {
+    let (_g, proj, home) = sandbox();
+    let model = fixture_model();
+    let config = std::fs::read_to_string(proj.join(".cora.yaml")).unwrap_or_default();
+    let index = || {
+        cora(&proj, &home)
+            .arg("index")
+            .env("CORA_EMBED_MODEL_DIR", &model)
+            .assert()
+            .success();
+    };
+    index();
+    assert_eq!(vector_files(&home).len(), 1);
+    std::fs::write(
+        proj.join(".cora.yaml"),
+        format!("{config}\nignore:\n  files: [\"**\"]\n"),
+    )
+    .unwrap();
+    index();
+    assert!(vector_files(&home).is_empty());
+    std::fs::write(proj.join(".cora.yaml"), config).unwrap();
+    index();
+    assert_eq!(vector_files(&home).len(), 1);
+}

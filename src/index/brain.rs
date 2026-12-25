@@ -471,7 +471,14 @@ pub fn project_needs_embedding(conn: &Connection, project_id: i64) -> bool {
         .unwrap_or_default();
     match std::fs::read(project_vector_path(project_id)) {
         Ok(bytes) => stamp != Some(vectors_stamp(&bytes)),
-        Err(_) => true,
+        // Without symbols there is nothing to embed.
+        Err(_) => conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM symbols WHERE project_id = ?1)",
+                rusqlite::params![project_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(true),
     }
 }
 
