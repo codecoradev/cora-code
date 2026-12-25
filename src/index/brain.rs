@@ -24,6 +24,21 @@ const RRF_K: f32 = 10.0;
 /// more weight ranks questions a little better and plain symbol names worse.
 const TEXT_WEIGHT: f32 = 2.0;
 
+/// What is left of the score of test code. The name of a test is a sentence about
+/// behaviour, so it often fits a question better than the code it tests (#890).
+const TEST_FACTOR: f32 = 0.5;
+
+/// Share of the scores of the next best matches in the same file that is added
+/// to a match: several matches in one file support each other (#890).
+const FILE_SUPPORT: f32 = 0.4;
+
+/// How many other matches of a file count for [`FILE_SUPPORT`].
+const FILE_MATCHES: usize = 3;
+
+/// Matches taken from each signal for a question, whatever the caller's limit:
+/// the first results must not depend on how many are asked for.
+const QUESTION_FETCH: usize = 100;
+
 /// A brain search result with provenance information.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BrainResult {
@@ -312,15 +327,19 @@ pub fn brain_search_report(
     kind: QueryKind,
 ) -> Result<BrainReport> {
     let limit = limit.min(50);
-    let fetch_limit = limit * 2;
     let natural = kind != QueryKind::Name;
+    // One word is a name to look up, and must be found as it is.
+    let question = kind == QueryKind::Question && query.split_whitespace().nth(1).is_some();
+    let fetch_limit = if question { QUESTION_FETCH } else { limit * 2 };
 
     let terms = if natural {
         question_terms(query)
     } else {
         Vec::new()
     };
-    let fts_hits = if natural {
+    let fts_hits = if question {
+        fts5_question_search(conn, project_id, &terms, fetch_limit)
+    } else if natural {
         fts5_terms_search(conn, project_id, query, &terms, fetch_limit)
     } else {
         fts5_search(conn, project_id, query, fetch_limit)
@@ -361,6 +380,11 @@ pub fn brain_search_report(
         }
     }
 
+    if question {
+        let about_tests = terms.iter().any(|t| t.starts_with("test"));
+        weigh_by_file(conn, &mut fused, about_tests);
+    }
+
     let mut ranked: Vec<_> = fused.into_iter().collect();
     ranked.sort_by(|a, b| {
         b.1.0
@@ -391,11 +415,15 @@ pub fn brain_search_report(
 
 /// FTS5 keyword search → (symbol_id, rank_score) pairs.
 fn fts5_search(conn: &Connection, project_id: i64, query: &str, limit: usize) -> Vec<(i64, f64)> {
-    let sq = SymbolQuery::text(query);
-    match crate::index::search(conn, project_id, &sq) {
+    let mut hits = fts5_matches(conn, project_id, &SymbolQuery::text(query));
+    hits.truncate(limit);
+    hits
+}
+
+fn fts5_matches(conn: &Connection, project_id: i64, query: &SymbolQuery) -> Vec<(i64, f64)> {
+    match crate::index::search(conn, project_id, query) {
         Ok(results) => results
             .into_iter()
-            .take(limit)
             .map(|r| (r.symbol.id, r.score))
             .collect(),
         Err(e) => {
@@ -405,7 +433,78 @@ fn fts5_search(conn: &Connection, project_id: i64, query: &str, limit: usize) ->
     }
 }
 
-/// FTS5 search for a question: the whole query first (all words in one name),
+/// Adjust the scores for a question: test code counts less, unless the question
+/// is about tests, and matches in one file support each other.
+fn weigh_by_file(
+    conn: &Connection,
+    fused: &mut HashMap<i64, (f32, Vec<String>)>,
+    about_tests: bool,
+) {
+    let Ok(mut stmt) = conn.prepare("SELECT file, is_test FROM symbols WHERE id = ?1") else {
+        return;
+    };
+    let mut files: HashMap<String, Vec<(i64, f32)>> = HashMap::new();
+    for (id, (score, _)) in fused.iter() {
+        let row = stmt.query_row([id], |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)));
+        let Ok((file, is_test)) = row else { continue };
+        let factor = if is_test && !about_tests {
+            TEST_FACTOR
+        } else {
+            1.0
+        };
+        files.entry(file).or_default().push((*id, score * factor));
+    }
+    for matches in files.values_mut() {
+        matches.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let others: f32 = matches.iter().skip(1).take(FILE_MATCHES).map(|m| m.1).sum();
+        for (id, score) in matches {
+            if let Some(entry) = fused.get_mut(id) {
+                entry.0 = *score + FILE_SUPPORT * others;
+            }
+        }
+    }
+}
+
+/// FTS5 search for the words of a question. A symbol is ranked by the words it
+/// matches, a rare word counting more than one that is in many names, then by
+/// its best rank for any of them.
+fn fts5_question_search(
+    conn: &Connection,
+    project_id: i64,
+    terms: &[String],
+    limit: usize,
+) -> Vec<(i64, f64)> {
+    let count = "SELECT COUNT(*) FROM symbols WHERE project_id = ?1";
+    let symbols: i64 = conn
+        .query_row(count, [project_id], |r| r.get(0))
+        .unwrap_or(0);
+    // id -> (weight of the words matched, best position, best score)
+    let mut found: HashMap<i64, (f64, usize, f64)> = HashMap::new();
+    for term in terms {
+        // All of them: their number says how rare the word is.
+        let query = SymbolQuery {
+            limit: usize::MAX,
+            ..SymbolQuery::text(term)
+        };
+        let hits = fts5_matches(conn, project_id, &query);
+        let rarity = (symbols as f64 / (hits.len() as f64 + 1.0)).ln().max(0.1);
+        for (pos, (id, score)) in hits.into_iter().enumerate() {
+            let e = found.entry(id).or_insert((0.0, pos, score));
+            e.0 += rarity;
+            if pos < e.1 {
+                (e.1, e.2) = (pos, score);
+            }
+        }
+    }
+    let mut ranked: Vec<_> = found.into_iter().collect();
+    ranked.sort_by(|(a_id, a), (b_id, b)| {
+        b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a_id.cmp(b_id))
+    });
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(id, m)| (id, m.2)).collect()
+}
+
+/// FTS5 search for a signature: the whole query first (all words in one name),
 /// then each content word on its own. A symbol is ranked by how many of the
 /// words it matches, then by its best rank for any of them.
 fn fts5_terms_search(
@@ -860,6 +959,105 @@ pub fn tzif() {}
             .query_row("SELECT COUNT(*) FROM symbol_text", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    fn best(conn: &Connection, pid: i64, q: &str, limit: usize) -> Vec<String> {
+        let report = brain_search_report(conn, pid, q, limit, QueryKind::Question).unwrap();
+        // Without the matches that only a vector file of the developer adds.
+        let by_words = |r: &BrainResult| r.signals.iter().any(|s| s == "fts" || s == "text");
+        let hits = report.results.into_iter().filter(by_words);
+        hits.map(|r| r.name).collect()
+    }
+
+    /// #890: the name of a test says what happens, like the question does.
+    #[test]
+    fn a_question_ranks_the_code_before_its_test() {
+        let (conn, pid) = db();
+        let code = "fn retry() {\n    // The server is overloaded.\n}\n";
+        let test = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn an_overloaded_server_is_asked_again() {}\n}\n";
+        crate::index::index_file(&conn, pid, "src/net.rs", &format!("{code}{test}"), "rs").unwrap();
+        crate::index::index_file(
+            &conn,
+            pid,
+            "tests/net.rs",
+            "fn overloaded_server_in_a_test_file() {}\n",
+            "rs",
+        )
+        .unwrap();
+        let got = best(&conn, pid, "what if the server is overloaded", 5);
+        assert_eq!(got[0], "retry", "{got:?}");
+        // A question about tests and the name of a test still find the test.
+        let got = best(&conn, pid, "test for an overloaded server", 5);
+        assert_ne!(got[0], "retry", "{got:?}");
+        let name = "an_overloaded_server_is_asked_again";
+        assert_eq!(best(&conn, pid, name, 5)[0], name);
+    }
+
+    #[test]
+    fn matches_in_one_file_support_each_other() {
+        let mut fused: HashMap<i64, (f32, Vec<String>)> = HashMap::new();
+        let (conn, pid) = db();
+        for (id, file, is_test, score) in [
+            (1, "one.rs", false, 1.0),
+            (2, "many.rs", false, 0.9),
+            (3, "many.rs", false, 0.5),
+            (4, "many.rs", true, 0.8),
+            (5, "many.rs", false, 0.3),
+            (6, "many.rs", false, 0.2),
+        ] {
+            conn.execute(
+                "INSERT INTO symbols (id, name, kind, file, line, project_id, is_test)
+                 VALUES (?1, 'f', 'function', ?2, 1, ?3, ?4)",
+                rusqlite::params![id, file, pid, is_test],
+            )
+            .unwrap();
+            fused.insert(id, (score, vec![]));
+        }
+        let mut about_tests = fused.clone();
+        weigh_by_file(&conn, &mut fused, false);
+        weigh_by_file(&conn, &mut about_tests, true);
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-5, "{got} != {want}");
+        near(fused[&1].0, 1.0);
+        // The next three: 0.5, the test at half of 0.8, and 0.3.
+        near(fused[&2].0, 0.9 + 0.4 * 1.2);
+        near(fused[&4].0, 0.4 + 0.4 * 1.2);
+        near(about_tests[&2].0, 0.9 + 0.4 * 1.6);
+        near(about_tests[&4].0, 0.8 + 0.4 * 1.6);
+    }
+
+    #[test]
+    fn a_rare_word_counts_more_than_common_ones() {
+        let (conn, pid) = db();
+        let mut source = String::from("fn quota() {}\nfn read_file() {}\n");
+        for i in 0..40 {
+            source.push_str(&format!("fn read_{i}() {{}}\nfn file_{i}() {{}}\n"));
+        }
+        crate::index::index_file(&conn, pid, "a.rs", &source, "rs").unwrap();
+        let terms = ["read", "file", "quota"].map(String::from);
+        let id = |name: &str| -> i64 {
+            conn.query_row("SELECT id FROM symbols WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let got = fts5_question_search(&conn, pid, &terms, 3);
+        assert_eq!(got[0].0, id("quota"));
+        assert_eq!(got[1].0, id("read_file"), "two words before one");
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn the_first_results_do_not_depend_on_the_limit() {
+        let (conn, pid) = db();
+        let mut source = String::new();
+        for i in 0..60 {
+            source.push_str(&format!("fn load_{i}() {{\n    // user profile {i}\n}}\n"));
+        }
+        crate::index::index_file(&conn, pid, "a.rs", &source, "rs").unwrap();
+        crate::index::index_file(&conn, pid, "b.rs", "fn load_profile() {}\n", "rs").unwrap();
+        let q = "load the user profile";
+        let all = best(&conn, pid, q, 50);
+        assert_eq!(best(&conn, pid, q, 3), all[..3]);
     }
 
     /// The plain mode needs every word in one name, so the same sentence finds

@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 /// Current schema version.
 #[cfg(test)]
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// Serialises index opening (PRAGMAs + migrations) within a process: several
 /// connections to the same database file (parallel tests, concurrent sessions)
@@ -83,6 +83,10 @@ pub(crate) fn run_migrations_locked(conn: &Connection) -> anyhow::Result<()> {
         migrate_v12(conn)?;
     }
 
+    if current < 13 {
+        migrate_v13(conn)?;
+    }
+
     Ok(())
 }
 
@@ -151,6 +155,18 @@ fn migrate_v12(conn: &Connection) -> anyhow::Result<()> {
     // Which vector file belongs to the ids in this database (`index::brain`).
     tx.execute_batch("ALTER TABLE projects ADD COLUMN vectors_stamp TEXT;")?;
     tx.execute("INSERT INTO schema_version (version) VALUES (12)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration v13: which symbols are test code (#890).
+///
+/// `cora brain` ranks them lower for a question. The next index run fills the
+/// column, because the extractor version changed with it.
+fn migrate_v13(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE symbols ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;")?;
+    tx.execute("INSERT INTO schema_version (version) VALUES (13)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -654,7 +670,8 @@ mod tests {
         let conn = mem_conn();
         let pid = get_or_create_project(&conn, "/tmp/fts").unwrap();
         conn.execute_batch(
-            "DELETE FROM schema_version WHERE version = 12;
+            "DELETE FROM schema_version WHERE version >= 12;
+             ALTER TABLE symbols DROP COLUMN is_test;
              ALTER TABLE projects DROP COLUMN vectors_stamp;
              DROP TRIGGER symbols_fts_insert;",
         )
@@ -971,7 +988,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
     }
 
     #[test]

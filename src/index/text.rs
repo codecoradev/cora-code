@@ -23,7 +23,7 @@ const MAX_QUERY_TERMS: usize = 24;
 /// file also gets what stands before it, such as the module comment. Of several
 /// symbols on one line only the first gets text: in minified code each would
 /// store the whole line again.
-pub(crate) fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<String> {
+fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<String> {
     let lines: Vec<&str> = content.lines().collect();
     let line_of = |def: &ExtractedDef| (def.line as usize).saturating_sub(1).min(lines.len());
     let own: BTreeSet<usize> = symbols.iter().map(line_of).collect();
@@ -49,6 +49,40 @@ pub(crate) fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<Strin
         .iter()
         .map(|def| texts.remove(&line_of(def)).unwrap_or_default())
         .collect()
+}
+
+/// What the index stores about a symbol besides its definition.
+pub(crate) struct SymbolSource {
+    /// Searchable text, see [`symbol_texts`].
+    pub text: String,
+    pub is_test: bool,
+}
+
+/// The [`SymbolSource`] of each symbol, in the order of `symbols`.
+pub(crate) fn symbol_sources(
+    content: &str,
+    path: &str,
+    symbols: &[ExtractedDef],
+) -> Vec<SymbolSource> {
+    symbol_texts(content, symbols)
+        .into_iter()
+        .zip(test_symbols(content, path, symbols))
+        .map(|(text, is_test)| SymbolSource { text, is_test })
+        .collect()
+}
+
+/// Whether each symbol is test code: in a test file, or in a test module or
+/// function of a Rust file.
+fn test_symbols(content: &str, path: &str, symbols: &[ExtractedDef]) -> Vec<bool> {
+    if crate::index::dead_filters::is_test_path(path) {
+        return vec![true; symbols.len()];
+    }
+    if !path.ends_with(".rs") {
+        return vec![false; symbols.len()];
+    }
+    let lines: Vec<(u32, &str)> = (1..).zip(content.lines()).collect();
+    let tests = crate::engine::test_context::rust_test_lines(&lines, false);
+    symbols.iter().map(|s| tests.contains(&s.line)).collect()
 }
 
 /// First line of the comments and attributes directly above `line`, not before
@@ -163,6 +197,25 @@ mod tests {
         let defs = crate::index::extract::extract_all(content, "rs", "a.rs").symbols;
         let texts = symbol_texts(content, &defs);
         defs.into_iter().map(|d| d.name).zip(texts).collect()
+    }
+
+    #[test]
+    fn test_code_is_known_by_its_file_or_its_module() {
+        let source = "fn code() {}\n#[test]\nfn alone() {}\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\nfn after() {}\n";
+        let marked = |path: &str| -> Vec<String> {
+            let defs = crate::index::extract::extract_all(source, "rs", path).symbols;
+            let tests = test_symbols(source, path, &defs);
+            let marked = defs.into_iter().zip(tests).filter(|d| d.1);
+            marked.map(|d| d.0.name).collect()
+        };
+        assert_eq!(marked("src/a.rs"), ["alone", "tests", "helper"]);
+        assert_eq!(marked("tests/a.rs").len(), 5);
+        let defs = crate::index::extract::extract_all("function f() {}\n", "js", "a.js").symbols;
+        assert_eq!(test_symbols("function f() {}\n", "a.js", &defs), [false]);
+        assert_eq!(
+            test_symbols("function f() {}\n", "a.test.js", &defs),
+            [true]
+        );
     }
 
     #[test]

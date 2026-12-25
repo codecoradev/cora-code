@@ -127,6 +127,12 @@ Combines four search signals into ranked results via **Reciprocal Rank Fusion (R
 | Vector KNN | vecq scan of the project's own vector file (cosine) | Semantically similar code |
 | Graph BFS | Call graph traversal | Related symbols (callers/callees) |
 
+For a question (more than one word) the order also takes into account that:
+
+- **Test code counts half**, unless the question has a word like `test`. The name of a test describes behaviour, so it would often come before the code it tests.
+- **Matches in one file support each other.** A match gets part of the scores of the next three in its file.
+- **A rare word counts more** than one that is in many names.
+
 ```bash
 cora brain "error handling"              # Top 20 results
 cora brain "TokenEmbedding" --json       # JSON output
