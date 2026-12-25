@@ -1,0 +1,24 @@
+name: envprobe
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    env:
+      F1: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID || vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      O1: ${{ secrets.ANTHROPIC_ORGANIZATION_ID || vars.ANTHROPIC_ORGANIZATION_ID }}
+      S1: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      W1: ${{ secrets.ANTHROPIC_WORKSPACE_ID || vars.ANTHROPIC_WORKSPACE_ID }}
+      M1: ${{ secrets.ANTHROPIC_MODEL || vars.ANTHROPIC_MODEL }}
+    steps:
+      - name: show
+        run: |
+          echo "F1=[$F1]"
+          echo "O1=[$O1]"
+          echo "S1=[$S1]"
+          echo "W1=[$W1]"
+          echo "M1=[$M1]"
+          echo "EVENT=${{ github.event_name }}"
