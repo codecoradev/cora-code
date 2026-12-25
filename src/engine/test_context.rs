@@ -135,7 +135,7 @@ fn brace_delta(line: &str, in_block: &mut bool) -> i32 {
 /// indentation safety net: content of a multi-line string at column 0 (a TOML
 /// or JSON fixture) is not an item and must not abandon a test region, but
 /// code that follows the real end of the region is always an item.
-pub(crate) fn looks_like_item_start(trimmed: &str) -> bool {
+fn looks_like_item_start(trimmed: &str) -> bool {
     use std::sync::LazyLock;
     static ITEM_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(

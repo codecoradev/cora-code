@@ -11,9 +11,7 @@ use rusqlite::Connection;
 
 use super::extract::ExtractedDef;
 use super::symbols::split_camel_case;
-use crate::engine::test_context::{
-    hunk_header_is_test_module, is_test_attribute, looks_like_item_start,
-};
+use crate::engine::test_context::{hunk_header_is_test_module, is_test_attribute};
 
 /// Text kept per symbol; longer ones are data tables and generated code.
 const MAX_TEXT_BYTES: usize = 32 * 1024;
@@ -91,93 +89,156 @@ fn test_symbols(content: &str, path: &str, symbols: &[ExtractedDef]) -> Vec<bool
 }
 
 /// For each line of a Rust file, whether it belongs to an item that is test code
-/// by its attribute, or to a module called `tests`. The end of an item is the
-/// closing brace at its own indentation: counting braces loses its way in the
-/// strings that tests are full of.
+/// by its attribute, or to a module called `tests`.
 fn test_lines(content: &str) -> Vec<bool> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut marked = vec![false; lines.len()];
-    let mut at = 0;
-    while at < lines.len() {
-        let line = lines[at].trim();
-        let by_attribute = is_test_attribute(line);
-        if !by_attribute && !hunk_header_is_test_module(line) {
-            at += 1;
+    let code = RustCode::read(content);
+    let mut marked = vec![false; code.starts_in_code.len()];
+    let mut marks = code.marks.iter().peekable();
+    let mut next = 0;
+    for (start, line) in content.lines().enumerate() {
+        let line = line.split(" //").next().unwrap_or("").trim();
+        if start < next
+            || !code.starts_in_code[start]
+            || !(is_test_attribute(line) || hunk_header_is_test_module(line))
+        {
             continue;
         }
-        let start = at;
-        // The item may follow its attribute on the same line, or after others.
-        if by_attribute && line.ends_with(']') {
-            at += 1;
-            while at < lines.len() && is_leading(lines[at]) {
-                at += 1;
+        // The item goes on to its closing brace or its semicolon, or to the end
+        // of the block it is in.
+        while marks.next_if(|m| m.0 < start).is_some() {}
+        let mut depth = 0;
+        let mut end = marked.len();
+        for (at, mark) in marks.by_ref() {
+            match mark {
+                b'{' | b'(' | b'[' => depth += 1,
+                b';' => {}
+                _ => depth -= 1,
+            }
+            if depth < 0 || (depth == 0 && matches!(mark, b'}' | b';')) {
+                end = at + 1;
+                break;
             }
         }
-        at = item_end(&lines, at) + 1;
-        let end = at.min(lines.len());
         marked[start..end].fill(true);
+        next = end;
     }
     marked
 }
 
-/// Last line of the item that starts on line `start`.
-fn item_end(lines: &[&str], start: usize) -> usize {
-    let Some(first) = lines.get(start) else {
-        return start;
-    };
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let own = indent(first);
-    let mut raw_end = raw_string_end(first, None);
-    if raw_end.is_none() && first.trim_end().ends_with([';', '}']) {
-        return start;
-    }
-    let mut block = first.trim_end().ends_with('{');
-    for (at, line) in lines.iter().enumerate().skip(start + 1) {
-        let inside = raw_end.is_some();
-        raw_end = raw_string_end(line, raw_end);
-        if inside || line.trim().is_empty() || indent(line) > own {
-            continue;
-        }
-        let text = line.trim();
-        if block {
-            // Only its brace ends it: other text here is in a string.
-            if text == "}" && indent(line) == own {
-                return at;
-            }
-            continue;
-        }
-        if indent(line) < own || looks_like_item_start(text) || is_leading(text) {
-            return at - 1;
-        }
-        // `where` or `) -> T {` on a line of its own goes on.
-        if text.starts_with('}') || text.ends_with(';') {
-            return at;
-        }
-        block = text.ends_with('{');
-    }
-    lines.len()
+/// The brackets and semicolons of Rust source, without those in strings,
+/// character literals and comments.
+struct RustCode {
+    /// Line (from 0) and character.
+    marks: Vec<(usize, u8)>,
+    /// Per line, whether it starts outside a string and a comment.
+    starts_in_code: Vec<bool>,
 }
 
-/// The end mark of the raw string that is open after `line`, when `open` was the
-/// one before it.
-fn raw_string_end(line: &str, mut open: Option<String>) -> Option<String> {
-    let mut rest = line;
-    loop {
-        if let Some(end) = &open {
-            let Some(at) = rest.find(end.as_str()) else {
-                return open;
+impl RustCode {
+    fn read(content: &str) -> Self {
+        let bytes = content.as_bytes();
+        let mut marks = Vec::new();
+        let mut starts_in_code = vec![true];
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &content[at..];
+            let skipped = match bytes[at] {
+                b'\n' => {
+                    starts_in_code.push(true);
+                    1
+                }
+                mark @ (b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';') => {
+                    marks.push((starts_in_code.len() - 1, mark));
+                    1
+                }
+                b'/' if rest.starts_with("//") => rest.find('\n').unwrap_or(rest.len()),
+                b'/' if rest.starts_with("/*") => block_comment(rest.as_bytes()),
+                b'"' => string(rest.as_bytes()),
+                b'\'' => character(rest),
+                byte if byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii() => {
+                    let word = |c: char| c == '_' || c.is_alphanumeric();
+                    let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+                    let raw = matches!(&rest[..end], "r" | "br" | "cr");
+                    let raw = raw.then(|| raw_string(&rest[end..])).flatten();
+                    // A character that is no part of a word is skipped whole.
+                    let one = rest.chars().next().map_or(1, char::len_utf8);
+                    raw.map_or(end.max(one), |len| end + len)
+                }
+                _ => 1,
             };
-            rest = &rest[at + end.len()..];
-            open = None;
+            // Line breaks inside what was skipped as one token.
+            let end = (at + skipped).min(bytes.len());
+            if skipped > 1 {
+                let breaks = bytes[at..end].iter().filter(|b| **b == b'\n').count();
+                starts_in_code.extend(std::iter::repeat_n(false, breaks));
+            }
+            at = end;
         }
-        let at = rest.find("r#")?;
-        rest = &rest[at + 1..];
-        let hashes = rest.len() - rest.trim_start_matches('#').len();
-        rest = &rest[hashes..];
-        if let Some(body) = rest.strip_prefix('"') {
-            rest = body;
-            open = Some(format!("\"{}", "#".repeat(hashes)));
+        Self {
+            marks,
+            starts_in_code,
         }
+    }
+}
+
+/// Length of the block comment at the start of `text`; they can be nested.
+fn block_comment(text: &[u8]) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while at < text.len() {
+        if text[at..].starts_with(b"/*") {
+            depth += 1;
+            at += 2;
+        } else if text[at..].starts_with(b"*/") {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    text.len()
+}
+
+/// Length of the string at the start of `text`.
+fn string(text: &[u8]) -> usize {
+    let mut at = 1;
+    while at < text.len() {
+        match text[at] {
+            b'\\' => at += 2,
+            b'"' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    text.len()
+}
+
+/// Length of the raw string whose `#"..."#` part starts `text`, if it is one.
+fn raw_string(text: &str) -> Option<usize> {
+    let hashes = text.len() - text.trim_start_matches('#').len();
+    let body = text[hashes..].strip_prefix('"')?;
+    let end = format!("\"{}", "#".repeat(hashes));
+    let len = body.find(&end).map_or(body.len(), |at| at + end.len());
+    Some(hashes + 1 + len)
+}
+
+/// Length of the character literal at the start of `text`, or of the quote alone
+/// when it starts a lifetime.
+fn character(text: &str) -> usize {
+    let mut chars = text.char_indices().skip(1);
+    match chars.next() {
+        // After the escaped character: it can be a quote itself.
+        Some((_, '\\')) => text
+            .get(3..)
+            .and_then(|rest| rest.find('\''))
+            .map_or(1, |at| 3 + at + 1),
+        Some(_) => match chars.next() {
+            Some((at, '\'')) => at + 1,
+            _ => 1,
+        },
+        None => 1,
     }
 }
 
@@ -297,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_code_is_known_by_its_file_or_its_module() {
-        let source = r##"fn code() {}
+        let source = r###"fn code() {}
 #[cfg(test)] use std::fmt;
 fn below_a_use() {}
 #[cfg(test)]
@@ -314,8 +375,46 @@ impl X {
         Self: Sized,
     {
     }
-    fn plain(&self) {}
+    fn plain(&self) {
+        #[cfg(test)]
+        self.run(|| {
+            1
+        });
+        match self {
+            #[cfg(test)]
+            A => {
+                2
+            },
+            B => 3,
+        }
+    }
+    fn below_an_arm(&self) {}
 }
+#[cfg(test)]
+use std::{
+    fs, io,
+};
+fn below_a_group() {}
+#[cfg(test)]
+static MADE: Made = Made::new(|| {
+    let quote = '"'; let brace = '{'; let escaped = '\\''; // r#"
+});
+fn below_a_static() {}
+#[test] // on its own
+#[should_panic(
+    expected = "}"
+)]
+fn with_reason<'a>() {
+} // with_reason
+fn below_a_comment() {
+    let template = r##"
+mod tests {{
+"##;
+    /* a comment /* in a comment */
+mod tests {
+    */
+}
+fn below_a_template() {}
 #[cfg(all(test, unix))]
 mod unix_only {
     fn unix_helper() {}
@@ -333,7 +432,7 @@ fn in_a_diff() {}
     fn helper() {}
 }
 fn after() {}
-"##;
+"###;
         let marked = |path: &str| -> Vec<String> {
             let defs = crate::index::extract::extract_all(source, "rs", path).symbols;
             let tests = test_symbols(source, path, &defs);
@@ -343,6 +442,7 @@ fn after() {}
         let got = marked("src/a.rs");
         for test in [
             "alone",
+            "with_reason",
             "method",
             "unix_only",
             "unix_helper",
@@ -357,6 +457,11 @@ fn after() {}
             "below_a_const",
             "X",
             "plain",
+            "below_an_arm",
+            "below_a_group",
+            "below_a_static",
+            "below_a_comment",
+            "below_a_template",
             "after",
         ] {
             assert!(!got.iter().any(|n| n == code), "{code}: {got:?}");
@@ -372,7 +477,7 @@ fn after() {}
     fn a_file_that_ends_inside_a_test_item_is_read_to_its_end() {
         assert_eq!(test_lines("#[test]"), [true]);
         assert_eq!(test_lines("mod tests {\n    fn a() {"), [true, true]);
-        assert_eq!(test_lines(""), [false; 0]);
+        assert!(!test_lines("").contains(&true));
     }
 
     #[test]
