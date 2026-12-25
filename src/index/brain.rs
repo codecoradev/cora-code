@@ -28,6 +28,9 @@ const TEXT_WEIGHT: f32 = 2.0;
 /// behaviour, so it often fits a question better than the code it tests (#890).
 const TEST_FACTOR: f32 = 0.5;
 
+/// Fewest words that can describe one test. One or two are in many names.
+const NAMING_TERMS: usize = 3;
+
 /// Share of the scores of the next best matches in the same file that is added
 /// to a match: several matches in one file support each other (#890).
 const FILE_SUPPORT: f32 = 0.4;
@@ -444,7 +447,8 @@ fn is_about_tests(query: &str) -> bool {
 
 /// Adjust the scores for a question: test code counts less, and matches in one
 /// file support each other. A test counts in full when the question is about
-/// tests or when its name has all the words, so it can be found by its name.
+/// tests or when its name has all of at least [`NAMING_TERMS`] words, so it can be
+/// found by its name.
 fn weigh_by_file(
     conn: &Connection,
     fused: &mut HashMap<i64, (f32, Vec<String>)>,
@@ -464,7 +468,7 @@ fn weigh_by_file(
         };
         let named = || {
             let name = name.to_lowercase();
-            terms.iter().all(|t| name.contains(t.as_str()))
+            terms.len() >= NAMING_TERMS && terms.iter().all(|t| name.contains(t.as_str()))
         };
         let factor = if is_test && !about_tests && !named() {
             TEST_FACTOR
@@ -1006,6 +1010,8 @@ pub fn tzif() {}
         .unwrap();
         let got = best(&conn, pid, "what if the server is overloaded", 5);
         assert_eq!(got[0], "retry", "{got:?}");
+        let got = best(&conn, pid, "is it overloaded", 5);
+        assert_eq!(got[0], "retry", "one word does not name a test: {got:?}");
         // A question about tests and the name of a test still find the test.
         let got = best(&conn, pid, "test for an overloaded server", 5);
         assert_ne!(got[0], "retry", "{got:?}");

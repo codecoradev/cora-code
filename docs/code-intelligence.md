@@ -129,7 +129,7 @@ Combines four search signals into ranked results via **Reciprocal Rank Fusion (R
 
 For a question (more than one word) the order also takes into account that:
 
-- **Test code counts half**. The name of a test describes behaviour, so it would often come before the code it tests. To find a test, use the word `test` in the question or words that are all in its name.
+- **Test code counts half**. The name of a test describes behaviour, so it would often come before the code it tests. To find a test, use the word `test` in the question or at least three words that are all in its name.
 - **Matches in one file support each other.** A match gets part of the scores of the next three in its file.
 - **A rare word counts more** than one that is in many names.
 

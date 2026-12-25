@@ -135,7 +135,7 @@ fn brace_delta(line: &str, in_block: &mut bool) -> i32 {
 /// indentation safety net: content of a multi-line string at column 0 (a TOML
 /// or JSON fixture) is not an item and must not abandon a test region, but
 /// code that follows the real end of the region is always an item.
-fn looks_like_item_start(trimmed: &str) -> bool {
+pub(crate) fn looks_like_item_start(trimmed: &str) -> bool {
     use std::sync::LazyLock;
     static ITEM_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
@@ -147,7 +147,7 @@ fn looks_like_item_start(trimmed: &str) -> bool {
 }
 
 /// Is this attribute line one that marks the next item as test code?
-fn is_test_attribute(trimmed: &str) -> bool {
+pub(crate) fn is_test_attribute(trimmed: &str) -> bool {
     trimmed.starts_with("#[cfg(test)]")
         || trimmed.starts_with("#[cfg(all(test")
         || trimmed == "#[test]"

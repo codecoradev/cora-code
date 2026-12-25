@@ -11,6 +11,9 @@ use rusqlite::Connection;
 
 use super::extract::ExtractedDef;
 use super::symbols::split_camel_case;
+use crate::engine::test_context::{
+    hunk_header_is_test_module, is_test_attribute, looks_like_item_start,
+};
 
 /// Text kept per symbol; longer ones are data tables and generated code.
 const MAX_TEXT_BYTES: usize = 32 * 1024;
@@ -80,13 +83,102 @@ fn test_symbols(content: &str, path: &str, symbols: &[ExtractedDef]) -> Vec<bool
     if !path.ends_with(".rs") || !content.contains("test") {
         return vec![false; symbols.len()];
     }
-    // By the indentation of the enclosing blocks: counting braces loses its way
-    // in the raw strings that tests are full of.
-    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let lines = test_lines(content);
     symbols
         .iter()
-        .map(|s| crate::index::dead_filters::rust_context(&lines, s.line).is_test)
+        .map(|s| lines.get(s.line as usize - 1).copied().unwrap_or(false))
         .collect()
+}
+
+/// For each line of a Rust file, whether it belongs to an item that is test code
+/// by its attribute, or to a module called `tests`. The end of an item is the
+/// closing brace at its own indentation: counting braces loses its way in the
+/// strings that tests are full of.
+fn test_lines(content: &str) -> Vec<bool> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut marked = vec![false; lines.len()];
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at].trim();
+        let by_attribute = is_test_attribute(line);
+        if !by_attribute && !hunk_header_is_test_module(line) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        // The item may follow its attribute on the same line, or after others.
+        if by_attribute && line.ends_with(']') {
+            at += 1;
+            while at < lines.len() && is_leading(lines[at]) {
+                at += 1;
+            }
+        }
+        at = item_end(&lines, at) + 1;
+        let end = at.min(lines.len());
+        marked[start..end].fill(true);
+    }
+    marked
+}
+
+/// Last line of the item that starts on line `start`.
+fn item_end(lines: &[&str], start: usize) -> usize {
+    let Some(first) = lines.get(start) else {
+        return start;
+    };
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let own = indent(first);
+    let mut raw_end = raw_string_end(first, None);
+    if raw_end.is_none() && first.trim_end().ends_with([';', '}']) {
+        return start;
+    }
+    let mut block = first.trim_end().ends_with('{');
+    for (at, line) in lines.iter().enumerate().skip(start + 1) {
+        let inside = raw_end.is_some();
+        raw_end = raw_string_end(line, raw_end);
+        if inside || line.trim().is_empty() || indent(line) > own {
+            continue;
+        }
+        let text = line.trim();
+        if block {
+            // Only its brace ends it: other text here is in a string.
+            if text == "}" && indent(line) == own {
+                return at;
+            }
+            continue;
+        }
+        if indent(line) < own || looks_like_item_start(text) || is_leading(text) {
+            return at - 1;
+        }
+        // `where` or `) -> T {` on a line of its own goes on.
+        if text.starts_with('}') || text.ends_with(';') {
+            return at;
+        }
+        block = text.ends_with('{');
+    }
+    lines.len()
+}
+
+/// The end mark of the raw string that is open after `line`, when `open` was the
+/// one before it.
+fn raw_string_end(line: &str, mut open: Option<String>) -> Option<String> {
+    let mut rest = line;
+    loop {
+        if let Some(end) = &open {
+            let Some(at) = rest.find(end.as_str()) else {
+                return open;
+            };
+            rest = &rest[at + end.len()..];
+            open = None;
+        }
+        let at = rest.find("r#")?;
+        rest = &rest[at + 1..];
+        let hashes = rest.len() - rest.trim_start_matches('#').len();
+        rest = &rest[hashes..];
+        if let Some(body) = rest.strip_prefix('"') {
+            rest = body;
+            open = Some(format!("\"{}", "#".repeat(hashes)));
+        }
+    }
 }
 
 /// First line of the comments and attributes directly above `line`, not before
@@ -205,21 +297,82 @@ mod tests {
 
     #[test]
     fn test_code_is_known_by_its_file_or_its_module() {
-        let source = "fn code() {}\n#[test]\nfn alone() {}\n#[cfg(test)]\nmod tests {\n    const T: &str = r#\"{ \"#;\n    fn helper() {}\n}\nfn after() {}\n";
+        let source = r##"fn code() {}
+#[cfg(test)] use std::fmt;
+fn below_a_use() {}
+#[cfg(test)]
+const LIMIT: usize =
+    3;
+fn below_a_const() {}
+#[test]
+#[ignore]
+fn alone() {}
+impl X {
+    #[cfg(test)]
+    fn method(&self)
+    where
+        Self: Sized,
+    {
+    }
+    fn plain(&self) {}
+}
+#[cfg(all(test, unix))]
+mod unix_only {
+    fn unix_helper() {}
+}
+mod tests {
+    const T: &str = r#"
+{
+}
+fn in_a_string() {
+"#;
+    const D: &str = "\
+diff --git a b
+fn in_a_diff() {}
+";
+    fn helper() {}
+}
+fn after() {}
+"##;
         let marked = |path: &str| -> Vec<String> {
             let defs = crate::index::extract::extract_all(source, "rs", path).symbols;
             let tests = test_symbols(source, path, &defs);
             let marked = defs.into_iter().zip(tests).filter(|d| d.1);
             marked.map(|d| d.0.name).collect()
         };
-        assert_eq!(marked("src/a.rs"), ["alone", "tests", "T", "helper"]);
-        assert_eq!(marked("tests/a.rs").len(), 6);
-        let defs = crate::index::extract::extract_all("function f() {}\n", "js", "a.js").symbols;
-        assert_eq!(test_symbols("function f() {}\n", "a.js", &defs), [false]);
-        assert_eq!(
-            test_symbols("function f() {}\n", "a.test.js", &defs),
-            [true]
-        );
+        let got = marked("src/a.rs");
+        for test in [
+            "alone",
+            "method",
+            "unix_only",
+            "unix_helper",
+            "tests",
+            "helper",
+        ] {
+            assert!(got.iter().any(|n| n == test), "{test}: {got:?}");
+        }
+        for code in [
+            "code",
+            "below_a_use",
+            "below_a_const",
+            "X",
+            "plain",
+            "after",
+        ] {
+            assert!(!got.iter().any(|n| n == code), "{code}: {got:?}");
+        }
+        assert!(marked("tests/a.rs").iter().any(|n| n == "code"));
+        let js = "function f() {}\n";
+        let defs = crate::index::extract::extract_all(js, "js", "a.js").symbols;
+        assert_eq!(test_symbols(js, "a.js", &defs), [false]);
+        assert_eq!(test_symbols(js, "a.test.js", &defs), [true]);
+    }
+
+    #[test]
+    fn a_file_that_ends_inside_a_test_item_is_read_to_its_end() {
+        assert_eq!(test_lines("#[test]"), [true]);
+        assert_eq!(test_lines("mod tests {\n    fn a() {"), [true, true]);
+        assert_eq!(test_lines(""), [false; 0]);
     }
 
     #[test]
