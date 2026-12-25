@@ -15,7 +15,7 @@ cora index
 # 2. Search symbols (keyword)
 cora explore "authenticate"
 
-# 3. Semantic search (hybrid: keyword + vector + graph)
+# 3. Semantic search (hybrid: keyword + text + vector + graph)
 cora brain "error handling pattern"
 
 # 4. Trace call chains
@@ -118,11 +118,12 @@ cora explore --json                 # JSON output
 
 ### `cora brain` — Hybrid Semantic Search
 
-Combines three search signals into ranked results via **Reciprocal Rank Fusion (RRF, k=60)**:
+Combines four search signals into ranked results via **Reciprocal Rank Fusion (RRF, k=10)**:
 
 | Signal | Engine | What it finds |
 --------|--------|--------------|
 | FTS5 | SQLite keyword match | Exact name/signature matches |
+| Text (counts twice) | SQLite full-text match with word stems | Words in the body of a symbol and the comment above it |
 | Vector KNN | vecq scan of the project's own vector file (cosine) | Semantically similar code |
 | Graph BFS | Call graph traversal | Related symbols (callers/callees) |
 
@@ -142,19 +143,19 @@ cora brain "parsing" --limit 10          # Custom limit
     "kind": "function",
     "file": "src/engine/debt_tracker.rs",
     "line": 685,
-    "score": 0.0164,
+    "score": 0.0909,
     "signals": ["fts"]
   }
 ]
 ```
 
-The `signals` field shows which search signals matched: `"fts"`, `"vector"`, `"graph"`, or combinations like `["fts", "vector"]`.
+The `signals` field shows which search signals matched: `"fts"`, `"text"`, `"vector"`, `"graph"`, or combinations like `["fts", "vector"]`.
 
 #### Embedding Engine
 
 Cora embeds every symbol (its name and signature) locally, with no API key and no GPU, using one model: `potion-code-16M-v2`, a static code model (256 dimensions, MIT). Tokens are looked up in a learned table and averaged. It is inside the release binaries (33.5 MB; a `cargo install` build downloads it once) and used offline; it finds the right function from a description clearly more often than keyword search alone.
 
-When the model is not available (offline before the first download, `CORA_EMBED_OFFLINE=1`, a blocked network) there is no substitute embedding: the vector signal is off and `cora brain` answers from keyword and call-graph signals, with a warning that says so. `brain.embedding: off` chooses that on purpose.
+When the model is not available (offline before the first download, `CORA_EMBED_OFFLINE=1`, a blocked network) there is no substitute embedding: the vector signal is off and `cora brain` answers from the other signals, with a warning that says so. `brain.embedding: off` chooses that on purpose.
 
 ```yaml
 # .cora.yaml
@@ -172,12 +173,13 @@ Embedding is cheap: tens of thousands of symbols per second on a few CPU cores, 
 |---|---|
 | Symbols, edges, call graph, review history, per-project embedding metadata (model, dimensions, time) | SQLite database `cora.db` in the data directory (`~/.codecora/cora-code/`) |
 | Keyword index | An FTS5 virtual table in the same database |
+| Text index | A second FTS5 table: the words of each symbol's body and comments with their positions, not the source itself. At most 32 KB of text per symbol |
 | Vectors | One quantized (vecq) file per project and model in `vectors/`: `<project id>.potion-code-v2.vecq`, keyed by the symbol's database id. Rebuilt from the project's symbols and replaced atomically after every index run that changed them, so it never holds a vector of a symbol that is gone, and deleted with the project |
 | The model | `models/potion-code-16M-v2/` in the data directory |
 
 **Nothing is written inside your project.** The database, the vector files, the model and the scan cache all live in the data directory (`~/.codecora/cora-code/`, or `CODECORA_HOME`), under the project's database id, so `git status` stays clean after `cora index` and there is nothing to add to `.gitignore`. The only files cora puts in a project are the ones you ask for: `.cora.yaml` and the pre-commit hook from `cora init`.
 
-A search embeds the question, scans the current project's vector file for the nearest symbols (no other project's vectors are read), and fuses them with the keyword and graph results by reciprocal rank fusion.
+A search embeds the question, scans the current project's vector file for the nearest symbols (no other project's vectors are read), and fuses them with the keyword, text and graph results by reciprocal rank fusion.
 
 **Why one file per project.** A single shared index let other projects crowd the current one out of the candidates (on 176 projects the vector signal lost 11 to 29% of its MRR and up to a quarter of the queries found no candidate), never freed the vectors of deleted symbols, and had to be read into memory by every process (+148 MB at 127,000 vectors). One vecq file per project matches the exact ceiling at every size measured, is 4.3 times smaller, loads in 0.1 ms and re-indexes in a few milliseconds. A query scans the file: about 0.06 ms for a typical project, 2 ms at 20,000 symbols and 13 ms at 127,000.
 

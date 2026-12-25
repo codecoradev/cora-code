@@ -4,8 +4,8 @@
 //!
 //! There is no fallback embedding. When the model is not available (offline
 //! and not yet downloaded, `CORA_EMBED_OFFLINE=1`, or `brain.embedding: off`)
-//! the vector signal is off and search answers from keyword and graph signals
-//! alone, with a message that says so (#751). A weak substitute measured
+//! the vector signal is off and search answers from keyword, text and graph
+//! signals alone, with a message that says so (#751). A weak substitute measured
 //! neutral to harmful when fused with keyword search, so it is not offered.
 
 pub mod bundled;

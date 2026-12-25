@@ -122,7 +122,7 @@ cora init  # creates .cora.yaml + installs the pre-commit hook
 **Code intelligence**
 
 - 🔍 **Index** symbols across 18 languages with a call graph; trace, impact analysis, dead code, affected tests
-- 🧠 **Brain Mode** — hybrid semantic search (FTS5 + a local code embedding model + graph) with RRF fusion; the 33.5 MB model is inside the release binaries (a `cargo install` build downloads it once on first use), no API key, no GPU
+- 🧠 **Brain Mode** — hybrid semantic search (FTS5 over names, bodies and comments + a local code embedding model + graph) with RRF fusion; the 33.5 MB model is inside the release binaries (a `cargo install` build downloads it once on first use), no API key, no GPU
 - 🌳 **Tree-sitter** — AST-based symbol extraction for 13 languages: Rust, Go, Python, TypeScript/TSX, Java, C, C++, C#, Ruby, PHP, Scala, JavaScript, **Svelte** (via TypeScript delegation, zero extra dependency)
 - 🗄️ **Multi-project database** — one global symbol index, search across all your repos at once (vectors are one file per project)
 
@@ -186,7 +186,7 @@ Works on **all CI platforms** — [Gitea, GitLab, Bitbucket →](https://codecor
 | `cora scan` | Scan files for issues |
 | `cora commit` | Review + generate commit message + commit |
 | `cora index` | Index project symbols, vectors and call graph |
-| `cora brain` | Hybrid semantic search (FTS5 + vectors + graph) |
+| `cora brain` | Hybrid semantic search (FTS5 names and text + vectors + graph) |
 | `cora callers` / `impact` / `trace` | Who calls a symbol, what a change breaks, call chains |
 | `cora install` | Configure AI coding agents (hooks, MCP, skill) |
 | `cora mcp` | Start the MCP server (23 tools) for AI coding agents |

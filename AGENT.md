@@ -58,7 +58,7 @@ src/
 │   ├── symbols.rs       # SymbolKind, SymbolQuery, SearchResult types
 │   ├── extract.rs       # 15 language extractors (def + call extraction)
 │   ├── graph.rs         # Call graph (callers, impact, affected)
-│   ├── brain.rs         # Hybrid search: FTS5 + vector KNN + graph BFS → RRF k=60
+│   ├── brain.rs         # Hybrid search: FTS5 (names, text) + vector KNN + graph BFS → RRF k=10
 │   └── vector.rs        # One vecq file per project and model (<data dir>/vectors/)
 ├── embed/               # Embedding engine: the potion-code-16M-v2 code model only
 │   ├── mod.rs           # Backend (Potion | Off), resolve, embed dispatch
@@ -132,7 +132,7 @@ reaches the engine through `crate::engine::*`.
 | `config/loader.rs` | Config loading with full priority chain resolution |
 | `config/schema.rs` | All config structs, defaults, serde annotations |
 | `commands/init.rs` | Project scaffolding, `.cora.yaml` generation |
-| `index/brain.rs` | Hybrid search orchestration (FTS5 + vectors + graph → RRF) |
+| `index/brain.rs` | Hybrid search orchestration (FTS5 names and text + vectors + graph → RRF) |
 | `index/vector.rs` | Per-project vecq file — build, atomic save, cached load, search |
 | `index/schema.rs` | SQLite schema v4, auto-migration, FTS5 virtual table |
 | `embed/mod.rs` | Embedding backend (code model or off), download policy |

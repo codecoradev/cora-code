@@ -643,9 +643,13 @@ pub(crate) fn build_brain_context(
             continue;
         }
         let query = meaning_query(conn, project_id, &def.name, &def.file);
-        if let Ok(report) =
-            crate::index::brain::brain_search_report(conn, project_id, &query, 4, true)
-        {
+        if let Ok(report) = crate::index::brain::brain_search_report(
+            conn,
+            project_id,
+            &query,
+            4,
+            crate::index::brain::QueryKind::Signature,
+        ) {
             for r in report.results {
                 if r.name == def.name && r.file == def.file {
                     continue;
@@ -802,9 +806,13 @@ pub(crate) fn build_scan_brain_context(
     let mut seen_related: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, sym) in by_impact.iter().take(6) {
         let query = meaning_query(conn, project_id, &sym.name, &sym.file);
-        if let Ok(report) =
-            crate::index::brain::brain_search_report(conn, project_id, &query, 4, true)
-        {
+        if let Ok(report) = crate::index::brain::brain_search_report(
+            conn,
+            project_id,
+            &query,
+            4,
+            crate::index::brain::QueryKind::Signature,
+        ) {
             for r in report.results {
                 if scanned.contains(r.file.as_str()) {
                     continue;
