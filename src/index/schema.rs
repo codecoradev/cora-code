@@ -522,18 +522,40 @@ pub fn get_or_create_project(conn: &Connection, root_path: &str) -> anyhow::Resu
         return Ok(id);
     }
 
-    // Extract project name from directory name
-    let name = std::path::Path::new(root_path)
+    // Another process may add the same project at this moment (#876).
+    conn.execute(
+        "INSERT OR IGNORE INTO projects (root_path, name) VALUES (?1, ?2)",
+        rusqlite::params![root_path, project_name(root_path)],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM projects WHERE root_path = ?1",
+        rusqlite::params![root_path],
+        |row| row.get(0),
+    )?)
+}
+
+/// The directory name, shown in project lists.
+fn project_name(root_path: &str) -> &str {
+    std::path::Path::new(root_path)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("unknown");
+        .unwrap_or("unknown")
+}
 
-    conn.execute(
-        "INSERT INTO projects (root_path, name) VALUES (?1, ?2)",
-        rusqlite::params![root_path, name],
+/// Drop everything stored for a project and register it again, in one step and
+/// under the same id: another process that is indexing the project holds on to
+/// that id (#876). Returns the id, which differs only when another process had
+/// registered the project anew.
+pub fn reset_project(conn: &Connection, project_id: i64, root_path: &str) -> anyhow::Result<i64> {
+    let tx = super::write_transaction(conn)?;
+    delete_project(&tx, project_id)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO projects (id, root_path, name) VALUES (?1, ?2, ?3)",
+        rusqlite::params![project_id, root_path, project_name(root_path)],
     )?;
-
-    Ok(conn.last_insert_rowid())
+    let id = get_or_create_project(&tx, root_path)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Remove a project and all its associated data (CASCADE).

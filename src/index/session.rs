@@ -166,6 +166,10 @@ impl ContextRefresh {
     }
 }
 
+/// How long a review or scan waits for another writer before it uses the index
+/// as it is.
+const CONTEXT_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// Bring the index (and the vectors) of the project containing `start` up to
 /// date before a review or scan reads it (`context_chain.auto_index`). `None`
 /// when disabled or when it could not be done; the caller then reads whatever
@@ -177,6 +181,7 @@ pub fn refresh_for_context(start: &Path, config: &Config) -> Option<ContextRefre
     let run = || -> Result<ContextRefresh> {
         let bridge = IndexBridge::open_or_create(start)?;
         let session = IndexSession::from_bridge(bridge, Some(config))?;
+        session.conn.busy_timeout(CONTEXT_LOCK_WAIT)?;
         let stats = session.index(false)?;
         let summary = session.summary()?;
         Ok(ContextRefresh {
@@ -298,8 +303,10 @@ pub struct IndexSession {
 
 impl IndexSession {
     /// Open (creating if needed) the global index for the project containing
-    /// the current directory and configure the process.
+    /// the current directory and configure the process. For the commands that
+    /// write the index: they wait for another writer to finish.
     pub fn open(source: ConfigSource<'_>) -> Result<Self> {
+        super::wait_long_for_writers(true);
         Self::open_at(&std::env::current_dir()?, source)
     }
 
@@ -370,9 +377,11 @@ impl IndexSession {
 
     /// Drop everything stored for this project and re-register it.
     pub fn rebuild(&mut self) -> Result<()> {
-        super::schema::delete_project(&self.conn, self.project_id)?;
-        self.project_id =
-            super::schema::get_or_create_project(&self.conn, &self.root.to_string_lossy())?;
+        self.project_id = super::schema::reset_project(
+            &self.conn,
+            self.project_id,
+            &self.root.to_string_lossy(),
+        )?;
         Ok(())
     }
 }

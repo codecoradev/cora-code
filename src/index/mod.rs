@@ -54,22 +54,95 @@ pub fn open_global_index() -> anyhow::Result<Connection> {
 /// This is the single place that opens an index connection; the production path
 /// goes through [`open_global_index`], tests may point it at a temp file.
 pub fn open_index_at(db_path: &Path) -> anyhow::Result<Connection> {
-    let conn = Connection::open(db_path)?;
-    // One opener at a time per process: PRAGMA journal_mode and migrations on
-    // the same file must not interleave (#604).
+    let mut conn = Connection::open(db_path)?;
+    // One opener at a time: PRAGMA journal_mode and migrations on the same file
+    // must not interleave, neither between threads (#604) nor processes (#876).
     let _guard = schema::open_lock();
-    apply_pragmas(&conn)?;
+    let _file_guard = lock_open_file(db_path)?;
+    apply_pragmas(&mut conn)?;
     schema::run_migrations_locked(&conn)?;
 
     debug!("Opened index at {}", db_path.display());
     Ok(conn)
 }
 
+/// Exclusive lock on `<db>.lock` between processes, released when the file is
+/// dropped. An error when it stays taken for as long as [`wait_for_writer`]
+/// allows: opening anyway would run migrations next to the holder's. `None` when
+/// the file system has no locks, which leaves only SQLite's own.
+fn lock_open_file(db_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".lock");
+    let unavailable = |e: std::io::Error| {
+        debug!("could not lock {}: {e}", Path::new(&path).display());
+        Ok(None)
+    };
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => return unavailable(e),
+    };
+    let mut tries = 0;
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return unavailable(e);
+        }
+        anyhow::ensure!(
+            wait_for_writer(tries),
+            "another cora process is still opening the index; try again when it is done"
+        );
+        tries += 1;
+    }
+    Ok(Some(file))
+}
+
+/// How often a blocked process looks again, and how often in all: 10 seconds, so
+/// that queries, reviews and git hooks never hang behind an index run.
+const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+const WRITER_TRIES: i32 = 10 * 20;
+/// The same while [`wait_long_for_writers`] is on: 5 minutes.
+const LONG_WRITER_TRIES: i32 = 5 * 60 * 20;
+
+static LONG_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let this process queue behind other writers instead of failing. For commands
+/// whose job is to write the index: another project's run holds the lock for as
+/// long as its write takes (#876).
+pub(crate) fn wait_long_for_writers(on: bool) {
+    LONG_WAIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SQLite busy handler: `tries` is the number of earlier calls for this lock.
+fn wait_for_writer(tries: i32) -> bool {
+    let long = LONG_WAIT.load(std::sync::atomic::Ordering::Relaxed);
+    if long && tries == 20 {
+        eprintln!("Waiting for another cora process that is writing the index...");
+    }
+    std::thread::sleep(WRITER_POLL);
+    tries
+        < if long {
+            LONG_WRITER_TRIES
+        } else {
+            WRITER_TRIES
+        }
+}
+
+/// Start a write transaction. It takes the write lock right away: a transaction
+/// that reads first and writes later fails without waiting when another
+/// connection wrote in between.
+pub(crate) fn write_transaction(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
 /// The one PRAGMA set every read-write index connection uses.
-pub fn apply_pragmas(conn: &Connection) -> anyhow::Result<()> {
+pub fn apply_pragmas(conn: &mut Connection) -> anyhow::Result<()> {
     // First: wait for a competing connection instead of failing with
     // "database is locked" while switching the journal mode.
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.busy_handler(Some(wait_for_writer))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\
          PRAGMA foreign_keys=ON;\
@@ -166,7 +239,7 @@ pub fn index_file(
     let fingerprint = file_fingerprint(content);
     let extracted = extract::extract_all(content, language, file_path);
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_transaction(conn)?;
     let count = index_file_in_tx(
         &tx,
         project_id,
@@ -361,42 +434,38 @@ pub fn index_project_filtered(
     // Config hash invalidation: if skip_patterns changed, clear fingerprints
     if let Some(patterns) = skip_patterns {
         let new_hash = schema::compute_index_config_hash(patterns);
-        let stored_hash: Option<String> = conn
-            .query_row(
+        let stored_hash = |conn: &Connection| -> Option<String> {
+            conn.query_row(
                 "SELECT index_config_hash FROM projects WHERE id = ?1",
                 rusqlite::params![project_id],
                 |row| row.get(0),
             )
             .ok()
-            .flatten();
+            .flatten()
+        };
 
-        if stored_hash.as_deref() != Some(&new_hash) {
-            if verbose {
-                eprintln!("  ↻ Config changed — invalidating fingerprints for full re-index");
+        if stored_hash(conn).as_deref() != Some(&new_hash) {
+            let tx = write_transaction(conn)?;
+            // Another process may have done this while we waited for the lock;
+            // clearing again would throw its work away.
+            if stored_hash(&tx).as_deref() != Some(&new_hash) {
+                if verbose {
+                    eprintln!("  ↻ Config changed — invalidating fingerprints for full re-index");
+                }
+                // Clear the fingerprints to force a re-index, and the symbols and
+                // edges so they are rebuilt from scratch.
+                for table in ["files", "symbols", "edges", "call_graph"] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE project_id = ?1"),
+                        rusqlite::params![project_id],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE projects SET index_config_hash = ?1 WHERE id = ?2",
+                    rusqlite::params![new_hash, project_id],
+                )?;
             }
-            // Clear all fingerprints for this project to force re-index
-            conn.execute(
-                "DELETE FROM files WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            // Also clear symbols/edges so they're rebuilt from scratch
-            conn.execute(
-                "DELETE FROM symbols WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            conn.execute(
-                "DELETE FROM edges WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            conn.execute(
-                "DELETE FROM call_graph WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            // Store the new config hash
-            conn.execute(
-                "UPDATE projects SET index_config_hash = ?1 WHERE id = ?2",
-                rusqlite::params![new_hash, project_id],
-            )?;
+            tx.commit()?;
         }
     }
 
@@ -523,7 +592,7 @@ fn index_project_with_id(
 
         // ── Phase 2: Serial SQLite writes (single transaction) ─────────
         let t_db = std::time::Instant::now();
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(conn)?;
 
         // Disable FTS5 triggers during bulk insert to avoid 3x write amplification.
         tx.execute_batch(
@@ -733,7 +802,7 @@ fn prune_paths(conn: &Connection, project_id: i64, paths: &[String]) -> anyhow::
         return Ok(0);
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_transaction(conn)?;
     for path in paths {
         for table in ["symbols", "call_graph", "edges"] {
             tx.execute(
