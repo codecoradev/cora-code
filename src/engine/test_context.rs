@@ -147,7 +147,7 @@ fn looks_like_item_start(trimmed: &str) -> bool {
 }
 
 /// Is this attribute line one that marks the next item as test code?
-fn is_test_attribute(trimmed: &str) -> bool {
+pub(crate) fn is_test_attribute(trimmed: &str) -> bool {
     trimmed.starts_with("#[cfg(test)]")
         || trimmed.starts_with("#[cfg(all(test")
         || trimmed == "#[test]"

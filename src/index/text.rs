@@ -11,6 +11,7 @@ use rusqlite::Connection;
 
 use super::extract::ExtractedDef;
 use super::symbols::split_camel_case;
+use crate::engine::test_context::{hunk_header_is_test_module, is_test_attribute};
 
 /// Text kept per symbol; longer ones are data tables and generated code.
 const MAX_TEXT_BYTES: usize = 32 * 1024;
@@ -23,7 +24,7 @@ const MAX_QUERY_TERMS: usize = 24;
 /// file also gets what stands before it, such as the module comment. Of several
 /// symbols on one line only the first gets text: in minified code each would
 /// store the whole line again.
-pub(crate) fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<String> {
+fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<String> {
     let lines: Vec<&str> = content.lines().collect();
     let line_of = |def: &ExtractedDef| (def.line as usize).saturating_sub(1).min(lines.len());
     let own: BTreeSet<usize> = symbols.iter().map(line_of).collect();
@@ -49,6 +50,196 @@ pub(crate) fn symbol_texts(content: &str, symbols: &[ExtractedDef]) -> Vec<Strin
         .iter()
         .map(|def| texts.remove(&line_of(def)).unwrap_or_default())
         .collect()
+}
+
+/// What the index stores about a symbol besides its definition.
+pub(crate) struct SymbolSource {
+    /// Searchable text, see [`symbol_texts`].
+    pub text: String,
+    pub is_test: bool,
+}
+
+/// The [`SymbolSource`] of each symbol, in the order of `symbols`.
+pub(crate) fn symbol_sources(
+    content: &str,
+    path: &str,
+    symbols: &[ExtractedDef],
+) -> Vec<SymbolSource> {
+    symbol_texts(content, symbols)
+        .into_iter()
+        .zip(test_symbols(content, path, symbols))
+        .map(|(text, is_test)| SymbolSource { text, is_test })
+        .collect()
+}
+
+/// Whether each symbol is test code: in a test file, or in a test module or
+/// function of a Rust file.
+fn test_symbols(content: &str, path: &str, symbols: &[ExtractedDef]) -> Vec<bool> {
+    if crate::index::dead_filters::is_test_path(path) {
+        return vec![true; symbols.len()];
+    }
+    if !path.ends_with(".rs") || !content.contains("test") {
+        return vec![false; symbols.len()];
+    }
+    let lines = test_lines(content);
+    symbols
+        .iter()
+        .map(|s| lines.get(s.line as usize - 1).copied().unwrap_or(false))
+        .collect()
+}
+
+/// For each line of a Rust file, whether it belongs to an item that is test code
+/// by its attribute, or to a module called `tests`.
+fn test_lines(content: &str) -> Vec<bool> {
+    let code = RustCode::read(content);
+    let mut marked = vec![false; code.starts_in_code.len()];
+    let mut marks = code.marks.iter().peekable();
+    let mut next = 0;
+    for (start, line) in content.lines().enumerate() {
+        let line = line.split(" //").next().unwrap_or("").trim();
+        if start < next
+            || !code.starts_in_code[start]
+            || !(is_test_attribute(line) || hunk_header_is_test_module(line))
+        {
+            continue;
+        }
+        // The item goes on to its closing brace or its semicolon, or to the end
+        // of the block it is in.
+        while marks.next_if(|m| m.0 < start).is_some() {}
+        let mut depth = 0;
+        let mut end = marked.len();
+        for (at, mark) in marks.by_ref() {
+            match mark {
+                b'{' | b'(' | b'[' => depth += 1,
+                b';' => {}
+                _ => depth -= 1,
+            }
+            if depth < 0 || (depth == 0 && matches!(mark, b'}' | b';')) {
+                end = at + 1;
+                break;
+            }
+        }
+        marked[start..end].fill(true);
+        next = end;
+    }
+    marked
+}
+
+/// The brackets and semicolons of Rust source, without those in strings,
+/// character literals and comments.
+struct RustCode {
+    /// Line (from 0) and character.
+    marks: Vec<(usize, u8)>,
+    /// Per line, whether it starts outside a string and a comment.
+    starts_in_code: Vec<bool>,
+}
+
+impl RustCode {
+    fn read(content: &str) -> Self {
+        let bytes = content.as_bytes();
+        let mut marks = Vec::new();
+        let mut starts_in_code = vec![true];
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &content[at..];
+            let skipped = match bytes[at] {
+                b'\n' => {
+                    starts_in_code.push(true);
+                    1
+                }
+                mark @ (b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';') => {
+                    marks.push((starts_in_code.len() - 1, mark));
+                    1
+                }
+                b'/' if rest.starts_with("//") => rest.find('\n').unwrap_or(rest.len()),
+                b'/' if rest.starts_with("/*") => block_comment(rest.as_bytes()),
+                b'"' => string(rest.as_bytes()),
+                b'\'' => character(rest),
+                byte if byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii() => {
+                    let word = |c: char| c == '_' || c.is_alphanumeric();
+                    let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+                    let raw = matches!(&rest[..end], "r" | "br" | "cr");
+                    let raw = raw.then(|| raw_string(&rest[end..])).flatten();
+                    // A character that is no part of a word is skipped whole.
+                    let one = rest.chars().next().map_or(1, char::len_utf8);
+                    raw.map_or(end.max(one), |len| end + len)
+                }
+                _ => 1,
+            };
+            // Line breaks inside what was skipped as one token.
+            let end = (at + skipped).min(bytes.len());
+            if skipped > 1 {
+                let breaks = bytes[at..end].iter().filter(|b| **b == b'\n').count();
+                starts_in_code.extend(std::iter::repeat_n(false, breaks));
+            }
+            at = end;
+        }
+        Self {
+            marks,
+            starts_in_code,
+        }
+    }
+}
+
+/// Length of the block comment at the start of `text`; they can be nested.
+fn block_comment(text: &[u8]) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while at < text.len() {
+        if text[at..].starts_with(b"/*") {
+            depth += 1;
+            at += 2;
+        } else if text[at..].starts_with(b"*/") {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    text.len()
+}
+
+/// Length of the string at the start of `text`.
+fn string(text: &[u8]) -> usize {
+    let mut at = 1;
+    while at < text.len() {
+        match text[at] {
+            b'\\' => at += 2,
+            b'"' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    text.len()
+}
+
+/// Length of the raw string whose `#"..."#` part starts `text`, if it is one.
+fn raw_string(text: &str) -> Option<usize> {
+    let hashes = text.len() - text.trim_start_matches('#').len();
+    let body = text[hashes..].strip_prefix('"')?;
+    let end = format!("\"{}", "#".repeat(hashes));
+    let len = body.find(&end).map_or(body.len(), |at| at + end.len());
+    Some(hashes + 1 + len)
+}
+
+/// Length of the character literal at the start of `text`, or of the quote alone
+/// when it starts a lifetime.
+fn character(text: &str) -> usize {
+    let mut chars = text.char_indices().skip(1);
+    match chars.next() {
+        // After the escaped character: it can be a quote itself.
+        Some((_, '\\')) => text
+            .get(3..)
+            .and_then(|rest| rest.find('\''))
+            .map_or(1, |at| 3 + at + 1),
+        Some(_) => match chars.next() {
+            Some((at, '\'')) => at + 1,
+            _ => 1,
+        },
+        None => 1,
+    }
 }
 
 /// First line of the comments and attributes directly above `line`, not before
@@ -163,6 +354,130 @@ mod tests {
         let defs = crate::index::extract::extract_all(content, "rs", "a.rs").symbols;
         let texts = symbol_texts(content, &defs);
         defs.into_iter().map(|d| d.name).zip(texts).collect()
+    }
+
+    #[test]
+    fn test_code_is_known_by_its_file_or_its_module() {
+        let source = r###"fn code() {}
+#[cfg(test)] use std::fmt;
+fn below_a_use() {}
+#[cfg(test)]
+const LIMIT: usize =
+    3;
+fn below_a_const() {}
+#[test]
+#[ignore]
+fn alone() {}
+impl X {
+    #[cfg(test)]
+    fn method(&self)
+    where
+        Self: Sized,
+    {
+    }
+    fn plain(&self) {
+        #[cfg(test)]
+        self.run(|| {
+            1
+        });
+        match self {
+            #[cfg(test)]
+            A => {
+                2
+            },
+            B => 3,
+        }
+    }
+    fn below_an_arm(&self) {}
+}
+#[cfg(test)]
+use std::{
+    fs, io,
+};
+fn below_a_group() {}
+#[cfg(test)]
+static MADE: Made = Made::new(|| {
+    let quote = '"'; let brace = '{'; let escaped = '\\''; // r#"
+});
+fn below_a_static() {}
+#[test] // on its own
+#[should_panic(
+    expected = "}"
+)]
+fn with_reason<'a>() {
+} // with_reason
+fn below_a_comment() {
+    let template = r##"
+mod tests {{
+"##;
+    /* a comment /* in a comment */
+mod tests {
+    */
+}
+fn below_a_template() {}
+#[cfg(all(test, unix))]
+mod unix_only {
+    fn unix_helper() {}
+}
+mod tests {
+    const T: &str = r#"
+{
+}
+fn in_a_string() {
+"#;
+    const D: &str = "\
+diff --git a b
+fn in_a_diff() {}
+";
+    fn helper() {}
+}
+fn after() {}
+"###;
+        let marked = |path: &str| -> Vec<String> {
+            let defs = crate::index::extract::extract_all(source, "rs", path).symbols;
+            let tests = test_symbols(source, path, &defs);
+            let marked = defs.into_iter().zip(tests).filter(|d| d.1);
+            marked.map(|d| d.0.name).collect()
+        };
+        let got = marked("src/a.rs");
+        for test in [
+            "alone",
+            "with_reason",
+            "method",
+            "unix_only",
+            "unix_helper",
+            "tests",
+            "helper",
+        ] {
+            assert!(got.iter().any(|n| n == test), "{test}: {got:?}");
+        }
+        for code in [
+            "code",
+            "below_a_use",
+            "below_a_const",
+            "X",
+            "plain",
+            "below_an_arm",
+            "below_a_group",
+            "below_a_static",
+            "below_a_comment",
+            "below_a_template",
+            "after",
+        ] {
+            assert!(!got.iter().any(|n| n == code), "{code}: {got:?}");
+        }
+        assert!(marked("tests/a.rs").iter().any(|n| n == "code"));
+        let js = "function f() {}\n";
+        let defs = crate::index::extract::extract_all(js, "js", "a.js").symbols;
+        assert_eq!(test_symbols(js, "a.js", &defs), [false]);
+        assert_eq!(test_symbols(js, "a.test.js", &defs), [true]);
+    }
+
+    #[test]
+    fn a_file_that_ends_inside_a_test_item_is_read_to_its_end() {
+        assert_eq!(test_lines("#[test]"), [true]);
+        assert_eq!(test_lines("mod tests {\n    fn a() {"), [true, true]);
+        assert!(!test_lines("").contains(&true));
     }
 
     #[test]

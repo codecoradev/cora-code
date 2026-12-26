@@ -248,7 +248,7 @@ pub fn index_file(
         &fingerprint,
         language,
         &extracted,
-        &text::symbol_texts(content, &extracted.symbols),
+        &text::symbol_sources(content, file_path, &extracted.symbols),
     )?;
 
     tx.commit()?;
@@ -269,7 +269,7 @@ fn index_file_in_tx(
     fingerprint: &str,
     language: &str,
     extracted: &extract::ExtractedAll,
-    texts: &[String],
+    sources: &[text::SymbolSource],
 ) -> anyhow::Result<usize> {
     // Delete existing symbols for this file within this project
     tx.execute(
@@ -299,13 +299,13 @@ fn index_file_in_tx(
     let count = extracted.symbols.len();
     if !extracted.symbols.is_empty() {
         let mut stmt = tx.prepare(
-            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent, is_test)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut text_stmt =
             tx.prepare("INSERT INTO symbol_text (rowid, project, text) VALUES (?1, ?2, ?3)")?;
         let project = text::project_key(project_id);
-        for (sym, text) in extracted.symbols.iter().zip(texts) {
+        for (sym, source) in extracted.symbols.iter().zip(sources) {
             stmt.execute(rusqlite::params![
                 sym.name,
                 sym.kind.as_str(),
@@ -315,9 +315,14 @@ fn index_file_in_tx(
                 language,
                 project_id,
                 sym.parent,
+                source.is_test,
             ])?;
-            if !text.is_empty() {
-                text_stmt.execute(rusqlite::params![tx.last_insert_rowid(), project, text])?;
+            if !source.text.is_empty() {
+                text_stmt.execute(rusqlite::params![
+                    tx.last_insert_rowid(),
+                    project,
+                    source.text
+                ])?;
             }
         }
     }
@@ -488,8 +493,8 @@ struct ExtractedFile<'a> {
     language: &'a str,
     fingerprint: &'a str,
     extracted: extract::ExtractedAll,
-    /// Searchable text per symbol, in the order of `extracted.symbols`.
-    texts: Vec<String>,
+    /// Per symbol, in the order of `extracted.symbols`.
+    sources: Vec<text::SymbolSource>,
 }
 
 /// Internal: index a project with an already-resolved `project_id`.
@@ -601,7 +606,7 @@ fn index_project_with_id(
                     .kg_edges
                     .extend(extract::detect_routes(content, language, rel_str));
                 ExtractedFile {
-                    texts: text::symbol_texts(content, &extracted.symbols),
+                    sources: text::symbol_sources(content, rel_str, &extracted.symbols),
                     extracted,
                     path: rel_str,
                     language,
@@ -629,7 +634,7 @@ fn index_project_with_id(
                 f.fingerprint,
                 f.language,
                 &f.extracted,
-                &f.texts,
+                &f.sources,
             ) {
                 Ok(n) => {
                     stats.files_indexed += 1;
@@ -850,8 +855,9 @@ fn file_fingerprint(content: &str) -> String {
 /// serde attributes as calls (#802). 3 records the parent scope of each definition
 /// (#807). 4 records the contents of Rust `mod name { .. }` blocks and the default
 /// methods of traits (#877). 5 records calls and methods for every AST language, and
-/// reads `.cs`, `.tsx` and C++ headers with their own grammar (#878).
-const EXTRACTOR_VERSION: u32 = 6;
+/// reads `.cs`, `.tsx` and C++ headers with their own grammar (#878). 7 records which
+/// symbols are test code (#890).
+const EXTRACTOR_VERSION: u32 = 7;
 
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]
