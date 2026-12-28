@@ -8,7 +8,7 @@ diffs, scans, or branches. Includes a built-in symbol index, call graph, and hyb
 semantic search engine (Brain Mode).
 
 - **License:** Apache-2.0
-- **Edition:** Rust 2024 (MSRV 1.85)
+- **Edition:** Rust 2024 (MSRV 1.89)
 - **Repo:** `codecoradev/cora-code`
 - **Default branch:** `develop`
 - **Marketplace:** https://github.com/marketplace/actions/cora-ai-code-review
@@ -19,8 +19,8 @@ semantic search engine (Brain Mode).
 ```bash
 cargo build              # Build (debug)
 cargo build --release    # Build (release)
-cargo test               # Run all 934 tests (default) / 934 (tree-sitter)
-cargo clippy --all-targets -- -D warnings  # Lint (strict -D warnings)
+cargo test               # Run all tests (tree-sitter is a default feature)
+cargo clippy --all-targets -- -D warnings  # Lint (CI also runs --no-default-features)
 cargo fmt --all -- --check  # Format check
 ```
 
@@ -30,84 +30,114 @@ Always run `cargo fmt --all` before committing. CI runs all three checks.
 
 ```
 src/
-├── main.rs              # Entry point, CLI argument parsing
+├── main.rs              # Entry point, command dispatch
 ├── data_dir.rs          # Global data directory (~/.codecora/cora-code/)
+├── error.rs             # CoraError
+├── progress.rs          # NDJSON progress events (--progress)
 ├── commands/            # Subcommand handlers
+│   ├── cli.rs           # Clap definitions of every command
 │   ├── review.rs        # cora review (diff-based review)
 │   ├── scan.rs          # cora scan (full-file scan)
 │   ├── commit_cmd.rs    # cora commit (review + commit message + commit)
 │   ├── debt.rs          # cora debt (tech debt report)
-│   ├── index_cmd.rs     # cora index / explore / callers / impact / affected
-│   ├── trace_cmd.rs     # cora trace (call chain BFS traversal)
-│   ├── arch_cmd.rs      # cora arch (architecture overview)
-│   ├── brain_cmd.rs     # cora brain (hybrid semantic search)
-│   ├── export_cmd.rs    # cora export
-│   ├── import_cmd.rs    # cora import
+│   ├── findings.rs      # cora findings (stored review findings)
+│   ├── index_cmd.rs     # cora index
+│   ├── grep_cmd.rs      # cora grep (raw content search)
+│   ├── query.rs         # cora query (graph query patterns)
+│   ├── routes.rs        # cora routes (HTTP endpoints)
+│   ├── watch.rs         # cora watch (reindex on file changes)
+│   ├── serve.rs         # cora serve (MCP server with reindex)
 │   ├── config_cmd.rs    # cora config (show/set/validate)
 │   ├── auth.rs          # cora auth (API key management)
 │   ├── hook_cmd.rs      # cora hook (pre-commit hook install/uninstall)
 │   ├── hook_context.rs  # cora hook context|session (agent prompt hooks)
-│   ├── agents/          # cora install: Claude Code, Hermes, pi, omp, opencode
+│   ├── install.rs       # cora install (set up coding agents)
+│   ├── agents/          # One integration per agent, and the embedded skills
 │   ├── init.rs          # cora init (project scaffolding)
-│   ├── upload.rs        # cora upload (review upload)
-│   ├── completion.rs    # Shell completion generation
-│   └── providers.rs     # cora providers (list providers)
-├── index/               # Code Intelligence — symbol index + graph + vectors
+│   ├── profile.rs       # cora profile (quality profiles)
+│   ├── providers.rs     # cora providers (list providers)
+│   ├── upload.rs        # cora upload-sarif
+│   ├── upgrade.rs       # cora upgrade
+│   └── completion.rs    # Shell completion generation
+├── index/               # Code intelligence: symbol index, graph, vectors
 │   ├── mod.rs           # Index engine (open DB, index_project, FTS5 search)
-│   ├── schema.rs        # SQLite schema v4 + auto-migration (projects, symbols, edges)
+│   ├── schema.rs        # SQLite schema v13 + auto-migration
+│   ├── session.rs       # Resolves config, skip patterns and backend for an index run
+│   ├── queries.rs       # Queries shared by the CLI and the MCP server
 │   ├── symbols.rs       # SymbolKind, SymbolQuery, SearchResult types
-│   ├── extract.rs       # 15 language extractors (def + call extraction)
-│   ├── graph.rs         # Call graph (callers, impact, affected)
+│   ├── extract.rs       # Symbol, call and import extraction per language
+│   ├── ast.rs           # Tree-sitter extraction
+│   ├── callee.rs        # What a call names, per grammar
+│   ├── imports.rs       # What an import binds, and whether it is used
+│   ├── graph.rs         # Call graph: callers, impact, affected, dead code
+│   ├── dead_filters.rs  # Default exclusions of dead-code detection
+│   ├── arch.rs          # Architecture overview
+│   ├── text.rs          # Full-text index of symbol bodies and comments
 │   ├── brain.rs         # Hybrid search: FTS5 (names, text) + vector KNN + graph BFS → RRF k=10
 │   └── vector.rs        # One vecq file per project and model (<data dir>/vectors/)
 ├── embed/               # Embedding engine: the potion-code-16M-v2 code model only
 │   ├── mod.rs           # Backend (Potion | Off), resolve, embed dispatch
+│   ├── bundled.rs       # The model compiled into the binary (feature bundled-model)
 │   ├── model_store.rs   # Pinned, SHA-256-verified one-time model download
 │   └── potion.rs        # Model2Vec static model (model2vec-rs)
 ├── config/
-│   ├── mod.rs
 │   ├── schema.rs        # Config structs & defaults
 │   ├── loader.rs        # Config loading & priority chain
+│   ├── markers.rs       # Language markers that gate ecosystem rules
 │   └── providers.rs     # LLM provider definitions
 ├── engine/
-│   ├── mod.rs
-│   ├── review.rs        # Review orchestration logic
-│   ├── scanner.rs       # File scanning engine
-│   ├── llm.rs           # LLM API interaction
-│   ├── types.rs         # Severity, finding, and result types
-│   ├── diff_parser.rs   # Diff → FileChunk parsing
-│   ├── enclosing.rs     # Enclosing-scope control-flow context for review prompts
+│   ├── review.rs        # Review orchestration
+│   ├── deterministic.rs # Every check of a review that needs no LLM
+│   ├── judge.rs         # Seam between preparing a review and judging it
+│   ├── reflect.rs       # Deterministic second look at each finding
+│   ├── postprocess.rs   # Suppression, caps and merging, shared by review and scan
+│   ├── finalize.rs      # Result tail: gate, storage, verdict
+│   ├── commit_gate.rs   # Record that a staged diff was reviewed
+│   ├── llm/             # Prompts, HTTP transport, JSON repair, findings
+│   ├── context/         # Cross-file dependency context for prompts
+│   ├── bundling/        # Deprecated config, kept so that old files load
 │   ├── chunker.rs       # Auto-chunking large diffs
+│   ├── enclosing.rs     # Enclosing-scope context for review prompts
+│   ├── diff_parser.rs   # Diff → FileChunk parsing
+│   ├── scanner.rs       # File collection for a scan
+│   ├── scan_input.rs    # "The lines of a file", for diffs and whole files
+│   ├── test_context.rs  # Which lines are test code
+│   ├── comment_context.rs   # Which lines are comments
+│   ├── security_scanner.rs  # Static security pattern matching
+│   ├── secrets_scanner.rs   # Secret/credential detection
+│   ├── secret_patterns.rs   # High-confidence credential shapes
+│   ├── index_bridge.rs  # Which project, and where its index is
+│   ├── index_scanner.rs # Unused imports, dead code, breaking changes
+│   ├── inline_suppress.rs   # cora-ignore: comments
+│   ├── path_match.rs    # The one path-pattern matcher
+│   ├── cache.rs         # Review cache
 │   ├── profiles.rs      # Quality profiles (strict/balanced/lax)
 │   ├── quality_gate.rs  # Quality gate thresholds + pass/fail
 │   ├── debt_tracker.rs  # Tech debt metrics + trend tracking
-│   ├── security_scanner.rs  # Static security pattern matching
+│   ├── review_store.rs  # SQL of the review history
 │   ├── language_analyzer.rs # Language-specific review guidance
-│   ├── secrets_scanner.rs   # Secret/credential detection
-│   ├── debt_tracker.rs  # Tech debt metrics + history snapshots
 │   ├── memory.rs        # Uteke memory integration (recall + learn)
-│   └── rules/           # Custom rule engine
-│       ├── mod.rs
+│   ├── types.rs         # Severity, finding, and result types
+│   └── rules/           # Rule engine
 │       ├── builtin.rs   # Built-in rules
 │       ├── matching.rs  # Rule matching logic
 │       └── types.rs     # Rule & finding types
 ├── mcp/                 # MCP server (Model Context Protocol)
-│   ├── mod.rs
 │   ├── protocol.rs      # JSON-RPC 2.0 types
 │   ├── server.rs        # Stdio transport + request dispatch
-│   └── tools.rs         # 22 tool handlers (review, search, brain, debt, agent review, ...)
-├── formatters/          # Output format implementations
-│   ├── mod.rs
+│   ├── tools.rs         # Tool definitions and handlers
+│   ├── agent_tools.rs   # Agent-as-reviewer tools (prepare/finalize)
+│   ├── resources.rs     # Embedded docs at cora:// URIs
+│   └── skills.rs        # Skills extension
+├── formatters/          # Output formats
 │   ├── pretty.rs        # Human-readable terminal output
 │   ├── compact.rs       # Compact single-line output
 │   ├── json_fmt.rs      # JSON output
 │   └── sarif.rs         # SARIF format (CI integration)
 ├── git/
-│   ├── mod.rs
-│   ├── diff.rs          # Git diff parsing
+│   ├── diff.rs          # Getting diffs from git
 │   └── files.rs         # File listing & filtering
 └── hook/
-    ├── mod.rs
     ├── install.rs       # Hook install/uninstall logic
     └── template.rs      # Hook script templates
 ```
@@ -134,7 +164,7 @@ reaches the engine through `crate::engine::*`.
 | `commands/init.rs` | Project scaffolding, `.cora.yaml` generation |
 | `index/brain.rs` | Hybrid search orchestration (FTS5 names and text + vectors + graph → RRF) |
 | `index/vector.rs` | Per-project vecq file — build, atomic save, cached load, search |
-| `index/schema.rs` | SQLite schema v4, auto-migration, FTS5 virtual table |
+| `index/schema.rs` | SQLite schema v13, auto-migration, FTS5 virtual table |
 | `embed/mod.rs` | Embedding backend (code model or off), download policy |
 | `commands/agents/` | Native agent integrations (`Integration` trait, one file per agent) |
 
@@ -195,16 +225,15 @@ API keys live in a separate `auth.toml` file (`~/.codecora/cora-code/auth.toml`)
 - **The Marketplace action** lives in its own repository, `codecoradev/cora-review-action`,
   not in this tree.
 - **`merge_into()`** returns `Result<(), CoraError>`: an invalid profile config fails fast.
-- **Severity comparison uses `<=` not `>=`**: Severity filtering uses `<=` because
-  the ordinal maps info=1, warning=2, error=3 — so `--severity warning` means
-  "include warning and below (info)", not "warning and above (error)". This is
-  intentional; the mapping is defined in `engine/types.rs`.
+- **Severity comparison uses `<=` not `>=`**: the enum in `engine/types.rs` is
+  ordered `Critical < Major < Minor < Info`, so "major and above" is
+  `severity <= Major`.
 - **TOML → YAML migration**: Config format migrated from TOML to YAML for better
   readability and broader tooling support. The loader only reads YAML now.
 - **Auth/config separation**: API keys are deliberately stored in `auth.toml`
   rather than the main config to allow `.cora.yaml` to be safely committed to
   repositories without exposing secrets.
-- **LLM JSON repair**: `engine/llm.rs` includes `repair_invalid_escapes()` — a state
+- **LLM JSON repair**: `engine/llm/repair.rs` includes `repair_invalid_escapes()` — a state
   machine that fixes invalid JSON escape sequences produced by some LLMs (e.g.
   `\s`, `\d` → `\\s`, `\\d`). Applied before `serde_json::from_str` in all parse paths.
   `review_diff()` also retries once on parse failure.
@@ -213,8 +242,8 @@ API keys live in a separate `auth.toml` file (`~/.codecora/cora-code/auth.toml`)
 - **Per-request HTTP timeout**: `reqwest::Client` shared via `LazyLock` (connection
   pooling). Timeout set per-request via `.timeout()` on RequestBuilder, not at
   client construction (client-level is misleading).
-- **Diff-hash caching**: Reviews cached in `~/.cache/cora/reviews/` by SHA-256 of
-  diff + model + temperature. TTL configurable via `llm.cache_ttl`. Bypass with
+- **Diff-hash caching**: Reviews cached in `~/.codecora/cora-code/cache/reviews/` by
+  SHA-256 of the prompts, model, provider, base URL and temperature. TTL configurable via `llm.cache_ttl`. Bypass with
   `--no-cache`. Cache stores fully-filtered response (after anti-hallucination).
 - **Anti-hallucination**: File paths extracted from diff headers, injected into
   prompt. Post-parse filtering removes issues referencing files not in diff.
