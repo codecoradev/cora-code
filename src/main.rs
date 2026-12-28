@@ -934,7 +934,7 @@ async fn main() -> Result<()> {
         } => {
             // Resolve the project root the same way `cora index` does, so
             // dead-code queries the workspace the index actually built (#522).
-            let (conn, project_id, project_root) =
+            let (conn, project_id, _) =
                 engine::index_bridge::IndexBridge::open_or_create_cwd()?.into_strict_parts()?;
 
             // Load config for entry_point_patterns
@@ -951,7 +951,6 @@ async fn main() -> Result<()> {
                 include_tests,
                 include_pub_api: include_public,
                 min_lines,
-                project_root: Some(project_root.clone()),
             };
             let results = index::queries::find_dead_code(&conn, project_id, &config, flags)?;
             if json {

@@ -276,6 +276,15 @@ cora dead-code --json              # JSON output
 
 > **Tip:** Use `analysis.entry_point_patterns` in `.cora.yaml` to mark entry points (e.g. `*Handler`, `main`) so they're not flagged as dead code.
 
+To keep a single function out of the results, write `cora: keep` in a comment on its definition line or directly above it:
+
+```rust
+// Called from the FFI side. cora: keep
+fn on_native_event() { /* ... */ }
+```
+
+`cora scan` and `cora review` report the same functions as `index-dead-code`, with the same rules.
+
 ### `cora query` — Code Graph Query
 
 Query the call graph with simple pattern syntax.

@@ -5,7 +5,7 @@
 //! methods) read the Rust source at query time, only for the few symbols that
 //! already survived the SQL filter. Path rules and visibility need no source.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// True for files that hold tests: a `tests`/`test`/`__tests__`/`spec`
@@ -137,6 +137,77 @@ impl SourceCache {
     pub(crate) fn rust_context(&mut self, file: &str, line: u32) -> Option<RustContext> {
         let lines = self.lines(file)?;
         Some(rust_context(lines, line))
+    }
+
+    /// Whether [`KEEP_MARKER`] stands on the definition at 1-based `line`, or in
+    /// the comments and attributes directly above it.
+    pub(crate) fn is_kept(&mut self, file: &str, line: u32) -> bool {
+        let Some(lines) = self.lines(file) else {
+            return false;
+        };
+        let at = (line as usize).saturating_sub(1);
+        let above = lines[..at.min(lines.len())].iter().rev().take_while(|l| {
+            let l = l.trim_start();
+            ["//", "#", "/*", "*", "--", "@"]
+                .iter()
+                .any(|p| l.starts_with(p))
+        });
+        lines
+            .get(at)
+            .into_iter()
+            .chain(above)
+            .any(|l| l.contains(KEEP_MARKER))
+    }
+
+    /// Lines of the function defined at 1-based `line` of `file`, from its
+    /// definition to its end. `None` when the source cannot be read.
+    pub(crate) fn line_count(&mut self, file: &str, line: u32) -> Option<u32> {
+        let ext = file.rsplit('.').next().unwrap_or("");
+        let lines = self.lines(file)?;
+        let body = lines.get((line as usize).saturating_sub(1)..)?;
+        u32::try_from(function_lines(body, ext)).ok()
+    }
+}
+
+/// Comment that keeps a function out of the dead-code results.
+pub(crate) const KEEP_MARKER: &str = "cora: keep";
+
+/// Number of lines of the function that starts at `lines[0]`, read from the
+/// indentation. Where the end is not found the count is too high, never too
+/// low, so that a `min_lines` filter does not hide a function by mistake.
+fn function_lines(lines: &[String], ext: &str) -> usize {
+    let Some(first) = lines.first() else {
+        return 0;
+    };
+    let own = indent(first);
+    let code = first.split(" //").next().unwrap_or("").trim_end();
+    let same_indent = |l: &String| indent(l) == own;
+    let closed_by = |closer: &str| {
+        lines[1..]
+            .iter()
+            .position(|l| same_indent(l) && l.trim_start().starts_with(closer))
+            .map_or(lines.len(), |i| i + 2)
+    };
+    match ext {
+        "py" => {
+            // Ends before the next line that is not indented deeper; a `)` there
+            // still closes the parameters. Blank lines at the end do not count.
+            let mut count = 1;
+            for (i, l) in lines.iter().enumerate().skip(1) {
+                if l.trim().is_empty() {
+                    continue;
+                }
+                if indent(l) <= own && !(same_indent(l) && l.trim_start().starts_with(')')) {
+                    break;
+                }
+                count = i + 1;
+            }
+            count
+        }
+        "rb" | "lua" if first.trim_end().ends_with(" end") => 1,
+        "rb" | "lua" => closed_by("end"),
+        _ if code.ends_with('}') || code.ends_with(';') => 1,
+        _ => closed_by("}"),
     }
 }
 
@@ -283,17 +354,42 @@ fn rust_context(lines: &[String], line: u32) -> RustContext {
     ctx
 }
 
-/// Set of project file paths, for lib-crate detection.
-pub(crate) fn load_known_files(
-    conn: &rusqlite::Connection,
+/// Which crates of a project have a lib target, looked up once per crate.
+pub(crate) struct LibCrates<'a> {
+    conn: &'a rusqlite::Connection,
     project_id: i64,
-) -> anyhow::Result<HashSet<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT path FROM files WHERE project_id = ?1
-         UNION SELECT DISTINCT file FROM symbols WHERE project_id = ?1",
-    )?;
-    let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    known: HashMap<String, bool>,
+}
+
+impl<'a> LibCrates<'a> {
+    pub(crate) fn new(conn: &'a rusqlite::Connection, project_id: i64) -> Self {
+        Self {
+            conn,
+            project_id,
+            known: HashMap::new(),
+        }
+    }
+
+    /// Whether the crate that holds the Rust source `file` has a `lib.rs`.
+    pub(crate) fn contains(&mut self, file: &str) -> bool {
+        let Some(lib) = lib_root_for(file) else {
+            return false;
+        };
+        if let Some(known) = self.known.get(&lib) {
+            return *known;
+        }
+        let found = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM files WHERE project_id = ?1 AND path = ?2)
+                     OR EXISTS (SELECT 1 FROM symbols WHERE project_id = ?1 AND file = ?2)",
+                rusqlite::params![self.project_id, lib],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        self.known.insert(lib, found);
+        found
+    }
 }
 
 #[cfg(test)]
