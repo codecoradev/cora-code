@@ -7,7 +7,7 @@
 //! - **path**: `tests/`, `*_test.*`, `*.test.ts`, `spec/`, `fixtures/`, ... a
 //!   whole file ([`is_test_path`]);
 //! - **inline Rust tests**: `#[cfg(test)]` modules and `#[test]` functions,
-//!   found by brace matching ([`rust_test_lines`]);
+//!   found by brace matching ([`rust_file_test_lines`]);
 //! - **diffs**: a hunk whose header (the nearest enclosing item git prints) is
 //!   `mod tests` ([`hunk_header_is_test_module`]), since the `#[cfg(test)]`
 //!   line itself is usually outside the hunk.
@@ -17,6 +17,8 @@
 //! exemptions off.
 
 use std::collections::HashSet;
+
+use super::rust_code;
 
 /// Does `path` look like a test/spec/fixture/mock/example file?
 ///
@@ -156,19 +158,49 @@ pub(crate) fn is_test_attribute(trimmed: &str) -> bool {
         || trimmed.starts_with("#[rstest")
 }
 
-/// Line numbers inside Rust test code: from a test attribute through the end of
-/// the item it decorates (`#[cfg(test)] mod tests { ... }`, `#[test] fn ...`).
+/// Numbers (from 1) of the lines of a whole Rust file that are test code: each
+/// item with a test attribute, from the attribute to the end of the item.
+///
+/// An item that does not close, or an attribute on something that is no item
+/// or statement (a field, a match arm), exempts nothing: its end is not known.
+pub fn rust_file_test_lines(content: &str) -> HashSet<u32> {
+    if !content.contains("test") {
+        return HashSet::new();
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let decorates_item = |range: &std::ops::Range<usize>| {
+        lines[range.clone()]
+            .iter()
+            .map(|l| {
+                let l = l.trim();
+                if l.starts_with("#[") {
+                    attribute_rest(l).unwrap_or("")
+                } else {
+                    l
+                }
+            })
+            .find(|l| !is_line_comment_or_empty(l))
+            .is_some_and(|l| l.starts_with("let ") || looks_like_item_start(l))
+    };
+    rust_code::marked_items(content, is_test_attribute)
+        .into_iter()
+        .filter(|item| item.closed && decorates_item(&item.lines))
+        .flat_map(|item| item.lines)
+        .filter_map(|line| u32::try_from(line + 1).ok())
+        .collect()
+}
+
+/// Line numbers inside the Rust test code of a diff: from a test attribute
+/// through the end of the item it decorates (`#[cfg(test)] mod tests { ... }`,
+/// `#[test] fn ...`).
 ///
 /// `lines` are `(line number, text)` in file order. A gap in the numbering (a
 /// diff skipping unchanged code) abandons the region being tracked, so a
 /// partial view never extends a region it cannot see the end of.
 ///
-/// `partial_view` is true for a diff (the view may end inside a region, whose
-/// lines seen so far are still test code). For a WHOLE file it is false: a
-/// region that never closes means the brace matching lost track (a raw string,
-/// a macro, or a hostile `{`), and exempting everything to the end of the file
-/// would hide real code, so the unfinished region is dropped instead.
-pub fn rust_test_lines(lines: &[(u32, &str)], partial_view: bool) -> HashSet<u32> {
+/// The view may end inside a region, whose lines seen so far are still test
+/// code. For a whole file use [`rust_file_test_lines`].
+pub fn rust_diff_test_lines(lines: &[(u32, &str)]) -> HashSet<u32> {
     let mut out = HashSet::new();
     // (lines of the region so far, brace depth, seen the opening brace,
     // indentation of the decorated item)
@@ -265,10 +297,8 @@ pub fn rust_test_lines(lines: &[(u32, &str)], partial_view: bool) -> HashSet<u32
             region = Some((seen, delta, opened, indent_of_line));
         }
     }
-    if partial_view {
-        if let Some((seen, _, _, _)) = region {
-            out.extend(seen);
-        }
+    if let Some((seen, _, _, _)) = region {
+        out.extend(seen);
     }
     out
 }
@@ -339,7 +369,7 @@ mod tests {
     }
 }
 fn after() { z.unwrap(); }";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(!set.contains(&1), "code before is not test code");
         for n in 2..=10 {
             assert!(set.contains(&n), "line {n} is inside the test module");
@@ -356,7 +386,7 @@ mod tests {
     fn b() {}
 }
 fn after() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(set.contains(&4) && set.contains(&5));
         assert!(!set.contains(&6));
     }
@@ -370,7 +400,7 @@ fn only_this() {
     a.unwrap();
 }
 fn keep_too() { b.unwrap(); }";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!((2..=5).all(|n| set.contains(&n)));
         assert!(!set.contains(&1) && !set.contains(&6));
     }
@@ -378,14 +408,14 @@ fn keep_too() { b.unwrap(); }";
     #[test]
     fn test_attribute_on_a_statement_item_marks_one_line() {
         let src = "#[cfg(test)]\nuse helper::x;\nfn real() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(set.contains(&1) && set.contains(&2) && !set.contains(&3));
     }
 
     #[test]
     fn stacked_attributes_and_doc_comments_stay_in_the_region() {
         let src = "#[cfg(test)]\n#[allow(dead_code)]\n/// helper\nmod tests {\n}\nfn real() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!((1..=5).all(|n| set.contains(&n)) && !set.contains(&6));
     }
 
@@ -398,14 +428,14 @@ fn keep_too() { b.unwrap(); }";
             (3, "    fn a() {"),
             (40, "    x.unwrap();"),
         ];
-        let set = rust_test_lines(&lines, true);
+        let set = rust_diff_test_lines(&lines);
         assert!(set.contains(&1) && set.contains(&2) && set.contains(&3));
         assert!(!set.contains(&40), "cannot vouch for lines after a gap");
     }
 
     #[test]
     fn plain_code_has_no_test_lines() {
-        let set = rust_test_lines(&numbered("fn main() {\n    println!(\"hi\");\n}"), false);
+        let set = rust_file_test_lines("fn main() {\n    println!(\"hi\");\n}");
         assert!(set.is_empty());
     }
 
@@ -431,11 +461,11 @@ fn production() { danger.unwrap(); }
 fn more_production() { x.unwrap(); }";
         let lines = numbered(src);
         // Whole-file view: no region is vouched for at all.
-        let whole = rust_test_lines(&lines, false);
+        let whole = rust_file_test_lines(src);
         assert!(!whole.contains(&6) && !whole.contains(&7), "{whole:?}");
         // Partial view (a diff): the column-0 `fn production` inside the
         // still-open region is a disagreement, so nothing is vouched for.
-        let partial = rust_test_lines(&lines, true);
+        let partial = rust_diff_test_lines(&lines);
         assert!(
             !partial.contains(&6) && !partial.contains(&7),
             "{partial:?}"
@@ -445,7 +475,7 @@ fn more_production() { x.unwrap(); }";
     #[test]
     fn single_line_raw_strings_do_not_confuse_brace_matching() {
         let src = "#[cfg(test)]\nmod tests {\n    fn a() { let s = r#\"}}}\"#; }\n}\nfn real() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(
             (1..=4).all(|n| set.contains(&n)) && !set.contains(&5),
             "{set:?}"
@@ -462,7 +492,7 @@ fn more_production() { x.unwrap(); }";
 fn t() { /* { */ }
 fn production() { danger.unwrap(); }
 /* } */";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(set.contains(&2));
         assert!(!set.contains(&3), "{set:?}");
     }
@@ -481,9 +511,9 @@ fn t() {
 }
 fn production() { danger.unwrap(); }
 /* } */";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(!set.contains(&7), "{set:?}");
-        let partial = rust_test_lines(&numbered(src), true);
+        let partial = rust_diff_test_lines(&numbered(src));
         assert!(!partial.contains(&7), "{partial:?}");
     }
 
@@ -491,7 +521,7 @@ fn production() { danger.unwrap(); }
     fn multi_line_block_comments_hide_their_braces() {
         let src =
             "#[cfg(test)]\nmod tests {\n    /* open {\n       { */\n    fn a() {}\n}\nfn real() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(
             (1..=6).all(|n| set.contains(&n)) && !set.contains(&7),
             "{set:?}"
@@ -501,7 +531,7 @@ fn production() { danger.unwrap(); }
     #[test]
     fn indented_modules_close_at_their_own_indentation() {
         let src = "mod outer {\n    #[cfg(test)]\n    mod tests {\n        fn a() {}\n    }\n    fn prod() {}\n}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(
             (2..=5).all(|n| set.contains(&n)) && !set.contains(&6),
             "{set:?}"
@@ -522,7 +552,7 @@ api_key = \"sk-test\"
     }
 }
 fn production() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!((1..=9).all(|n| set.contains(&n)), "{set:?}");
         assert!(!set.contains(&10));
     }
@@ -564,7 +594,7 @@ fn production() { danger.unwrap(); }
 #[cfg(test)]
 #[allow(dead_code)] fn other() {}
 fn production2() { danger.unwrap(); }";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(
             set.contains(&1) && set.contains(&3) && set.contains(&4),
             "{set:?}"
@@ -575,7 +605,7 @@ fn production2() { danger.unwrap(); }";
     #[test]
     fn a_same_line_item_with_a_body_that_spans_lines_is_one_region() {
         let src = "#[cfg(test)] mod tests {\n    fn a() {}\n}\nfn production() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(
             (1..=3).all(|n| set.contains(&n)) && !set.contains(&4),
             "{set:?}"
@@ -585,7 +615,7 @@ fn production2() { danger.unwrap(); }";
     #[test]
     fn an_attribute_inside_a_block_comment_is_not_an_attribute() {
         let src = "/*\n#[cfg(test)]\n*/\nfn production() { danger.unwrap(); }\n/* #[test] */\nfn also_production() {}";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!(set.is_empty(), "{set:?}");
     }
 
@@ -606,9 +636,50 @@ fn production() { danger.unwrap(); }
 mod more {
 }
 ";
-        let set = rust_test_lines(&numbered(src), false);
+        let set = rust_file_test_lines(src);
         assert!((4..=7).all(|n| set.contains(&n)), "{set:?}");
         assert!(!set.contains(&8), "{set:?}");
         assert!((9..=11).all(|n| set.contains(&n)), "{set:?}");
+    }
+
+    /// #895: a fixture over several lines made the whole module count as
+    /// production code.
+    #[test]
+    fn a_multi_line_string_does_not_end_the_test_module() {
+        for (open, close) in [("r#\"", "\"#"), ("\"\\", "\""), ("\"", "\"")] {
+            let src = format!(
+                "\
+fn production() {{ a.unwrap(); }}
+#[cfg(test)]
+mod tests {{
+    fn t() {{
+        let src = {open}
+fn fixture() {{
+#[test]
+}} }} }}
+{close};
+        b.unwrap();
+    }}
+}}
+fn after() {{ c.unwrap(); }}"
+            );
+            let set = rust_file_test_lines(&src);
+            assert!((2..=12).all(|n| set.contains(&n)), "{open}: {set:?}");
+            assert!(!set.contains(&1) && !set.contains(&13), "{open}: {set:?}");
+        }
+    }
+
+    /// What is not clearly an item of its own stays scanned.
+    #[test]
+    fn an_attribute_on_a_field_or_an_open_item_exempts_nothing() {
+        for src in [
+            "fn f() -> S {\n    S {\n        #[cfg(test)]\n        a: 1,\n        b: { x.unwrap() },\n    }\n}",
+            "fn f() {\n    match x {\n        #[cfg(test)]\n        A => 1,\n        B => { y.unwrap() }\n    }\n}",
+            "enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\nfn f() { x.unwrap(); }",
+            "#[cfg(test)]\nmod tests {\n    fn a() {\n        x.unwrap();\n    }\n",
+        ] {
+            let set = rust_file_test_lines(src);
+            assert!(set.is_empty(), "{src}: {set:?}");
+        }
     }
 }

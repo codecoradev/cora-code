@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A multi-line string in a test no longer turns the test exemptions off (#895).** `cora scan` took Rust code or an odd brace in such a string for code of the file and then treated the whole `#[cfg(test)]` module as production code. Whole files are now read with the same bracket reader as the index. Rules that apply to test code on purpose, such as injection and high-confidence secrets, still do.
 - **`cora scan`, `cora review` and `cora dead-code` agree on what is dead (#893).** Each had its own set of rules. With inline tests in the index (#877), `cora scan` would have reported nearly all of them: 1,365 findings on this repository, where `cora dead-code` has 5. All three, and the MCP tools, now run the same check. For `cora scan` and `cora review` that means `analysis.entry_point_patterns` is honored; for `cora review` also `cora: keep`, framework entry-point names and the public API of library crates. `cora.dead_code` over MCP gives the same answer from a subdirectory. The rules also hold for a file that was edited after it was indexed.
 - **`cora dead-code --min-lines` works (#893).** The option, and `min_lines` over MCP, was accepted and ignored.
 - **`cora: keep` is found where one would write it (#893):** on the line of the definition, also after a one-line body, or in the comment above the function. Before, it counted only between the opening brace and the end of that line.
