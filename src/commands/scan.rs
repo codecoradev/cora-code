@@ -174,7 +174,14 @@ pub async fn execute_scan(
     } else {
         DEFAULT_MAX_FILES_PER_BATCH
     };
-    let batches = batch_files(&files, DEFAULT_BATCH_CHAR_BUDGET, max_files_per_batch);
+    // Batches and brain context go to the judge only: without one, making them
+    // took longer than the checks themselves (#898).
+    let has_judge = matches!(judge, JudgeChoice::Llm(_));
+    let batches = if has_judge {
+        batch_files(&files, DEFAULT_BATCH_CHAR_BUDGET, max_files_per_batch)
+    } else {
+        Vec::new()
+    };
     debug!(
         batches = batches.len(),
         max_files = max_files_per_batch,
@@ -184,7 +191,7 @@ pub async fn execute_scan(
     // 4. Build brain context once for the entire scan (if use_brain enabled).
     //    Extracts defined symbols from the file list and queries the symbol
     //    index for impact analysis, affected tests, and related patterns.
-    let brain_ctx = if config.context_chain.use_brain {
+    let brain_ctx = if has_judge && config.context_chain.use_brain {
         crate::engine::review::build_scan_brain_context(
             &files,
             config.context_chain.impact_depth,

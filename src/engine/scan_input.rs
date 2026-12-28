@@ -13,6 +13,7 @@
 //! - [`ScanFile::from_entry`]: every line of a scanned file (`cora scan`, MCP
 //!   snippet check).
 
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -194,7 +195,7 @@ pub fn from_chunks(chunks: &[FileChunk]) -> Vec<ScanFile<'_>> {
 
 /// Whole-file view of every entry (file adapter).
 pub fn from_entries(entries: &[FileEntry]) -> Vec<ScanFile<'_>> {
-    entries.iter().map(ScanFile::from_entry).collect()
+    entries.par_iter().map(ScanFile::from_entry).collect()
 }
 
 #[cfg(test)]
