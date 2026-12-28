@@ -10,7 +10,10 @@ pub fn execute_completion(shell: &str) -> Result<i32> {
     })?;
 
     let mut cmd = Cli::command();
-    generate(shell, &mut cmd, "cora", &mut std::io::stdout());
+    // `generate` panics with its own message when it cannot write (#899).
+    let mut script = Vec::new();
+    generate(shell, &mut cmd, "cora", &mut script);
+    print!("{}", String::from_utf8_lossy(&script));
 
     Ok(0)
 }

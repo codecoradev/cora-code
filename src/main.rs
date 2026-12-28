@@ -57,9 +57,30 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// `cora ... | head -1` closes our output early. `println!` panics then; end
+/// without a message instead, with the status a shell shows for a program
+/// stopped by SIGPIPE (#899). Every other panic is reported as usual.
+fn exit_quietly_on_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed_pipe = info
+            .payload()
+            .downcast_ref::<String>()
+            .is_some_and(|message| {
+                message.starts_with("failed printing to std") && message.contains("Broken pipe")
+            });
+        if closed_pipe {
+            std::process::exit(141);
+        }
+        report(info);
+    }));
+}
+
 #[allow(clippy::too_many_lines)]
 #[tokio::main]
 async fn main() -> Result<()> {
+    exit_quietly_on_closed_pipe();
+
     let cli = Cli::parse();
 
     // Set up logging based on verbosity
