@@ -570,6 +570,7 @@ pub fn post_match_filter_for_path(rule_id: &str, line: &str, path: &str) -> bool
         "sec-hardcoded-secret" | "crypto/hardcoded-secret" => is_false_positive_secret(line, path),
         "bug-println" => is_cli_output_path(path),
         "bug-todo" => !is_deliberate_todo_marker(line),
+        "bug-unwrap" => unwraps_only_literal_regexes(line),
         "bug-expect" => is_invariant_expect(line),
         "sec-hardcoded-url" => is_license_text(path) || is_false_positive_url(line),
         "config/cors-wildcard" => is_false_positive_cors(line),
@@ -625,6 +626,20 @@ fn is_deliberate_todo_marker(line: &str) -> bool {
         return false;
     };
     MARKER.is_match(&line[start.start()..])
+}
+
+/// Whether every `.unwrap()` on the line follows `Regex::new` with a string
+/// literal, as the `regex` documentation recommends for a `LazyLock` (#900). The
+/// pattern is part of the program, so no input can make it fail. Returns `true`
+/// to suppress.
+fn unwraps_only_literal_regexes(line: &str) -> bool {
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r###"\bRegex::new\(\s*(?:"(?:[^"\\]|\\.)*"|r"[^"]*"|r#"(?:[^"]|"+[^"#])*"+#)\s*\)\.unwrap\(\)"###,
+        )
+        .unwrap()
+    });
+    LITERAL.is_match(line) && !LITERAL.replace_all(line, "").contains(".unwrap()")
 }
 
 /// `.expect("<message>")` with a non-empty message documents an invariant, the
@@ -1891,5 +1906,27 @@ mod tests {
             "let q = format!(\"SELECT * FROM t WHERE id = {}\", id);",
             "LICENSE"
         ));
+    }
+
+    /// #900: a literal pattern has no runtime input that could fail.
+    #[test]
+    fn unwrap_of_a_literal_regex_is_not_flagged() {
+        for line in [
+            r#"static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("a+").unwrap());"#,
+            r##"    LazyLock::new(|| Regex::new(r#"^\s*"(\w+)""#).unwrap());"##,
+            r#"let re = regex::bytes::Regex::new(r"(\d)\\").unwrap();"#,
+        ] {
+            assert!(post_match_filter("bug-unwrap", line), "{line}");
+        }
+        for line in [
+            "let re = Regex::new(&pattern).unwrap();",
+            r#"let re = Regex::new(&format!("{p}+")).unwrap();"#,
+            r#"let m = Regex::new("a+").unwrap().find(s).unwrap();"#,
+            r#"let (a, b) = (Regex::new("a+").unwrap(), x.unwrap());"#,
+            r#"let re = MyRegex::new("a+").unwrap();"#,
+            r#"let re = Regex::new("a" + b).unwrap();"#,
+        ] {
+            assert!(!post_match_filter("bug-unwrap", line), "{line}");
+        }
     }
 }
