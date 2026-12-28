@@ -102,6 +102,7 @@ src/
 │   ├── scanner.rs       # File collection for a scan
 │   ├── scan_input.rs    # "The lines of a file", for diffs and whole files
 │   ├── test_context.rs  # Which lines are test code
+│   ├── rust_code.rs     # Lines of a Rust item, read from its brackets
 │   ├── comment_context.rs   # Which lines are comments
 │   ├── security_scanner.rs  # Static security pattern matching
 │   ├── secrets_scanner.rs   # Secret/credential detection
