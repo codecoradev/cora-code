@@ -27,6 +27,7 @@ pub mod reflect;
 pub mod review;
 pub mod review_store;
 pub mod rules;
+pub(crate) mod rust_code;
 pub mod scan_input;
 pub mod scanner;
 #[cfg(test)]

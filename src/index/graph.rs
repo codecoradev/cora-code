@@ -701,19 +701,17 @@ pub struct DeadCodeResult {
 pub struct DeadCodeOptions {
     /// Include test functions (starting with `test_` or `_test`) in dead code detection.
     pub include_tests: bool,
-    /// If set, only report symbols whose span is at least this many lines long.
+    /// If set, only report symbols at least this many lines long. A symbol whose
+    /// source cannot be read is reported.
     pub min_lines: Option<u32>,
-    /// Additional entry-point method name patterns to exclude from dead-code.
-    /// Each entry is a SQL LIKE pattern (e.g. `%Handler`, `%Listener`, `%Route`).
-    /// These are checked against symbol names in addition to WELL_KNOWN_NAMES.
+    /// Additional entry-point name patterns to exclude from dead code
+    /// (`prefix*`, `*suffix`, `*part*` or an exact name, any case), in addition
+    /// to WELL_KNOWN_NAMES.
     pub entry_point_patterns: Vec<String>,
     /// Include public API surface (`pub`/`export` items) in dead code results.
     /// By default these are skipped: their purpose is external consumption,
     /// so absence of internal callers does not make them dead (#520).
     pub include_pub_api: bool,
-    /// Project root, used to read Rust sources for the `#[test]`, `cfg(test)`
-    /// and trait-impl rules. Without it only the path/name rules apply.
-    pub project_root: Option<std::path::PathBuf>,
 }
 
 /// Well-known symbol names that should not be flagged as dead code even when
@@ -871,23 +869,45 @@ const FRAMEWORK_ENTRY_SUFFIXES: &[&str] = &[
     "Provider",
 ];
 
-/// Find dead code: symbols that have no recorded callers and are not
-/// well-known names or (by default) test functions.
-///
-/// `find_dead_code` looks for `function`, `method`, and `procedure` symbols
-/// that never appear as a `callee` in the `call_graph` table for the given
-/// project. Results are ordered by file then line.
+/// Find dead code in a project: symbols that have no recorded callers and are
+/// not well-known names or (by default) test functions, trait methods or public
+/// API. Results are ordered by file then line.
 pub fn find_dead_code(
     conn: &Connection,
     project_id: i64,
+    opts: &DeadCodeOptions,
+) -> anyhow::Result<Vec<DeadCodeResult>> {
+    dead_symbols(conn, project_id, None, opts)
+}
+
+/// [`find_dead_code`] for the symbols of one file, as a review needs it. Callers
+/// are still looked up in the whole project.
+pub fn find_dead_code_in_file(
+    conn: &Connection,
+    file: &str,
+    project_id: i64,
+    opts: &DeadCodeOptions,
+) -> anyhow::Result<Vec<DeadCodeResult>> {
+    dead_symbols(conn, project_id, Some(file), opts)
+}
+
+/// The one implementation behind `cora dead-code`, `cora scan`, `cora review`
+/// and the MCP tools, so that they agree on what is dead (#893).
+///
+/// Looks for `function`, `method`, and `procedure` symbols that never appear as
+/// a `callee` in the `call_graph` table for the given project. The rules that
+/// need the source read it below the root the project was indexed at.
+fn dead_symbols(
+    conn: &Connection,
+    project_id: i64,
+    file: Option<&str>,
     opts: &DeadCodeOptions,
 ) -> anyhow::Result<Vec<DeadCodeResult>> {
     // Build the `NOT IN (...)` placeholder list for well-known names.
     let placeholders: Vec<&str> = WELL_KNOWN_NAMES.iter().map(|_| "?").collect();
     let not_in_clause = placeholders.join(", ");
 
-    // Build the base SQL. We use dynamic bind parameters: project_id (twice),
-    // then the well-known names, then optionally test-name LIKE patterns.
+    // Bind parameters: ?1 = project_id, then the well-known names, then the file.
     let mut sql = String::from(
         "SELECT s.name, s.kind, s.file, s.line, s.signature
          FROM symbols s
@@ -903,14 +923,14 @@ pub fn find_dead_code(
                WHERE cg.callee = s.name AND cg.project_id = ?1
            )",
     );
+    if file.is_some() {
+        sql.push_str(" AND s.file = ?");
+    }
 
     // Exclude test functions unless requested.
     if !opts.include_tests {
         sql.push_str(" AND s.name NOT LIKE 'test_%' AND s.name NOT LIKE '%_test'");
     }
-
-    // Exclude symbols with `// cora: keep` suppression marker in their signature.
-    sql.push_str(" AND (s.signature IS NULL OR s.signature NOT LIKE '%cora: keep%')");
 
     // Exclude framework entry-point methods by name prefix.
     for prefix in FRAMEWORK_ENTRY_PREFIXES {
@@ -922,29 +942,17 @@ pub fn find_dead_code(
         sql.push_str(&format!(" AND s.name NOT LIKE '%{suffix}'"));
     }
 
-    // Exclude user-configured entry-point patterns via post-filter below.
-    let _ = &opts.entry_point_patterns; // patterns applied in post-filter
-
-    // Optional min_lines filter — applied post-query below when span metadata
-    // becomes available. Kept for API compatibility.
-    if opts.min_lines.is_some() {
-        // Placeholder: span filtering not yet supported (no start/end_line cols)
-    }
-
     sql.push_str(" ORDER BY s.file, s.line");
 
     let mut stmt = conn.prepare(&sql)?;
 
-    // Bind parameters in order.
-    // Bind parameters: ?1 = project_id, followed by well-known names.
-    let project_id_ref = &project_id;
-
-    // rusqlite's `query_map` with `params!` macro is awkward for a dynamic
-    // number of args, so build a `Vec<&dyn rusqlite::ToSql>`.
-    let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + WELL_KNOWN_NAMES.len());
-    params_vec.push(project_id_ref);
+    let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + WELL_KNOWN_NAMES.len());
+    params_vec.push(&project_id);
     for name in WELL_KNOWN_NAMES {
         params_vec.push(name);
+    }
+    if let Some(file) = &file {
+        params_vec.push(file);
     }
 
     let rows = stmt.query_map(params_vec.as_slice(), |row| {
@@ -962,75 +970,66 @@ pub fn find_dead_code(
             reason: "no callers found".to_string(),
         })
     })?;
-
-    // Default exclusions that need more than SQL (#716).
-    let known_files = if opts.include_pub_api {
-        Default::default()
-    } else {
-        dead_filters::load_known_files(conn, project_id)?
-    };
-    let mut sources = opts
-        .project_root
-        .as_deref()
-        .map(dead_filters::SourceCache::new);
     let mut rows: Vec<DeadCodeResult> = rows.filter_map(|r| r.ok()).collect();
+
+    // Default exclusions that need more than SQL (#716), cheapest first.
+    let mut lib_crates = dead_filters::LibCrates::new(conn, project_id);
+    let root = project_root(conn, project_id);
+    let mut sources = dead_filters::SourceCache::new(std::path::Path::new(&root));
     rows.retain(|r| {
-        let sig = r.signature.as_deref().unwrap_or("");
-        let is_rust = r.file.ends_with(".rs");
         if !opts.include_tests && dead_filters::is_test_path(&r.file) {
             return false;
         }
-        if dead_filters::is_called_by_syntax(&r.name) {
+        if dead_filters::is_called_by_syntax(&r.name)
+            || matches_entry_point(&r.name, &opts.entry_point_patterns)
+        {
             return false;
         }
+        let sig = r.signature.as_deref().unwrap_or("");
+        let is_rust = r.file.ends_with(".rs");
         // Public API: a Rust `pub` item is external surface only when its
         // crate has a lib target; in a bin-only crate nothing is consumed
         // from outside. `export` (TS/JS) is always public.
         if !opts.include_pub_api && dead_filters::is_public_signature(sig) {
-            let exposed = if is_rust && !sig.trim_start().starts_with("export ") {
-                dead_filters::lib_root_for(&r.file).is_some_and(|l| known_files.contains(&l))
-            } else {
-                true
-            };
-            if exposed {
+            let is_export = !is_rust || sig.trim_start().starts_with("export ");
+            if is_export || lib_crates.contains(&r.file) {
                 return false;
             }
         }
-        if is_rust
-            && let Some(ctx) = sources
-                .as_mut()
-                .and_then(|s| s.rust_context(&r.file, r.line))
-        {
+        if sig.contains(dead_filters::KEEP_MARKER) || sources.is_kept(&r.file, r.line, &r.name) {
+            return false;
+        }
+        if is_rust && let Some(ctx) = sources.rust_context(&r.file, r.line, &r.name) {
             // Trait methods are reached through dispatch: always skipped.
             if ctx.is_trait_method || (ctx.is_test && !opts.include_tests) {
                 return false;
             }
         }
-        true
-    });
-
-    // Post-filter by user-configured entry_point_patterns (safe LIKE matching).
-    let results: Vec<DeadCodeResult> = rows
-        .into_iter()
-        .filter(|r| {
-            // Skip if any user pattern matches
-            let name_lower = r.name.to_lowercase();
-            !opts.entry_point_patterns.iter().any(|p| {
-                // Simple glob-like matching: prefix*, *suffix, or exact
-                if p.starts_with('*') && p.ends_with('*') && p.len() > 2 {
-                    name_lower.contains(&p[1..p.len() - 1].to_lowercase())
-                } else if let Some(suffix) = p.strip_prefix('*') {
-                    name_lower.ends_with(&suffix.to_lowercase())
-                } else if let Some(prefix) = p.strip_suffix('*') {
-                    name_lower.starts_with(&prefix.to_lowercase())
-                } else {
-                    name_lower == p.to_lowercase()
-                }
-            })
+        opts.min_lines.is_none_or(|min| {
+            sources
+                .line_count(&r.file, r.line, &r.name)
+                .is_none_or(|lines| lines >= min)
         })
-        .collect();
+    });
+    Ok(rows)
+}
 
-    Ok(results)
+/// Whether a user-configured entry-point pattern names this symbol. Simple
+/// glob-like matching: `prefix*`, `*suffix`, `*part*` or exact.
+fn matches_entry_point(name: &str, patterns: &[String]) -> bool {
+    let name = name.to_lowercase();
+    patterns.iter().any(|p| {
+        let p = p.to_lowercase();
+        if p.starts_with('*') && p.ends_with('*') && p.len() > 2 {
+            name.contains(&p[1..p.len() - 1])
+        } else if let Some(suffix) = p.strip_prefix('*') {
+            name.ends_with(suffix)
+        } else if let Some(prefix) = p.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            name == p
+        }
+    })
 }
 
 /// Result of unused import analysis for a single file.
@@ -1110,92 +1109,6 @@ fn project_root(conn: &Connection, project_id: i64) -> String {
         |r| r.get(0),
     )
     .unwrap_or_default()
-}
-
-/// Find dead code (symbols with no callers) within a specific file.
-///
-/// Unlike the standalone `find_dead_code` which scans the whole project,
-/// this function is scoped to changed files for use in review context.
-pub fn find_dead_code_in_file(
-    conn: &Connection,
-    file: &str,
-    project_id: i64,
-    include_tests: bool,
-) -> anyhow::Result<Vec<DeadCodeResult>> {
-    let mut sql = String::from(
-        "SELECT s.name, s.kind, s.file, s.line, s.signature
-         FROM symbols s
-         WHERE s.file = ?1
-           AND s.project_id = ?2
-           AND s.kind IN ('function', 'method', 'procedure')
-           AND s.name NOT IN (",
-    );
-
-    let placeholders: Vec<&str> = WELL_KNOWN_NAMES.iter().map(|_| "?").collect();
-    sql.push_str(&placeholders.join(", "));
-    sql.push_str(
-        ")
-           AND NOT EXISTS (
-               SELECT 1 FROM call_graph cg
-               WHERE cg.callee = s.name AND cg.project_id = ?2
-           )",
-    );
-
-    if !include_tests {
-        sql.push_str(" AND s.name NOT LIKE 'test_%' AND s.name NOT LIKE '%_test'");
-    }
-
-    sql.push_str(" ORDER BY s.line");
-
-    let mut stmt = conn.prepare(&sql)?;
-
-    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> =
-        Vec::with_capacity(2 + WELL_KNOWN_NAMES.len());
-    params_vec.push(Box::new(file.to_string()));
-    params_vec.push(Box::new(project_id));
-    for name in WELL_KNOWN_NAMES {
-        params_vec.push(Box::new(*name));
-    }
-
-    let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
-
-    let rows = stmt.query_map(params_refs.as_slice(), |row| {
-        let name: String = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let file: String = row.get(2)?;
-        let line: u32 = row.get::<_, i64>(3)? as u32;
-        let signature: Option<String> = row.get(4)?;
-        Ok(DeadCodeResult {
-            name,
-            kind,
-            file,
-            line,
-            signature,
-            reason: "no callers found".to_string(),
-        })
-    })?;
-
-    let mut dead: Vec<DeadCodeResult> = rows.filter_map(|r| r.ok()).collect();
-
-    // Inline tests and trait methods are indexed (#877) but never have a caller
-    // in the call graph: the same rules as `find_dead_code` keep them out.
-    // Without a readable source, `rust_context` is `None` and the symbol stays.
-    let root = project_root(conn, project_id);
-    let mut sources = dead_filters::SourceCache::new(std::path::Path::new(&root));
-    dead.retain(|d| {
-        if dead_filters::is_called_by_syntax(&d.name)
-            || (!include_tests && dead_filters::is_test_path(&d.file))
-        {
-            return false;
-        }
-        if !d.file.ends_with(".rs") {
-            return true;
-        }
-        sources
-            .rust_context(&d.file, d.line)
-            .is_none_or(|ctx| !ctx.is_trait_method && (include_tests || !ctx.is_test))
-    });
-    Ok(dead)
 }
 
 #[cfg(test)]
@@ -1894,11 +1807,16 @@ mod tests {
         let pid = ensure_project(&conn, dir.path()).unwrap();
         index_file(&conn, pid, "src/a.rs", src, "rs").unwrap();
         let names = |include_tests| -> Vec<String> {
-            find_dead_code_in_file(&conn, "src/a.rs", pid, include_tests)
-                .unwrap()
-                .into_iter()
-                .map(|d| d.name)
-                .collect()
+            {
+                let opts = DeadCodeOptions {
+                    include_tests,
+                    ..Default::default()
+                };
+                find_dead_code_in_file(&conn, "src/a.rs", pid, &opts).unwrap()
+            }
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
         };
         assert_eq!(names(false), vec!["orphan"]);
         assert_eq!(names(true), vec!["orphan", "unused_fixture", "adds_up"]);
@@ -1907,20 +1825,17 @@ mod tests {
     /// Index `files` (path, source) under a temp project root and return the
     /// dead-code names for `opts`.
     fn dead_names(files: &[(&str, &str)], opts: DeadCodeOptions) -> Vec<String> {
-        use super::super::index_file;
+        use super::super::{ensure_project, index_file};
         let dir = tempfile::tempdir().unwrap();
         let conn = mem_conn();
-        let pid = test_project(&conn);
+        let pid = ensure_project(&conn, dir.path()).unwrap();
         for (path, src) in files {
             let full = dir.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, src).unwrap();
-            index_file(&conn, pid, path, src, "rs").unwrap();
+            let ext = path.rsplit('.').next().unwrap();
+            index_file(&conn, pid, path, src, ext).unwrap();
         }
-        let opts = DeadCodeOptions {
-            project_root: Some(dir.path().to_path_buf()),
-            ..opts
-        };
         find_dead_code(&conn, pid, &opts)
             .unwrap()
             .into_iter()
@@ -2018,10 +1933,10 @@ impl R {
         assert!(names.contains(&"lonely".to_string()), "{names:?}");
     }
 
-    /// Regression: without the project root the source rules cannot run, but
+    /// Regression: without readable sources the source rules cannot run, but
     /// the path rule still applies.
     #[test]
-    fn test_dead_code_without_root_keeps_path_rules() {
+    fn test_dead_code_without_sources_keeps_path_rules() {
         use super::super::index_file;
         let conn = mem_conn();
         let pid = test_project(&conn);
@@ -2060,5 +1975,150 @@ impl R {
             },
         );
         assert!(names.contains(&"api_item".to_string()), "{names:?}");
+    }
+
+    /// #893: `cora: keep` counts on the definition line and in the comment or
+    /// attributes directly above it.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_honors_the_keep_marker() {
+        let rust = "\
+fn one_line() {} // cora: keep
+
+// Called from the FFI side.
+// cora: keep
+#[inline]
+fn below_comment() {
+    let _ = 1;
+}
+
+fn in_signature() { // cora: keep
+    let _ = 1;
+}
+
+// cora: keep
+
+fn after_blank_line() {}
+
+fn inside_only() {
+    // cora: keep
+}
+";
+        let python = "\
+# cora: keep
+@decorated
+def kept():
+    pass
+
+
+def orphan():
+    pass
+";
+        let names = dead_names(
+            &[("src/main.rs", rust), ("app.py", python)],
+            DeadCodeOptions::default(),
+        );
+        assert_eq!(names, ["orphan", "after_blank_line", "inside_only"]);
+    }
+
+    /// #893: `min_lines` was accepted and ignored.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_min_lines_drops_shorter_functions() {
+        let rust = "\
+fn one_line() {}
+
+fn three_lines() {
+    let _ = 1;
+}
+
+fn six_lines(
+    a: u8,
+) -> u8
+{
+    a
+}
+
+fn five_lines() -> &'static str {
+    r#\"
+text at the margin
+\"#
+}
+";
+        let python = "\
+def two_lines():
+    pass
+
+
+def five_lines_py(
+    a,
+):
+
+    return a
+
+
+X = 1
+";
+        let files = [("src/main.rs", rust), ("app.py", python)];
+        let dead = |min_lines| {
+            dead_names(
+                &files,
+                DeadCodeOptions {
+                    min_lines,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(dead(None).len(), 6);
+        assert_eq!(
+            dead(Some(3)),
+            ["five_lines_py", "three_lines", "six_lines", "five_lines"]
+        );
+        assert_eq!(dead(Some(5)), ["five_lines_py", "six_lines", "five_lines"]);
+        assert_eq!(dead(Some(6)), ["six_lines"]);
+    }
+
+    /// #893: in a review the index can be older than the file. The source rules
+    /// then read the wrong line and reported a test as dead code.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_finds_functions_that_moved_since_the_index_was_built() {
+        use super::super::{ensure_project, index_file};
+        let src = "\
+// cora: keep
+fn kept() {}
+
+fn orphan() {
+    let _ = 1;
+}
+
+impl Shape for Square {
+    fn area(&self) -> u8 {
+        0
+    }
+}
+
+#[cfg(test)]
+fn gated() {}
+
+#[test]
+fn adds_up() {}
+";
+        let dir = tempfile::tempdir().unwrap();
+        let conn = mem_conn();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        index_file(&conn, pid, "main.rs", src, "rs").unwrap();
+        let opts = DeadCodeOptions {
+            min_lines: Some(3),
+            ..Default::default()
+        };
+        for added in ["", "\n", "fn added() {}\n\n", "use a::b;\n\n\n\n\n\n\n"] {
+            std::fs::write(dir.path().join("main.rs"), format!("{added}{src}")).unwrap();
+            for opts in [&opts, &DeadCodeOptions::default()] {
+                let dead = find_dead_code(&conn, pid, opts).unwrap();
+                let names: Vec<_> = dead.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["orphan"], "{added:?}");
+            }
+        }
     }
 }

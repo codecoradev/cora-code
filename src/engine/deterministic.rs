@@ -96,6 +96,7 @@ pub fn run(
         max,
         &skip,
         config.scan_keep_generated,
+        &config.analysis.entry_point_patterns,
     );
 
     DeterministicReport {
