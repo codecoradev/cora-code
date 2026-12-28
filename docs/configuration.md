@@ -860,7 +860,7 @@ analysis:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `entry_point_patterns` | `[]` | Glob patterns identifying entry-point symbols (used by `dead-code`, `trace`, and `arch` commands to avoid false positives on intentionally-unreachable functions) |
+| `entry_point_patterns` | `[]` | Glob patterns identifying entry-point symbols (used by the `dead-code`, `scan`, `review`, `trace`, and `arch` commands to avoid false positives on intentionally-unreachable functions) |
 
 ## Tech Debt Tracker
 

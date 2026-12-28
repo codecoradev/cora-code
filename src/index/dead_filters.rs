@@ -5,7 +5,7 @@
 //! methods) read the Rust source at query time, only for the few symbols that
 //! already survived the SQL filter. Path rules and visibility need no source.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// True for files that hold tests: a `tests`/`test`/`__tests__`/`spec`
@@ -132,11 +132,132 @@ impl SourceCache {
             .as_ref()
     }
 
-    /// Whether the fn defined at 1-based `line` of `file` is test-only code or
-    /// a trait method. `None` when the source cannot be read.
-    pub(crate) fn rust_context(&mut self, file: &str, line: u32) -> Option<RustContext> {
+    /// Whether the fn `name`, indexed at 1-based `line` of `file`, is test-only
+    /// code or a trait method. `None` when the source cannot be read.
+    pub(crate) fn rust_context(
+        &mut self,
+        file: &str,
+        line: u32,
+        name: &str,
+    ) -> Option<RustContext> {
         let lines = self.lines(file)?;
-        Some(rust_context(lines, line))
+        Some(rust_context(lines, current_line(lines, line, name)))
+    }
+
+    /// Whether [`KEEP_MARKER`] stands on the definition of `name`, or in the
+    /// comments and attributes directly above it.
+    pub(crate) fn is_kept(&mut self, file: &str, line: u32, name: &str) -> bool {
+        let Some(lines) = self.lines(file) else {
+            return false;
+        };
+        is_kept_at(lines, current_line(lines, line, name))
+    }
+
+    /// Lines of the function `name`, from its definition to its end. `None`
+    /// when the source cannot be read.
+    pub(crate) fn line_count(&mut self, file: &str, line: u32, name: &str) -> Option<u32> {
+        let ext = file.rsplit('.').next().unwrap_or("");
+        let lines = self.lines(file)?;
+        let line = current_line(lines, line, name);
+        let body = lines.get((line as usize).saturating_sub(1)..)?;
+        u32::try_from(function_lines(body, ext)).ok()
+    }
+}
+
+/// The 1-based line where the definition of `name` starts in the file as it is
+/// now. In a review the index can be older than the file, so when the definition
+/// is not at its indexed `line`, the nearest line with `name` counts: a function
+/// without callers is hardly named anywhere else.
+fn current_line(lines: &[String], line: u32, name: &str) -> u32 {
+    let is_word = |c: char| c == '_' || c.is_alphanumeric();
+    let named = (1..)
+        .zip(lines)
+        .filter(|(_, l)| l.split(|c: char| !is_word(c)).any(|w| w == name))
+        .map(|(n, _)| n)
+        .min_by_key(|n: &u32| n.abs_diff(line));
+    let Some(named) = named else {
+        return line;
+    };
+    // A definition can start above its name: a C return type on its own line.
+    let starts_above = line < named
+        && lines[(line as usize).saturating_sub(1)..named as usize - 1]
+            .iter()
+            .all(|l| {
+                !l.trim().is_empty() && !l.contains(['{', '}', ';']) && !is_comment_or_attr(l)
+            });
+    if starts_above { line } else { named }
+}
+
+/// A comment, attribute or decorator line in any of the indexed languages.
+fn is_comment_or_attr(line: &str) -> bool {
+    let line = line.trim_start();
+    ["//", "#", "/*", "*", "--", "@"]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
+fn is_kept_at(lines: &[String], line: u32) -> bool {
+    let at = (line as usize).saturating_sub(1);
+    let above = lines[..at.min(lines.len())]
+        .iter()
+        .rev()
+        .take_while(|l| is_comment_or_attr(l));
+    lines
+        .get(at)
+        .into_iter()
+        .chain(above)
+        .any(|l| l.contains(KEEP_MARKER))
+}
+
+/// Comment that keeps a function out of the dead-code results.
+pub(crate) const KEEP_MARKER: &str = "cora: keep";
+
+/// Number of lines of the function that starts at `lines[0]`, read from the
+/// indentation. An estimate: where the end is not found, the rest of the file
+/// counts, so that `min_lines` reports the function rather than hide it.
+fn function_lines(lines: &[String], ext: &str) -> usize {
+    let Some(first) = lines.first() else {
+        return 0;
+    };
+    let own = indent(first);
+    let code = first.split(" //").next().unwrap_or("").trim_end();
+    let same_indent = |l: &String| indent(l) == own;
+    let closed_by = |closer: &str| {
+        lines[1..]
+            .iter()
+            .position(|l| same_indent(l) && l.trim_start().starts_with(closer))
+            .map_or(lines.len(), |i| i + 2)
+    };
+    match ext {
+        "py" => {
+            // Ends before the next line that is not indented deeper; a `)` there
+            // still closes the parameters. Blank and comment lines at the end do
+            // not count, and text in a `"""` string has any indentation.
+            let mut count = 1;
+            let mut in_string = false;
+            for (i, l) in lines.iter().enumerate().skip(1) {
+                let quotes = l.matches(r#"""""#).count() + l.matches("'''").count();
+                let was_in_string = in_string;
+                in_string ^= quotes % 2 == 1;
+                if was_in_string {
+                    count = i + 1;
+                    continue;
+                }
+                let t = l.trim_start();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if indent(l) <= own && !(same_indent(l) && t.starts_with(')')) {
+                    break;
+                }
+                count = i + 1;
+            }
+            count
+        }
+        "rb" | "lua" if first.trim_end().ends_with(" end") => 1,
+        "rb" | "lua" => closed_by("end"),
+        _ if code.ends_with('}') || code.ends_with(';') => 1,
+        _ => closed_by("}"),
     }
 }
 
@@ -283,17 +404,42 @@ fn rust_context(lines: &[String], line: u32) -> RustContext {
     ctx
 }
 
-/// Set of project file paths, for lib-crate detection.
-pub(crate) fn load_known_files(
-    conn: &rusqlite::Connection,
+/// Which crates of a project have a lib target, looked up once per crate.
+pub(crate) struct LibCrates<'a> {
+    conn: &'a rusqlite::Connection,
     project_id: i64,
-) -> anyhow::Result<HashSet<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT path FROM files WHERE project_id = ?1
-         UNION SELECT DISTINCT file FROM symbols WHERE project_id = ?1",
-    )?;
-    let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    known: HashMap<String, bool>,
+}
+
+impl<'a> LibCrates<'a> {
+    pub(crate) fn new(conn: &'a rusqlite::Connection, project_id: i64) -> Self {
+        Self {
+            conn,
+            project_id,
+            known: HashMap::new(),
+        }
+    }
+
+    /// Whether the crate that holds the Rust source `file` has a `lib.rs`.
+    pub(crate) fn contains(&mut self, file: &str) -> bool {
+        let Some(lib) = lib_root_for(file) else {
+            return false;
+        };
+        if let Some(known) = self.known.get(&lib) {
+            return *known;
+        }
+        let found = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM files WHERE project_id = ?1 AND path = ?2)
+                     OR EXISTS (SELECT 1 FROM symbols WHERE project_id = ?1 AND file = ?2)",
+                rusqlite::params![self.project_id, lib],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        self.known.insert(lib, found);
+        found
+    }
 }
 
 #[cfg(test)]
@@ -487,5 +633,38 @@ impl Runner {
         let c = rust_context(&l, line as u32 + 1);
         assert!(!c.is_trait_method);
         assert!(!c.is_test);
+    }
+
+    /// Text and comments at the margin do not end a Python function: the count
+    /// would be too low and `min_lines` would hide the function.
+    #[test]
+    fn python_function_length_ignores_text_at_the_margin() {
+        let count = |src: &str| {
+            let lines: Vec<String> = src.lines().map(str::to_string).collect();
+            function_lines(&lines, "py")
+        };
+        assert_eq!(
+            count("def f():\n    q = \"\"\"\nSELECT 1\n\"\"\"\n    return q\n\nX = 1\n"),
+            5
+        );
+        assert_eq!(
+            count("def f():\n    a()\n# old\n    b()\n\n# next\ndef g():\n"),
+            4
+        );
+        assert_eq!(count("def f():\n    \"\"\"One line.\"\"\"\nX = 1\n"), 2);
+    }
+
+    #[test]
+    fn a_definition_is_found_where_it_is_now() {
+        let at = |src: &str, line| {
+            let lines: Vec<String> = src.lines().map(str::to_string).collect();
+            current_line(&lines, line, "foo")
+        };
+        assert_eq!(at("fn foo() {}\n", 1), 1);
+        assert_eq!(at("static int\nfoo(void)\n{\n}\n", 1), 1, "C return type");
+        assert_eq!(at("\n#[test]\nfn foo() {}\n", 2), 3, "moved down");
+        assert_eq!(at("fn bar() {}\nfn foo() {}\n", 1), 2, "not another fn");
+        assert_eq!(at("fn foo() {}\n// end\n", 9), 1, "moved up, past the end");
+        assert_eq!(at("fn foobar() {}\n", 1), 1, "gone");
     }
 }

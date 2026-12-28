@@ -204,6 +204,16 @@ pub fn scan_unused_imports(
         },
     )
 }
+
+/// Dead-code options of `cora review` and `cora scan`: the defaults of
+/// `cora dead-code` with the project's `analysis.entry_point_patterns`.
+fn dead_code_options(entry_point_patterns: &[String]) -> graph::DeadCodeOptions {
+    graph::DeadCodeOptions {
+        entry_point_patterns: entry_point_patterns.to_vec(),
+        ..Default::default()
+    }
+}
+
 /// Scan for dead code (unreachable symbols) in changed files using the symbol index.
 ///
 /// For each changed file, finds functions/methods with zero callers in the
@@ -221,7 +231,9 @@ pub fn scan_dead_code_in_review(
     max_findings: usize,
     skip_patterns: &[String],
     keep_generated: bool,
+    entry_point_patterns: &[String],
 ) -> DeadCodeFindings {
+    let opts = dead_code_options(entry_point_patterns);
     let select = FileSelect {
         skip_deleted: true,
         require_additions: false,
@@ -236,7 +248,7 @@ pub fn scan_dead_code_in_review(
         skip_patterns,
         select,
         |conn, project_id, file, chunk, findings| match graph::find_dead_code_in_file(
-            conn, file, project_id, false,
+            conn, file, project_id, &opts,
         ) {
             Ok(dead) => {
                 if !keep_generated && is_generated_file(file, &generated_header_source(chunk)) {
@@ -560,6 +572,7 @@ pub fn scan_project_index(
     max_findings: usize,
     skip_patterns: &[String],
     keep_generated: bool,
+    entry_point_patterns: &[String],
 ) -> ProjectIndexFindings {
     use crate::engine::ReviewIssue;
 
@@ -620,7 +633,7 @@ pub fn scan_project_index(
 
     // Scan for dead code in the indexed project. Generated files are excluded
     // from this family only (#856): unused imports above still report on them.
-    let opts = graph::DeadCodeOptions::default();
+    let opts = dead_code_options(entry_point_patterns);
     let mut suppressed = 0usize;
     let generated: std::collections::HashSet<&str> = files
         .iter()
@@ -734,7 +747,8 @@ mod tests {
     fn scan_dead_code_no_index_graceful() {
         let chunks = vec![make_chunk("src/main.rs", "+fn foo() {}")];
         let findings =
-            scan_dead_code_in_review(&IndexBridge::unavailable(), &chunks, 10, &[], false).findings;
+            scan_dead_code_in_review(&IndexBridge::unavailable(), &chunks, 10, &[], false, &[])
+                .findings;
         assert!(
             findings.is_empty(),
             "should gracefully return empty without index"
@@ -1289,7 +1303,7 @@ mod tests {
             deleted_chunk("src/gone.rs"),
             chunk_lines("src/live.rs", &[("+", "fn orphan() {}")]),
         ];
-        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false).findings;
+        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[]).findings;
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "src/live.rs");
     }
@@ -1303,7 +1317,7 @@ mod tests {
             chunk_lines("src/c.test.rs", &[("+", "x")]),
         ];
         let skip = vec!["gen/**".to_string(), "*.test.rs".to_string()];
-        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &skip, false).findings;
+        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &skip, false, &[]).findings;
         let files: Vec<_> = findings.iter().map(|f| f.file.as_str()).collect();
         assert_eq!(files, ["src/a.rs"]);
     }
@@ -1316,7 +1330,7 @@ mod tests {
             chunk_lines("src/a.rs", &[("+", "y")]),
         ];
         assert_eq!(
-            scan_dead_code_in_review(&bridge, &chunks, 10, &[], false)
+            scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[])
                 .findings
                 .len(),
             1
@@ -1332,7 +1346,7 @@ mod tests {
             chunk_lines("src/c.rs", &[("+", "x")]),
         ];
         assert_eq!(
-            scan_dead_code_in_review(&bridge, &chunks, 2, &[], false)
+            scan_dead_code_in_review(&bridge, &chunks, 2, &[], false, &[])
                 .findings
                 .len(),
             2
@@ -1534,7 +1548,7 @@ mod tests {
             chunk_lines("lib/l10n/app_localizations_en.g.dart", &[("+", L10N)]),
             chunk_lines("lib/l10n/messages.dart", &[("+", "class Messages {}")]),
         ];
-        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false);
+        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[]);
         let files: Vec<&str> = out.findings.iter().map(|f| f.file.as_str()).collect();
         assert!(
             !files.contains(&"lib/l10n/app_localizations_en.g.dart"),
@@ -1560,7 +1574,7 @@ mod tests {
                 &[("+", "// talks about generated code in a later comment")],
             ),
         ];
-        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false);
+        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[]);
         assert_eq!(out.findings.len(), 1, "{:?}", out.findings);
         assert_eq!(out.findings[0].file, "lib/plain.dart");
         assert_eq!(out.suppressed_generated, 1);
@@ -1573,7 +1587,7 @@ mod tests {
             "lib/l10n/app_localizations_en.g.dart",
             &[("+", L10N)],
         )];
-        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], true);
+        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], true, &[]);
         assert_eq!(out.findings.len(), 1);
         assert_eq!(out.suppressed_generated, 0);
         assert!(suppression_note(out.suppressed_generated).is_none());
@@ -1604,7 +1618,7 @@ mod tests {
             content: "class Live {}".to_string(),
             lines: 1,
         }];
-        let out = scan_project_index(&bridge, &selection, usize::MAX, &[], false);
+        let out = scan_project_index(&bridge, &selection, usize::MAX, &[], false, &[]);
         assert_eq!(out.findings.len(), 1, "only the non-generated file reports");
         assert_eq!(out.findings[0].file, "lib/live.dart");
         assert_eq!(out.suppressed_generated_dead, 1);
