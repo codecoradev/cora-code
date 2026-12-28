@@ -996,10 +996,10 @@ fn dead_symbols(
                 return false;
             }
         }
-        if sig.contains(dead_filters::KEEP_MARKER) || sources.is_kept(&r.file, r.line) {
+        if sig.contains(dead_filters::KEEP_MARKER) || sources.is_kept(&r.file, r.line, &r.name) {
             return false;
         }
-        if is_rust && let Some(ctx) = sources.rust_context(&r.file, r.line) {
+        if is_rust && let Some(ctx) = sources.rust_context(&r.file, r.line, &r.name) {
             // Trait methods are reached through dispatch: always skipped.
             if ctx.is_trait_method || (ctx.is_test && !opts.include_tests) {
                 return false;
@@ -1007,7 +1007,7 @@ fn dead_symbols(
         }
         opts.min_lines.is_none_or(|min| {
             sources
-                .line_count(&r.file, r.line)
+                .line_count(&r.file, r.line, &r.name)
                 .is_none_or(|lines| lines >= min)
         })
     });
@@ -2076,5 +2076,49 @@ X = 1
         );
         assert_eq!(dead(Some(5)), ["five_lines_py", "six_lines", "five_lines"]);
         assert_eq!(dead(Some(6)), ["six_lines"]);
+    }
+
+    /// #893: in a review the index can be older than the file. The source rules
+    /// then read the wrong line and reported a test as dead code.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_finds_functions_that_moved_since_the_index_was_built() {
+        use super::super::{ensure_project, index_file};
+        let src = "\
+// cora: keep
+fn kept() {}
+
+fn orphan() {
+    let _ = 1;
+}
+
+impl Shape for Square {
+    fn area(&self) -> u8 {
+        0
+    }
+}
+
+#[cfg(test)]
+fn gated() {}
+
+#[test]
+fn adds_up() {}
+";
+        let dir = tempfile::tempdir().unwrap();
+        let conn = mem_conn();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        index_file(&conn, pid, "main.rs", src, "rs").unwrap();
+        let opts = DeadCodeOptions {
+            min_lines: Some(3),
+            ..Default::default()
+        };
+        for added in ["", "\n", "fn added() {}\n\n", "use a::b;\n\n\n\n\n\n\n"] {
+            std::fs::write(dir.path().join("main.rs"), format!("{added}{src}")).unwrap();
+            for opts in [&opts, &DeadCodeOptions::default()] {
+                let dead = find_dead_code(&conn, pid, opts).unwrap();
+                let names: Vec<_> = dead.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["orphan"], "{added:?}");
+            }
+        }
     }
 }

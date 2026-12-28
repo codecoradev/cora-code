@@ -132,41 +132,81 @@ impl SourceCache {
             .as_ref()
     }
 
-    /// Whether the fn defined at 1-based `line` of `file` is test-only code or
-    /// a trait method. `None` when the source cannot be read.
-    pub(crate) fn rust_context(&mut self, file: &str, line: u32) -> Option<RustContext> {
+    /// Whether the fn `name`, indexed at 1-based `line` of `file`, is test-only
+    /// code or a trait method. `None` when the source cannot be read.
+    pub(crate) fn rust_context(
+        &mut self,
+        file: &str,
+        line: u32,
+        name: &str,
+    ) -> Option<RustContext> {
         let lines = self.lines(file)?;
-        Some(rust_context(lines, line))
+        Some(rust_context(lines, current_line(lines, line, name)))
     }
 
-    /// Whether [`KEEP_MARKER`] stands on the definition at 1-based `line`, or in
-    /// the comments and attributes directly above it.
-    pub(crate) fn is_kept(&mut self, file: &str, line: u32) -> bool {
+    /// Whether [`KEEP_MARKER`] stands on the definition of `name`, or in the
+    /// comments and attributes directly above it.
+    pub(crate) fn is_kept(&mut self, file: &str, line: u32, name: &str) -> bool {
         let Some(lines) = self.lines(file) else {
             return false;
         };
-        let at = (line as usize).saturating_sub(1);
-        let above = lines[..at.min(lines.len())].iter().rev().take_while(|l| {
-            let l = l.trim_start();
-            ["//", "#", "/*", "*", "--", "@"]
-                .iter()
-                .any(|p| l.starts_with(p))
-        });
-        lines
-            .get(at)
-            .into_iter()
-            .chain(above)
-            .any(|l| l.contains(KEEP_MARKER))
+        is_kept_at(lines, current_line(lines, line, name))
     }
 
-    /// Lines of the function defined at 1-based `line` of `file`, from its
-    /// definition to its end. `None` when the source cannot be read.
-    pub(crate) fn line_count(&mut self, file: &str, line: u32) -> Option<u32> {
+    /// Lines of the function `name`, from its definition to its end. `None`
+    /// when the source cannot be read.
+    pub(crate) fn line_count(&mut self, file: &str, line: u32, name: &str) -> Option<u32> {
         let ext = file.rsplit('.').next().unwrap_or("");
         let lines = self.lines(file)?;
+        let line = current_line(lines, line, name);
         let body = lines.get((line as usize).saturating_sub(1)..)?;
         u32::try_from(function_lines(body, ext)).ok()
     }
+}
+
+/// The 1-based line where the definition of `name` starts in the file as it is
+/// now. In a review the index can be older than the file, so when the definition
+/// is not at its indexed `line`, the nearest line with `name` counts: a function
+/// without callers is hardly named anywhere else.
+fn current_line(lines: &[String], line: u32, name: &str) -> u32 {
+    let is_word = |c: char| c == '_' || c.is_alphanumeric();
+    let named = (1..)
+        .zip(lines)
+        .filter(|(_, l)| l.split(|c: char| !is_word(c)).any(|w| w == name))
+        .map(|(n, _)| n)
+        .min_by_key(|n: &u32| n.abs_diff(line));
+    let Some(named) = named else {
+        return line;
+    };
+    // A definition can start above its name: a C return type on its own line.
+    let starts_above = line < named
+        && lines[(line as usize).saturating_sub(1)..named as usize - 1]
+            .iter()
+            .all(|l| {
+                !l.trim().is_empty() && !l.contains(['{', '}', ';']) && !is_comment_or_attr(l)
+            });
+    if starts_above { line } else { named }
+}
+
+/// A comment, attribute or decorator line in any of the indexed languages.
+fn is_comment_or_attr(line: &str) -> bool {
+    let line = line.trim_start();
+    ["//", "#", "/*", "*", "--", "@"]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
+fn is_kept_at(lines: &[String], line: u32) -> bool {
+    let at = (line as usize).saturating_sub(1);
+    let above = lines[..at.min(lines.len())]
+        .iter()
+        .rev()
+        .take_while(|l| is_comment_or_attr(l));
+    lines
+        .get(at)
+        .into_iter()
+        .chain(above)
+        .any(|l| l.contains(KEEP_MARKER))
 }
 
 /// Comment that keeps a function out of the dead-code results.
@@ -612,5 +652,19 @@ impl Runner {
             4
         );
         assert_eq!(count("def f():\n    \"\"\"One line.\"\"\"\nX = 1\n"), 2);
+    }
+
+    #[test]
+    fn a_definition_is_found_where_it_is_now() {
+        let at = |src: &str, line| {
+            let lines: Vec<String> = src.lines().map(str::to_string).collect();
+            current_line(&lines, line, "foo")
+        };
+        assert_eq!(at("fn foo() {}\n", 1), 1);
+        assert_eq!(at("static int\nfoo(void)\n{\n}\n", 1), 1, "C return type");
+        assert_eq!(at("\n#[test]\nfn foo() {}\n", 2), 3, "moved down");
+        assert_eq!(at("fn bar() {}\nfn foo() {}\n", 1), 2, "not another fn");
+        assert_eq!(at("fn foo() {}\n// end\n", 9), 1, "moved up, past the end");
+        assert_eq!(at("fn foobar() {}\n", 1), 1, "gone");
     }
 }
