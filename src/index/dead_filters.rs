@@ -170,9 +170,17 @@ impl SourceCache {
 /// without callers is hardly named anywhere else.
 fn current_line(lines: &[String], line: u32, name: &str) -> u32 {
     let is_word = |c: char| c == '_' || c.is_alphanumeric();
+    let has_name = |l: &String| {
+        // The cheap check first: hardly any line of a file has the name.
+        l.contains(name) && l.split(|c: char| !is_word(c)).any(|w| w == name)
+    };
+    let indexed = lines.get((line as usize).saturating_sub(1));
+    if indexed.is_some_and(has_name) {
+        return line;
+    }
     let named = (1..)
         .zip(lines)
-        .filter(|(_, l)| l.split(|c: char| !is_word(c)).any(|w| w == name))
+        .filter(|(_, l)| has_name(l))
         .map(|(n, _)| n)
         .min_by_key(|n: &u32| n.abs_diff(line));
     let Some(named) = named else {
