@@ -173,8 +173,8 @@ impl SourceCache {
 pub(crate) const KEEP_MARKER: &str = "cora: keep";
 
 /// Number of lines of the function that starts at `lines[0]`, read from the
-/// indentation. Where the end is not found the count is too high, never too
-/// low, so that a `min_lines` filter does not hide a function by mistake.
+/// indentation. An estimate: where the end is not found, the rest of the file
+/// counts, so that `min_lines` reports the function rather than hide it.
 fn function_lines(lines: &[String], ext: &str) -> usize {
     let Some(first) = lines.first() else {
         return 0;
@@ -191,13 +191,23 @@ fn function_lines(lines: &[String], ext: &str) -> usize {
     match ext {
         "py" => {
             // Ends before the next line that is not indented deeper; a `)` there
-            // still closes the parameters. Blank lines at the end do not count.
+            // still closes the parameters. Blank and comment lines at the end do
+            // not count, and text in a `"""` string has any indentation.
             let mut count = 1;
+            let mut in_string = false;
             for (i, l) in lines.iter().enumerate().skip(1) {
-                if l.trim().is_empty() {
+                let quotes = l.matches(r#"""""#).count() + l.matches("'''").count();
+                let was_in_string = in_string;
+                in_string ^= quotes % 2 == 1;
+                if was_in_string {
+                    count = i + 1;
                     continue;
                 }
-                if indent(l) <= own && !(same_indent(l) && l.trim_start().starts_with(')')) {
+                let t = l.trim_start();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if indent(l) <= own && !(same_indent(l) && t.starts_with(')')) {
                     break;
                 }
                 count = i + 1;
@@ -583,5 +593,24 @@ impl Runner {
         let c = rust_context(&l, line as u32 + 1);
         assert!(!c.is_trait_method);
         assert!(!c.is_test);
+    }
+
+    /// Text and comments at the margin do not end a Python function: the count
+    /// would be too low and `min_lines` would hide the function.
+    #[test]
+    fn python_function_length_ignores_text_at_the_margin() {
+        let count = |src: &str| {
+            let lines: Vec<String> = src.lines().map(str::to_string).collect();
+            function_lines(&lines, "py")
+        };
+        assert_eq!(
+            count("def f():\n    q = \"\"\"\nSELECT 1\n\"\"\"\n    return q\n\nX = 1\n"),
+            5
+        );
+        assert_eq!(
+            count("def f():\n    a()\n# old\n    b()\n\n# next\ndef g():\n"),
+            4
+        );
+        assert_eq!(count("def f():\n    \"\"\"One line.\"\"\"\nX = 1\n"), 2);
     }
 }
