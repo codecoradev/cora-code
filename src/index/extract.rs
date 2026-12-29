@@ -602,96 +602,86 @@ pub fn detect_routes(
     file_path: &str,
 ) -> Vec<crate::index::edge::AstEdge> {
     use crate::index::edge::{AstEdge, EdgeKind};
-    use regex::Regex;
 
-    let mut edges = Vec::new();
-
-    let patterns: &[(&str, &str)] = match language {
-        "rs" => &[
-            // axum: .route("/path", get(handler_fn))
-            (
-                r#"(?:\w+\.)?route\(\s*"([^"]+)"\s*,\s*(?:\w+::)?(\w+)\(([\w:]+)"#,
-                "route_method_handler",
-            ),
+    // The groups `path`, `method` and `handler` are read by name. A pattern
+    // starts with a literal where it can: the search is much faster (#904).
+    static RUST: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        compile(&[
+            // axum: .route("/path", get(module::handler))
+            r#"route\(\s*"(?<path>[^"]+)"\s*,\s*(?:\w+::)?(?<method>\w+)\((?<handler>[\w:]+)"#,
             // actix-web: .route("/path", web::get().to(handler))
-            (
-                r#"\.route\(\s*"([^"]+)"\s*,\s*\w+::(\w+)\(\)\.to\(([\w:]+)"#,
-                "route_method_to_handler",
-            ),
-        ],
-        "go" => &[
-            // net/http: http.HandleFunc("/path", handler)
-            (r#"HandleFunc\(\s*"([^"]+)"\s*,\s*(\w+)"#, "handle_func"),
-            // chi: r.Get("/path", handler)
-            (r#"\w+\.\w+\(\s*"([^"]+)"\s*,\s*(\w+)"#, "router_method"),
-        ],
-        "ts" | "tsx" | "javascript" | "jsx" => &[
-            // express/fastify: app.get("/path", handler)
-            (
-                r#"(?:app|router|fastify)\.\w+\(\s*['"]([^'"]+)['"]\s*,\s*(\w+)"#,
-                "express_route",
-            ),
-        ],
-        "python" => &[
-            // flask: @app.route("/path")
-            (r#"@\w+\.route\(\s*['"]([^'"]+)['"]"#, "flask_decorator"),
-            // fastapi: @app.get("/path")
-            (r#"@\w+\.\w+\(\s*['"]([^'"]+)['"]"#, "fastapi_decorator"),
-        ],
+            r#"\.route\(\s*"(?<path>[^"]+)"\s*,\s*\w+::(?<method>\w+)\(\)\.to\((?<handler>[\w:]+)"#,
+        ])
+    });
+    static GO: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        compile(&[
+            // net/http, gorilla: HandleFunc("/path", handler), HandleFunc("GET /path", handler);
+            // chi: r.Mount("/path", router), r.Route("/path", func ...)
+            r#"\.(?:HandleFunc|Handle|Mount|Route)\(\s*"(?:(?<method>[A-Z]+) )?(?<path>/[^"]*)"\s*,\s*(?<handler>[\w.]+)"#,
+            // gin, echo: r.GET("/path", handler); chi, fiber: r.Get("/path", handler)
+            r#"\.(?<method>GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Get|Post|Put|Delete|Patch|Head|Options)\(\s*"(?<path>/[^"]*)"\s*,\s*(?<handler>[\w.]+)"#,
+        ])
+    });
+    static JS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        // express, fastify: app.get("/path", handler), app.use("/path", router)
+        compile(&[
+            r#"(?:app|router|fastify)\.(?<method>get|post|put|delete|patch|head|options|all|use)\(\s*['"`](?<path>/[^'"`]*)['"`]\s*,\s*(?<handler>\w+)?"#,
+        ])
+    });
+    static PYTHON: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        // flask: @app.route("/path"); flask, fastapi: @app.get("/path")
+        compile(&[
+            r#"@\w+\.(?<method>route|get|post|put|delete|patch|head|options|websocket)\(\s*['"](?<path>/[^'"]*)['"]"#,
+        ])
+    });
+    static PYTHON_DEF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)").unwrap());
+
+    // The names the index stores: file extensions.
+    let patterns: &[Regex] = match language {
+        "rs" => &RUST,
+        "go" => &GO,
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => &JS,
+        "py" => &PYTHON,
         _ => &[],
     };
 
-    for (pattern, label) in patterns {
-        let re = Regex::new(pattern).unwrap();
+    let mut edges = Vec::new();
+    for re in patterns {
         for cap in re.captures_iter(content) {
-            let full_match = cap.get(0).unwrap();
-            let line_no = content[..full_match.start()]
-                .matches('\n')
-                .count()
-                .saturating_add(1);
+            let found = cap.get_match();
+            let line = content[..found.start()].matches('\n').count() as u32 + 1;
 
-            // Resolve (path, method, handler) per pattern label. Each framework's
-            // regex captures groups in a different order, so dispatch on the label.
-            // axum/actix capture the method fn in group 2 (e.g. `get`, `post`);
-            // go/express capture only path + handler.
-            let (path, method, handler): (String, String, Option<String>) = match *label {
-                "route_method_handler" | "route_method_to_handler" => (
-                    cap[1].to_string(),
-                    cap[2].to_ascii_uppercase(),
-                    // Handler may be a fully-qualified path like
-                    // `routes::health::health_check` — keep only the final segment
-                    // so it matches the indexed function symbol.
-                    Some(cap[3].rsplit("::").next().unwrap_or(&cap[3]).to_string()),
-                ),
-                "handle_func" | "router_method" | "express_route" => {
-                    (cap[1].to_string(), String::new(), Some(cap[2].to_string()))
-                }
-                "flask_decorator" | "fastapi_decorator" => {
-                    (cap[1].to_string(), String::new(), None)
-                }
-                _ => (
-                    cap.get(1)
-                        .map(|m| m.as_str().to_string())
-                        .unwrap_or_default(),
-                    String::new(),
-                    cap.get(2).map(|m| m.as_str().to_string()),
-                ),
+            // These register a path without naming a method.
+            let method = cap
+                .name("method")
+                .map(|m| m.as_str().to_ascii_uppercase())
+                .filter(|m| !matches!(m.as_str(), "ROUTE" | "USE" | "ALL"));
+            let target = match (method, &cap["path"]) {
+                (Some(method), path) => format!("{method} {path}"),
+                (None, path) => path.to_string(),
             };
 
-            // Build the route target string: "METHOD /path" (or just "/path")
-            let target = if method.is_empty() {
-                path
+            let handler = if language == "py" {
+                PYTHON_DEF
+                    .captures(&content[found.end()..])
+                    .and_then(|c| c.get(1))
             } else {
-                format!("{} {}", method, path)
+                cap.name("handler")
             };
-            let source = handler.unwrap_or_else(|| format!("route_line_{}", line_no));
+            // The indexed symbol has the last segment of `routes::health::check`
+            // or `s.item`. An inline function has no name.
+            let source = handler
+                .and_then(|h| h.as_str().rsplit([':', '.']).next())
+                .filter(|h| !matches!(*h, "" | "async" | "function" | "func"))
+                .map_or_else(|| format!("route_line_{line}"), str::to_string);
 
             edges.push(AstEdge {
                 source,
                 kind: EdgeKind::Route,
                 target,
                 file: file_path.to_string(),
-                line: line_no as u32,
+                line,
                 qualifier: None,
                 caller_type: None,
             });
@@ -699,6 +689,13 @@ pub fn detect_routes(
     }
 
     edges
+}
+
+fn compile(patterns: &[&str]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .map(|p| Regex::new(p).expect("route pattern must compile"))
+        .collect()
 }
 
 /// Detect function entry from a line (returns function name).
@@ -1406,15 +1403,120 @@ enum Status { active, inactive }"#;
             router.post('/api/login', loginHandler);
         "#;
         let edges = detect_routes(content, "ts", "src/server.ts");
-        // express pattern captures method + path + handler (3 groups) but current
-        // resolution maps express_route to (path, "", handler) — method empty.
         assert_eq!(edges.len(), 2);
         let by_handler: std::collections::HashMap<&str, &str> = edges
             .iter()
             .map(|e| (e.source.as_str(), e.target.as_str()))
             .collect();
-        assert_eq!(by_handler.get("healthHandler"), Some(&"/api/health"));
-        assert_eq!(by_handler.get("loginHandler"), Some(&"/api/login"));
+        assert_eq!(by_handler.get("healthHandler"), Some(&"GET /api/health"));
+        assert_eq!(by_handler.get("loginHandler"), Some(&"POST /api/login"));
+    }
+
+    fn routes(language: &str, content: &str) -> Vec<(String, String, u32)> {
+        let mut edges = detect_routes(content, language, "f");
+        edges.sort_by_key(|e| e.line);
+        edges
+            .into_iter()
+            .map(|e| (e.target, e.source, e.line))
+            .collect()
+    }
+
+    fn expected(list: &[(&str, &str, u32)]) -> Vec<(String, String, u32)> {
+        list.iter()
+            .map(|(target, handler, line)| (target.to_string(), handler.to_string(), *line))
+            .collect()
+    }
+
+    /// #904: the index stores `py`, not `python`, so no Python route was found.
+    #[test]
+    fn python_routes_name_the_function_below_the_decorator() {
+        let content = r#"
+@app.route("/hello")
+def hello():
+    pass
+
+@router.get('/items/{id}', response_model=Item)
+@cached
+async def read_item(id):
+    pass
+
+@click.option("--name")
+@cache.get("key")
+def cli(name):
+    client.get("/not/a/route", timeout=1)
+"#;
+        assert_eq!(
+            routes("py", content),
+            expected(&[("/hello", "hello", 2), ("GET /items/{id}", "read_item", 6)])
+        );
+    }
+
+    /// #904: the index stores `js`, not `javascript`.
+    #[test]
+    fn javascript_routes_have_a_method() {
+        let content = r#"
+app.get("/users", listUsers);
+router.post('/users', (req, res) => {});
+app.delete(`/users/:id`, async (req, res) => {});
+app.use("/api", apiRouter);
+app.set("view engine", engine);
+app.get("setting", x);
+"#;
+        for language in ["js", "mjs", "cjs", "jsx", "ts", "tsx"] {
+            assert_eq!(
+                routes(language, content),
+                expected(&[
+                    ("GET /users", "listUsers", 2),
+                    ("POST /users", "route_line_3", 3),
+                    ("DELETE /users/:id", "route_line_4", 4),
+                    ("/api", "apiRouter", 5),
+                ]),
+                "{language}"
+            );
+        }
+    }
+
+    /// #904: every Go call with a string and a variable was a route, and
+    /// `HandleFunc` was one twice.
+    #[test]
+    fn go_routes_are_route_calls_only() {
+        let content = r#"
+http.HandleFunc("/health", health)
+mux.HandleFunc("GET /items/{id}", s.item)
+r.GET("/gin", ginHandler)
+r.Post("/chi", h.Create)
+r.Mount("/admin", adminRouter())
+r.Route("/users", func(r chi.Router) {})
+fmt.Printf("%d items", count)
+fmt.Println("/tmp", dir)
+"#;
+        assert_eq!(
+            routes("go", content),
+            expected(&[
+                ("/health", "health", 2),
+                ("GET /items/{id}", "item", 3),
+                ("GET /gin", "ginHandler", 4),
+                ("POST /chi", "Create", 5),
+                ("/admin", "adminRouter", 6),
+                ("/users", "route_line_7", 7),
+            ])
+        );
+    }
+
+    /// `--method ANY` finds the routes that say so.
+    #[test]
+    fn a_route_for_any_method_says_any() {
+        assert_eq!(
+            routes(
+                "rs",
+                r#"r.route("/a", any(h)).route("/b", get(|| async {}))"#
+            ),
+            expected(&[("ANY /a", "h", 1)])
+        );
+        assert_eq!(
+            routes("go", r#"r.Any("/a", h)"#),
+            expected(&[("ANY /a", "h", 1)])
+        );
     }
 
     #[test]
