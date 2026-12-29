@@ -153,6 +153,33 @@ impl SourceCache {
         is_kept_at(lines, current_line(lines, line, name))
     }
 
+    /// Whether a decorator or annotation hands the function to a framework:
+    /// `@app.get("/")`, `@GetMapping`, `[HttpGet]`.
+    pub(crate) fn is_registered(&mut self, file: &str, line: u32, name: &str) -> bool {
+        let ext = file.rsplit('.').next().unwrap_or("");
+        let Some(lines) = self.lines(file) else {
+            return false;
+        };
+        is_registered_at(lines, current_line(lines, line, name), ext)
+    }
+
+    /// Whether a function is the API of its Go package: an exported name that is
+    /// not in a program or below `internal/`. An exported method can also be
+    /// there for an interface, so it always counts.
+    pub(crate) fn is_go_api(&mut self, file: &str, sig: &str, name: &str) -> bool {
+        if !file.ends_with(".go") || !name.starts_with(char::is_uppercase) {
+            return false;
+        }
+        let is_method = sig.trim_start().starts_with("func (");
+        let internal = file.starts_with("internal/") || file.contains("/internal/");
+        let in_program = |lines: &Vec<String>| {
+            lines
+                .iter()
+                .any(|l| l.split_whitespace().take(2).eq(["package", "main"]))
+        };
+        is_method || !(internal || self.lines(file).is_some_and(in_program))
+    }
+
     /// Lines of the function `name`, from its definition to its end. `None`
     /// when the source cannot be read.
     pub(crate) fn line_count(&mut self, file: &str, line: u32, name: &str) -> Option<u32> {
@@ -168,9 +195,10 @@ impl SourceCache {
 /// now. In a review the index can be older than the file, so when the definition
 /// is not at its indexed `line`, the nearest line with `name` counts: a function
 /// without callers is hardly named anywhere else.
-fn current_line(lines: &[String], line: u32, name: &str) -> u32 {
+pub(crate) fn current_line<L: AsRef<str>>(lines: &[L], line: u32, name: &str) -> u32 {
     let is_word = |c: char| c == '_' || c.is_alphanumeric();
-    let has_name = |l: &String| {
+    let has_name = |l: &L| {
+        let l = l.as_ref();
         // The cheap check first: hardly any line of a file has the name.
         l.contains(name) && l.split(|c: char| !is_word(c)).any(|w| w == name)
     };
@@ -191,6 +219,7 @@ fn current_line(lines: &[String], line: u32, name: &str) -> u32 {
         && lines[(line as usize).saturating_sub(1)..named as usize - 1]
             .iter()
             .all(|l| {
+                let l = l.as_ref();
                 !l.trim().is_empty() && !l.contains(['{', '}', ';']) && !is_comment_or_attr(l)
             });
     if starts_above { line } else { named }
@@ -215,6 +244,61 @@ fn is_kept_at(lines: &[String], line: u32) -> bool {
         .into_iter()
         .chain(above)
         .any(|l| l.contains(KEEP_MARKER))
+}
+
+/// Decorators and annotations that only change or describe the function: it
+/// still needs a caller.
+const PLAIN_DECORATORS: &[&str] = &[
+    "property",
+    "cached_property",
+    "staticmethod",
+    "classmethod",
+    "cache",
+    "lru_cache",
+    "contextmanager",
+    "asynccontextmanager",
+    "overload",
+    "wraps",
+    "final",
+    "deprecated",
+    "Deprecated",
+    "Nullable",
+    "NonNull",
+    "NotNull",
+    "SuppressWarnings",
+    "SafeVarargs",
+    "JvmStatic",
+];
+
+fn is_registered_at(lines: &[String], line: u32, ext: &str) -> bool {
+    let at = (line as usize).saturating_sub(1);
+    let Some(definition) = lines.get(at) else {
+        return false;
+    };
+    let registers = |l: &str| {
+        let l = l.trim_start();
+        if ext == "cs" {
+            return l.starts_with('[');
+        }
+        let Some(rest) = l.strip_prefix('@') else {
+            return false;
+        };
+        let path = rest
+            .split(|c: char| !(c == '.' || c == '_' || c.is_alphanumeric()))
+            .next()
+            .unwrap_or("");
+        !PLAIN_DECORATORS.contains(&path.rsplit('.').next().unwrap_or(path))
+    };
+    // The lines above up to the previous statement: decorators, comments, and
+    // the arguments of a decorator, which are indented or close it.
+    let own = indent(definition);
+    let above = lines[..at].iter().rev().take_while(|l| {
+        !l.trim().is_empty()
+            && (indent(l) > own || is_comment_or_attr(l) || l.trim_start().starts_with([')', '[']))
+    });
+    std::iter::once(definition)
+        .chain(above.filter(|l| indent(l) == own))
+        .any(|l| registers(l))
 }
 
 /// Comment that keeps a function out of the dead-code results.

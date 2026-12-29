@@ -71,6 +71,7 @@ src/
 │   ├── imports.rs       # What an import binds, and whether it is used
 │   ├── graph.rs         # Call graph: callers, impact, affected, dead code
 │   ├── dead_filters.rs  # Default exclusions of dead-code detection
+│   ├── mentions.rs      # Names a project mentions outside their definition
 │   ├── arch.rs          # Architecture overview
 │   ├── text.rs          # Full-text index of symbol bodies and comments
 │   ├── brain.rs         # Hybrid search: FTS5 (names, text) + vector KNN + graph BFS → RRF k=10

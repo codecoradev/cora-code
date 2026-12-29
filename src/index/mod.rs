@@ -21,6 +21,7 @@ pub mod graph;
 pub(crate) mod imports;
 #[cfg(feature = "tree-sitter")]
 mod matcher;
+mod mentions;
 pub mod queries;
 pub mod schema;
 pub mod session;

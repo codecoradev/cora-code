@@ -877,24 +877,53 @@ pub fn find_dead_code(
     project_id: i64,
     opts: &DeadCodeOptions,
 ) -> anyhow::Result<Vec<DeadCodeResult>> {
-    dead_symbols(conn, project_id, None, opts)
+    let rows = dead_symbols(conn, project_id, None, opts)?;
+    without_mentioned(conn, project_id, rows)
 }
 
-/// [`find_dead_code`] for the symbols of one file, as a review needs it. Callers
-/// are still looked up in the whole project.
-pub fn find_dead_code_in_file(
+/// [`find_dead_code`] for the symbols of some files, as a review needs it. Callers
+/// and mentions are still looked up in the whole project, the mentions once.
+pub fn find_dead_code_in_files<'a>(
     conn: &Connection,
-    file: &str,
+    files: impl Iterator<Item = &'a str>,
     project_id: i64,
     opts: &DeadCodeOptions,
 ) -> anyhow::Result<Vec<DeadCodeResult>> {
-    dead_symbols(conn, project_id, Some(file), opts)
+    let mut rows = Vec::new();
+    for file in files {
+        rows.extend(dead_symbols(conn, project_id, Some(file), opts)?);
+    }
+    without_mentioned(conn, project_id, rows)
+}
+
+/// Drop the functions that are used without a call. Outside Rust such a use is
+/// only visible in the text (#907), so this reads the files of the project.
+fn without_mentioned(
+    conn: &Connection,
+    project_id: i64,
+    mut rows: Vec<DeadCodeResult>,
+) -> anyhow::Result<Vec<DeadCodeResult>> {
+    let in_rust = |r: &DeadCodeResult| r.file.ends_with(".rs");
+    let root = project_root(conn, project_id);
+    let names: Vec<String> = rows
+        .iter()
+        .filter(|r| !in_rust(r))
+        .map(|r| r.name.clone())
+        .collect();
+    let mentioned = super::mentions::mentioned(
+        conn,
+        project_id,
+        std::path::Path::new(&root),
+        names.iter().map(String::as_str),
+    )?;
+    rows.retain(|r| in_rust(r) || !mentioned.contains(super::mentions::word(&r.name)));
+    Ok(rows)
 }
 
 /// The one implementation behind `cora dead-code`, `cora scan`, `cora review`
 /// and the MCP tools, so that they agree on what is dead (#893).
 ///
-/// Looks for `function`, `method`, and `procedure` symbols that never appear as
+/// [`without_mentioned`] completes it. Looks for `function`, `method`, and `procedure` symbols that never appear as
 /// a `callee` in the `call_graph` table for the given project. The rules that
 /// need the source read it below the root the project was indexed at.
 fn dead_symbols(
@@ -996,6 +1025,9 @@ fn dead_symbols(
                 return false;
             }
         }
+        if !opts.include_pub_api && sources.is_go_api(&r.file, sig, &r.name) {
+            return false;
+        }
         if sig.contains(dead_filters::KEEP_MARKER) || sources.is_kept(&r.file, r.line, &r.name) {
             return false;
         }
@@ -1004,6 +1036,9 @@ fn dead_symbols(
             if ctx.is_trait_method || (ctx.is_test && !opts.include_tests) {
                 return false;
             }
+        }
+        if !is_rust && sources.is_registered(&r.file, r.line, &r.name) {
+            return false;
         }
         opts.min_lines.is_none_or(|min| {
             sources
@@ -1812,7 +1847,7 @@ mod tests {
                     include_tests,
                     ..Default::default()
                 };
-                find_dead_code_in_file(&conn, "src/a.rs", pid, &opts).unwrap()
+                find_dead_code_in_files(&conn, ["src/a.rs"].into_iter(), pid, &opts).unwrap()
             }
             .into_iter()
             .map(|d| d.name)
@@ -1841,6 +1876,97 @@ mod tests {
             .into_iter()
             .map(|d| d.name)
             .collect()
+    }
+
+    /// #907: handlers and callbacks are used without a call.
+    #[test]
+    fn dead_code_in_python_needs_a_name_nothing_mentions() {
+        let app = r#"
+@app.get("/users")
+async def list_users(user=Depends(current_user)):
+    pass
+
+@cli.command(
+    help="x",
+)
+def migrate():
+    pass
+
+@lru_cache
+def forgotten():
+    pass
+
+@property
+def orphan(self):
+    pass
+
+# leftover is not used any more
+def leftover():
+    pass
+"#;
+        let deps = "def current_user():\n    pass\n\ndef configured():\n    pass\n";
+        let files = [
+            ("app.py", app),
+            ("deps.py", deps),
+            ("serverless.yml", "handler: deps.configured\n"),
+            ("README.md", "Call `leftover` first.\n"),
+        ];
+        assert_eq!(
+            dead_names(&files, DeadCodeOptions::default()),
+            ["forgotten", "orphan", "leftover"]
+        );
+    }
+
+    /// #907
+    #[test]
+    fn dead_code_in_javascript_knows_exports_and_callbacks() {
+        let files = [(
+            "lib/parser.js",
+            "function buildParser() {}\nfunction onError(e) {}\nfunction unused() {}\n\
+             process.on('error', onError);\nmodule.exports = { buildParser };\n",
+        )];
+        assert_eq!(dead_names(&files, DeadCodeOptions::default()), ["unused"]);
+    }
+
+    /// #907. Without tree-sitter, the methods of a class are not indexed.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_in_typescript_knows_decorated_methods() {
+        let files = [(
+            "src/users.controller.ts",
+            "class Users {\n  @Get('/users')\n  findAll() {}\n  private stale() {}\n}\n",
+        )];
+        assert_eq!(dead_names(&files, DeadCodeOptions::default()), ["stale"]);
+    }
+
+    /// #907: exported names are the API of a Go package, except in a program.
+    #[test]
+    fn dead_code_in_go_skips_the_api_of_a_package() {
+        let files = [
+            (
+                "mw/mw.go",
+                "package mw\n\nfunc RequestID() {}\n\nfunc (n nodes) Less() bool {\n\treturn true\n}\n\n\
+                 func helper() {}\n",
+            ),
+            (
+                "cmd/main.go",
+                "// Tool.\npackage main\n\nfunc main() {\n\tr.Get(\"/\", rs.List)\n}\n\n\
+                 func (rs todos) List() {}\n\nfunc Unused() {}\n",
+            ),
+            ("internal/x/x.go", "package x\n\nfunc Hidden() {}\n"),
+        ];
+        assert_eq!(
+            dead_names(&files, DeadCodeOptions::default()),
+            ["Unused", "Hidden", "helper"]
+        );
+        let with_api = DeadCodeOptions {
+            include_pub_api: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dead_names(&files, with_api),
+            ["Unused", "Hidden", "RequestID", "Less", "helper"]
+        );
     }
 
     const MIXED_SRC: &str = "\

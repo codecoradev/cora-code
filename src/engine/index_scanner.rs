@@ -19,7 +19,7 @@ use crate::engine::path_match::PathMatcher;
 use crate::engine::rules::types::RuleFinding;
 use crate::index::graph;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Per-line symbol-declaration patterns, one per language.
 ///
@@ -239,6 +239,24 @@ pub fn scan_dead_code_in_review(
         require_additions: false,
         dedupe: true,
     };
+    // One lookup for all files: outside Rust it reads the text of the project.
+    let skip = PathMatcher::new(skip_patterns);
+    let changed: HashSet<&str> = chunks
+        .iter()
+        .filter_map(|c| c.new_path.as_deref())
+        .filter(|file| !skip.is_match(file))
+        .collect();
+    let mut dead: HashMap<String, Vec<graph::DeadCodeResult>> = HashMap::new();
+    if let Some((conn, project_id)) = bridge.parts() {
+        match graph::find_dead_code_in_files(conn, changed.into_iter(), project_id, &opts) {
+            Ok(found) => {
+                for d in found {
+                    dead.entry(d.file.clone()).or_default().push(d);
+                }
+            }
+            Err(e) => debug!("dead code scan failed: {e}"),
+        }
+    }
     let mut suppressed = 0usize;
     let findings = scan_changed_files(
         bridge,
@@ -247,32 +265,28 @@ pub fn scan_dead_code_in_review(
         max_findings,
         skip_patterns,
         select,
-        |conn, project_id, file, chunk, findings| match graph::find_dead_code_in_file(
-            conn, file, project_id, &opts,
-        ) {
-            Ok(dead) => {
-                if !keep_generated && is_generated_file(file, &generated_header_source(chunk)) {
-                    suppressed += dead.len();
-                    return;
-                }
-                for d in &dead {
-                    findings.push(RuleFinding {
-                        rule_id: "index-dead-code".to_string(),
-                        file: d.file.clone(),
-                        line: d.line,
-                        severity: Severity::Info,
-                        title: format!("[index-dead-code] Potentially dead code: {}", d.name),
-                        body: format!(
-                            "Function `{}` ({}) has no callers in the \
-                             project. Verify it's not called via reflection, \
-                             trait dispatch, or external entry points.",
-                            d.name, d.kind
-                        ),
-                    });
-                }
+        |_, _, file, chunk, findings| {
+            let Some(dead) = dead.get(file) else {
+                return;
+            };
+            if !keep_generated && is_generated_file(file, &generated_header_source(chunk)) {
+                suppressed += dead.len();
+                return;
             }
-            Err(e) => {
-                debug!("dead code scan failed for {}: {}", file, e);
+            for d in dead {
+                findings.push(RuleFinding {
+                    rule_id: "index-dead-code".to_string(),
+                    file: d.file.clone(),
+                    line: d.line,
+                    severity: Severity::Info,
+                    title: format!("[index-dead-code] Potentially dead code: {}", d.name),
+                    body: format!(
+                        "Function `{}` ({}) has no callers in the \
+                         project. Verify it's not called via reflection, \
+                         trait dispatch, or external entry points.",
+                        d.name, d.kind
+                    ),
+                });
             }
         },
     );
