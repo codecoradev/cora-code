@@ -3,8 +3,9 @@
 //! Parse simple patterns like:
 //! - `"main -> *"` — all symbols called by main (outgoing CALLS)
 //! - `"* -> main"` — all symbols that call main (incoming CALLERS)
-//! - `"AuthService -> *"` — all symbols called by AuthService
-//! - `"MyStruct"` — symbol info lookup
+//! - `"main <- *"` — the same, written the other way round
+//! - `"main -> serve"` — the calls of serve in main
+//! - `"main"` — both directions
 
 use crate::index::std_names::is_std_method;
 use rusqlite::Connection;
@@ -12,63 +13,34 @@ use std::collections::HashMap;
 
 /// Parsed graph query pattern.
 #[derive(Debug, Clone)]
-pub struct QueryPattern {
-    /// Symbol name or "*" for wildcard.
-    pub source: String,
-    /// Query direction.
-    pub direction: QueryDirection,
-    /// Target symbol name or "*" for wildcard.
-    pub target: String,
+pub enum QueryPattern {
+    /// `source -> target`: who calls what. Each side is a name or `*`.
+    Calls { source: String, target: String },
+    /// A single name: the calls it makes and the calls to it.
+    Symbol(String),
 }
 
-/// Direction of the graph traversal.
-#[derive(Debug, Clone, Copy)]
-pub enum QueryDirection {
-    /// source -> target (find callees)
-    Outgoing,
-    /// target -> source (find callers)
-    Incoming,
-}
-
-/// Parse a graph query pattern string.
-///
-/// Supports:
-/// - `"A -> B"` — outgoing (callees of A, optionally filtered to B)
-/// - `"A <- B"` — incoming (callers of A, optionally filtered to B)
-/// - `"A"` — symbol lookup (treated as outgoing with wildcard target)
+/// Parse a graph query pattern string: `"A -> B"`, `"B <- A"` (the same) or `"A"`.
 pub fn parse_query(input: &str) -> anyhow::Result<QueryPattern> {
     let input = input.trim();
-
-    if input.contains("->") {
-        let parts: Vec<&str> = input.splitn(2, "->").collect();
-        if parts.len() != 2 {
-            anyhow::bail!("Invalid query pattern: expected 'SOURCE -> TARGET'");
+    let calls = |source: &str, target: &str| {
+        let (source, target) = (source.trim(), target.trim());
+        if source.is_empty() || target.is_empty() {
+            anyhow::bail!("Invalid query pattern: expected 'SOURCE -> TARGET', with * for any");
         }
-        Ok(QueryPattern {
-            source: parts[0].trim().to_string(),
-            direction: QueryDirection::Outgoing,
-            target: parts[1].trim().to_string(),
+        Ok(QueryPattern::Calls {
+            source: source.to_string(),
+            target: target.to_string(),
         })
-    } else if input.contains("<-") {
-        let parts: Vec<&str> = input.splitn(2, "<-").collect();
-        if parts.len() != 2 {
-            anyhow::bail!("Invalid query pattern: expected 'TARGET <- SOURCE'");
-        }
-        // "A <- B" means "callers of A" where source=A, callers come from B
-        Ok(QueryPattern {
-            source: parts[1].trim().to_string(),
-            direction: QueryDirection::Incoming,
-            target: parts[0].trim().to_string(),
-        })
+    };
+    if let Some((source, target)) = input.split_once("->") {
+        calls(source, target)
+    } else if let Some((target, source)) = input.split_once("<-") {
+        calls(source, target)
     } else if input.is_empty() {
         anyhow::bail!("Empty query pattern");
     } else {
-        // Just a symbol name — lookup with outgoing wildcard
-        Ok(QueryPattern {
-            source: input.to_string(),
-            direction: QueryDirection::Outgoing,
-            target: "*".to_string(),
-        })
+        Ok(QueryPattern::Symbol(input.to_string()))
     }
 }
 
@@ -85,7 +57,11 @@ fn is_hidden_std(
     name: &str,
     defined_cache: &mut HashMap<String, bool>,
 ) -> bool {
-    if !is_std_method(name) || name == pattern.source || name == pattern.target {
+    let asked_for = match pattern {
+        QueryPattern::Calls { source, target } => name == source || name == target,
+        QueryPattern::Symbol(symbol) => name == symbol,
+    };
+    if !is_std_method(name) || asked_for {
         return false;
     }
     let defined = *defined_cache.entry(name.to_string()).or_insert_with(|| {
@@ -109,7 +85,8 @@ pub struct QueryResults {
 
 /// Execute a parsed query against the symbol index.
 ///
-/// Each item is a JSON object `{symbol, kind, file, line}`. Unless
+/// Each item is a JSON object `{symbol, kind, file, line}`; for a single name,
+/// `kind` says whether it is a `callee` or a `caller`. Unless
 /// `include_std` is set, std/core method names (see [`crate::index::std_names`]) the
 /// project does not define are dropped before `limit` is applied.
 pub fn execute_query(
@@ -119,14 +96,23 @@ pub fn execute_query(
     limit: usize,
     include_std: bool,
 ) -> anyhow::Result<QueryResults> {
-    let fetch_limit = if include_std {
-        limit
-    } else {
-        limit.max(STD_FILTER_FETCH_CAP)
-    };
-    let fetched = match pattern.direction {
-        QueryDirection::Outgoing => execute_outgoing(pattern, project_id, conn, fetch_limit)?,
-        QueryDirection::Incoming => execute_incoming(pattern, project_id, conn, fetch_limit)?,
+    // Rows are filtered below, so more than `limit` are needed.
+    let fetch_limit = limit.max(STD_FILTER_FETCH_CAP);
+    let fetched = match pattern {
+        QueryPattern::Calls { source, target } => match (source.as_str(), target.as_str()) {
+            ("*", "*") => functions(project_id, conn, fetch_limit)?,
+            ("*", target) => callers(project_id, conn, target, "", fetch_limit)?,
+            (source, target) => {
+                let mut calls = callees(project_id, conn, source, "", fetch_limit)?;
+                calls.retain(|c| target == "*" || c["symbol"] == target);
+                calls
+            }
+        },
+        QueryPattern::Symbol(symbol) => {
+            let mut calls = callees(project_id, conn, symbol, "callee", fetch_limit)?;
+            calls.extend(callers(project_id, conn, symbol, "caller", fetch_limit)?);
+            calls
+        }
     };
 
     let mut out = QueryResults::default();
@@ -142,120 +128,54 @@ pub fn execute_query(
     Ok(out)
 }
 
-fn execute_outgoing(
-    pattern: &QueryPattern,
-    project_id: i64,
-    conn: &Connection,
-    limit: usize,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    if pattern.source == "*" {
-        // List all top-level functions/procedures (entry points)
-        let mut stmt = conn.prepare(
-            "SELECT name, kind, file, line FROM symbols
-             WHERE project_id = ?1 AND kind IN ('function', 'procedure')
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![project_id, limit as i64], |row| {
-            let name: String = row.get(0)?;
-            let kind: String = row.get(1)?;
-            let file: String = row.get(2)?;
-            let line: i64 = row.get(3)?;
-            Ok(serde_json::json!({
-                "symbol": name,
-                "kind": kind,
-                "file": file,
-                "line": line,
-            }))
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
-    } else if pattern.target == "*" {
-        // Find all callees of source symbol
-        let callees = crate::index::graph::find_callees(conn, project_id, &pattern.source, limit)?;
-        Ok(callees
-            .iter()
-            .map(|c| {
-                serde_json::json!({
-                    "symbol": c.callee,
-                    "kind": "",
-                    "file": c.file,
-                    "line": c.line,
-                })
-            })
-            .collect())
-    } else {
-        // Find specific callee — filter results
-        let callees = crate::index::graph::find_callees(conn, project_id, &pattern.source, limit)?;
-        Ok(callees
-            .iter()
-            .filter(|c| c.callee == pattern.target)
-            .map(|c| {
-                serde_json::json!({
-                    "symbol": c.callee,
-                    "kind": "",
-                    "file": c.file,
-                    "line": c.line,
-                })
-            })
-            .collect())
-    }
+fn item(symbol: &str, kind: &str, file: &str, line: u32) -> serde_json::Value {
+    serde_json::json!({ "symbol": symbol, "kind": kind, "file": file, "line": line })
 }
 
-fn execute_incoming(
-    pattern: &QueryPattern,
+/// The functions of the project.
+fn functions(
     project_id: i64,
     conn: &Connection,
     limit: usize,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
-    if pattern.source == "*" {
-        // List all symbols that are called by something (i.e., have callers)
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT callee AS name, '' AS kind, file, line FROM call_graph
-             WHERE project_id = ?1
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![project_id, limit as i64], |row| {
-            let name: String = row.get(0)?;
-            let kind: String = row.get(1)?;
-            let file: String = row.get(2)?;
-            let line: i64 = row.get(3)?;
-            Ok(serde_json::json!({
-                "symbol": name,
-                "kind": kind,
-                "file": file,
-                "line": line,
-            }))
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
-    } else if pattern.target == "*" {
-        // Find all callers of source symbol
-        let callers = crate::index::graph::find_callers(conn, project_id, &pattern.source, limit)?;
-        Ok(callers
-            .iter()
-            .map(|c| {
-                serde_json::json!({
-                    "symbol": c.caller,
-                    "kind": "",
-                    "file": c.file,
-                    "line": c.line,
-                })
-            })
-            .collect())
-    } else {
-        // Find specific caller — filter results
-        let callers = crate::index::graph::find_callers(conn, project_id, &pattern.source, limit)?;
-        Ok(callers
-            .iter()
-            .filter(|c| c.caller == pattern.target)
-            .map(|c| {
-                serde_json::json!({
-                    "symbol": c.caller,
-                    "kind": "",
-                    "file": c.file,
-                    "line": c.line,
-                })
-            })
-            .collect())
-    }
+    let mut stmt = conn.prepare(
+        "SELECT name, kind, file, line FROM symbols
+         WHERE project_id = ?1 AND kind IN ('function', 'procedure')
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![project_id, limit as i64], |row| {
+        let (name, kind, file): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        Ok(item(&name, &kind, &file, row.get(3)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn callees(
+    project_id: i64,
+    conn: &Connection,
+    symbol: &str,
+    kind: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let found = crate::index::graph::find_callees(conn, project_id, symbol, limit)?;
+    Ok(found
+        .iter()
+        .map(|c| item(&c.callee, kind, &c.file, c.line))
+        .collect())
+}
+
+fn callers(
+    project_id: i64,
+    conn: &Connection,
+    symbol: &str,
+    kind: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let found = crate::index::graph::find_callers(conn, project_id, symbol, limit)?;
+    Ok(found
+        .iter()
+        .map(|c| item(&c.caller, kind, &c.file, c.line))
+        .collect())
 }
 
 /// CLI entry point for `cora query`.
@@ -332,25 +252,14 @@ fn format_results(pattern: &QueryPattern, results: &QueryResults) -> anyhow::Res
 
 /// Describe the pattern for display.
 fn describe_pattern(pattern: &QueryPattern) -> String {
-    match pattern.direction {
-        QueryDirection::Outgoing => {
-            if pattern.source == "*" {
-                "entry points (all top-level functions)".to_string()
-            } else if pattern.target == "*" {
-                format!("callees of {}", pattern.source)
-            } else {
-                format!("{} -> {}", pattern.source, pattern.target)
-            }
-        }
-        QueryDirection::Incoming => {
-            if pattern.source == "*" {
-                "called symbols (have callers)".to_string()
-            } else if pattern.target == "*" {
-                format!("callers of {}", pattern.source)
-            } else {
-                format!("{} <- {}", pattern.source, pattern.target)
-            }
-        }
+    match pattern {
+        QueryPattern::Calls { source, target } => match (source.as_str(), target.as_str()) {
+            ("*", "*") => "all functions".to_string(),
+            ("*", target) => format!("callers of {target}"),
+            (source, "*") => format!("callees of {source}"),
+            (source, target) => format!("{source} -> {target}"),
+        },
+        QueryPattern::Symbol(symbol) => format!("callees and callers of {symbol}"),
     }
 }
 
@@ -358,43 +267,29 @@ fn describe_pattern(pattern: &QueryPattern) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_outgoing_wildcard() {
-        let p = parse_query("main -> *").unwrap();
-        assert_eq!(p.source, "main");
-        assert_eq!(p.target, "*");
-        assert!(matches!(p.direction, QueryDirection::Outgoing));
+    fn calls(input: &str) -> (String, String) {
+        match parse_query(input).unwrap() {
+            QueryPattern::Calls { source, target } => (source, target),
+            QueryPattern::Symbol(symbol) => panic!("{symbol} is not a pattern of calls"),
+        }
     }
 
     #[test]
-    fn parse_incoming_wildcard() {
-        let p = parse_query("* -> main").unwrap();
-        assert_eq!(p.source, "*");
-        assert_eq!(p.target, "main");
-        assert!(matches!(p.direction, QueryDirection::Outgoing));
+    fn parse_patterns() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(calls("main -> *"), pair("main", "*"));
+        assert_eq!(calls("* -> main"), pair("*", "main"));
+        assert_eq!(calls("main <- *"), pair("*", "main"));
+        assert_eq!(calls("App->login"), pair("App", "login"));
+        assert!(
+            matches!(parse_query(" MyStruct ").unwrap(), QueryPattern::Symbol(s) if s == "MyStruct")
+        );
     }
 
     #[test]
-    fn parse_incoming_arrow() {
-        let p = parse_query("main <- *").unwrap();
-        assert_eq!(p.source, "*");
-        assert_eq!(p.target, "main");
-        assert!(matches!(p.direction, QueryDirection::Incoming));
-    }
-
-    #[test]
-    fn parse_symbol_only() {
-        let p = parse_query("MyStruct").unwrap();
-        assert_eq!(p.source, "MyStruct");
-        assert_eq!(p.target, "*");
-        assert!(matches!(p.direction, QueryDirection::Outgoing));
-    }
-
-    #[test]
-    fn parse_specific_target() {
-        let p = parse_query("AuthService -> authenticate").unwrap();
-        assert_eq!(p.source, "AuthService");
-        assert_eq!(p.target, "authenticate");
+    fn parse_a_missing_side_fails() {
+        assert!(parse_query("main ->").is_err());
+        assert!(parse_query("<- main").is_err());
     }
 
     #[test]
@@ -491,5 +386,64 @@ mod tests {
         let pat = parse_query("main -> unwrap").unwrap();
         let r = execute_query(&pat, pid, &conn, 50, false).unwrap();
         assert_eq!(symbols_of(&r), vec!["unwrap"]);
+    }
+
+    fn run(query: &str, limit: usize, include_std: bool) -> Vec<(String, String)> {
+        let (conn, pid) = mem_conn();
+        crate::index::graph::store_edges(
+            &conn,
+            &[
+                edge("main", "serve", 1),
+                edge("main", "login", 2),
+                edge("login", "check", 3),
+                edge("signup", "check", 4),
+            ],
+            pid,
+        )
+        .unwrap();
+        let pattern = parse_query(query).unwrap();
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        execute_query(&pattern, pid, &conn, limit, include_std)
+            .unwrap()
+            .items
+            .iter()
+            .map(|v| (text(&v["symbol"]), text(&v["kind"])))
+            .collect()
+    }
+
+    fn names(query: &str) -> Vec<String> {
+        run(query, 50, false).into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// #906: the name was ignored, and every function came back.
+    #[test]
+    fn star_to_a_name_lists_its_callers() {
+        assert_eq!(names("* -> check"), ["login", "signup"]);
+        assert_eq!(names("* -> nobody"), [""; 0]);
+    }
+
+    /// #906: `a <- b` reads as `b -> a`.
+    #[test]
+    fn a_reversed_arrow_is_the_same_question() {
+        assert_eq!(names("check <- *"), ["login", "signup"]);
+        assert_eq!(names("* <- main"), ["serve", "login"]);
+        assert_eq!(names("login <- main"), ["login"]);
+        assert_eq!(names("main <- login"), [""; 0]);
+    }
+
+    #[test]
+    fn a_single_name_lists_both_directions() {
+        let found = run("login", 50, false);
+        let found: Vec<_> = found
+            .iter()
+            .map(|(n, k)| (n.as_str(), k.as_str()))
+            .collect();
+        assert_eq!(found, [("check", "callee"), ("main", "caller")]);
+    }
+
+    /// The limit counts the results, not the calls that were looked at.
+    #[test]
+    fn a_call_beyond_the_limit_is_found() {
+        assert_eq!(run("main -> login", 1, true).len(), 1);
     }
 }

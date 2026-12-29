@@ -292,11 +292,11 @@ Query the call graph with simple pattern syntax.
 ```bash
 cora query "main -> *"             # What does main call?
 cora query "* -> authenticate"     # What calls authenticate?
-cora query "MyStruct"              # Find all edges involving MyStruct
+cora query "authenticate"          # Both: what it calls and what calls it
 cora query --limit 100 "main -> *"
 ```
 
-Pattern syntax: `source -> target`, where each side can be a symbol name or `*` (wildcard).
+Pattern syntax: `source -> target`, where each side can be a symbol name or `*` (wildcard). `target <- source` means the same.
 
 ### `cora routes` — HTTP Route Listing
 

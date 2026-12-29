@@ -259,7 +259,7 @@ pub fn list_tools() -> Vec<Tool> {
         // ─── Graph Query DSL ───
         Tool {
             name: "cora.query".to_string(),
-            description: "Query the code graph with simple patterns (e.g. 'main -> *', '* -> authenticate', 'MyStruct'). Returns matching symbols and edges.".to_string(),
+            description: "Query the code graph with simple patterns (e.g. 'main -> *', '* -> authenticate', 'authenticate' for both its callees and callers). Returns matching symbols and edges.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
