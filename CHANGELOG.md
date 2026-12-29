@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`sec-hardcoded-url` checks every URL of a line (#910).** A local URL such as `http://localhost:3000` hid a public one next to it, and the host `localhost.evil.com` passed as local. Domains reserved for documentation, such as `example.com` and `.test`, are no longer reported.
 - **`cora dead-code` no longer reports functions that are in use in Python, JavaScript, Go and other languages (#907).** Route handlers, callbacks, exports and decorated functions have no call in the code and were all reported. Outside Rust, a function is now dead only when nothing else mentions its name. `cora scan` and `cora review` follow the same rule.
 - **`cora query "* -> name"` lists the callers of `name` (#906).** It listed every function of the project instead, also in the `cora.query` MCP tool. `name <- *` now means the same, and a single name lists its callees and its callers.
 - **`cora routes` finds routes in Python and JavaScript files (#904).** Flask, FastAPI, Express and Fastify routes in `.py`, `.js`, `.mjs` and `.cjs` files were never found. Express routes now have their method, routes with an inline handler are listed, and Go calls such as `fmt.Printf` are no longer taken for routes. Indexing is also faster. The next `cora index` reads every file once.
