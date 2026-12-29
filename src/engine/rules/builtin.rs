@@ -679,8 +679,8 @@ pub fn is_in_binary_only_package(base: &std::path::Path, p: &str) -> bool {
 
 /// Check if an `http://` URL match is a false positive.
 ///
-/// Suppresses: XML/SVG namespaces, Docker internal hostnames, comment/docstring lines,
-/// and other non-connection uses of `http://` URLs.
+/// Suppresses: XML/SVG namespaces, comment/docstring lines, and lines whose URLs
+/// are all local or reserved ([`is_local_or_reserved`]).
 fn is_false_positive_url(line: &str) -> bool {
     let trimmed = line.trim();
 
@@ -704,37 +704,40 @@ fn is_false_positive_url(line: &str) -> bool {
         return true;
     }
 
-    // Loopback addresses
-    if lower.contains("http://localhost")
-        || lower.contains("http://127.0.0.1")
-        || lower.contains("http://0.0.0.0")
-        || lower.contains("http://[::1]")
-    {
+    // Every URL counts: a local one must not hide a public one (#910).
+    static AUTHORITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"http://([a-z0-9\[][^\s/?#\\'"`<>(){}|,;]+)"#).unwrap());
+    let mut hosts = AUTHORITY
+        .captures_iter(&lower)
+        .map(|c| c.extract::<1>().1[0]);
+    hosts.next().is_some_and(is_local_or_reserved) && hosts.all(is_local_or_reserved)
+}
+
+/// Whether `authority` (`host` or `host:port`, lowercase) needs no TLS: this
+/// machine, a container (`redis:6379`, a name without dots and a port), or a
+/// domain that RFC 2606 reserves for documentation and tests.
+fn is_local_or_reserved(authority: &str) -> bool {
+    // `http://localhost@evil.com` goes to evil.com.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.starts_with("[::1]") {
         return true;
     }
-
-    // Docker internal hostnames (no TLS needed for container-to-container on same host)
-    // Match http://<simple-hostname>:port pattern — no dots (not a public domain)
-    static DOCKER_HOST_RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)http://[a-z][\w-]*:\d+").unwrap());
-    if DOCKER_HOST_RE.is_match(line) {
-        // Only suppress if hostname has no dots (public domains have dots)
-        if let Some(caps) = DOCKER_HOST_RE.captures(line) {
-            let host = &caps[0];
-            // Extract hostname part between "http://" and ":"
-            if let Some(start) = host.find("//") {
-                let host_part = &host[start + 2..];
-                if let Some(colon) = host_part.find(':') {
-                    let name = &host_part[..colon];
-                    if !name.contains('.') {
-                        return true;
-                    }
-                }
-            }
-        }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host = host.trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_unspecified();
     }
-
-    false
+    if !host.contains('.') {
+        return host == "localhost"
+            || port.is_some_and(|p| p.starts_with(|c: char| c.is_ascii_digit()));
+    }
+    let mut labels = host.rsplit('.');
+    let (top, second) = (labels.next(), labels.next());
+    matches!(top, Some("localhost" | "example" | "invalid" | "test"))
+        || (second == Some("example") && matches!(top, Some("com" | "net" | "org")))
 }
 
 /// Cut a trailing line comment (`//`, `#`, `--`) or block-comment start (`/*`)
@@ -1241,7 +1244,7 @@ mod tests {
     fn url_docker_hostname_with_dots_is_not_suppressed() {
         assert!(!post_match_filter(
             "sec-hardcoded-url",
-            "http://example.com:8080"
+            "http://shop.example-corp.com:8080"
         ));
         assert!(!post_match_filter(
             "sec-hardcoded-url",
@@ -1285,12 +1288,45 @@ mod tests {
     fn url_public_domain_is_real_finding() {
         assert!(!post_match_filter(
             "sec-hardcoded-url",
-            "fetch('http://api.example.com/data')"
+            "fetch('http://api.example-corp.com/data')"
         ));
         assert!(!post_match_filter(
             "sec-hardcoded-url",
             "let url = 'http://evil.com/steal'"
         ));
+    }
+
+    /// #910: one local URL hid every other URL of the line.
+    #[test]
+    fn url_next_to_a_local_one_is_reported() {
+        for line in [
+            r#"let urls = ["http://localhost:3000", "http://api.shop.com/pay"];"#,
+            r#"let urls = ["http://redis:6379", "http://api.shop.com"];"#,
+            r#"let urls = ["http://example.com", "http://api.shop.com"];"#,
+            "fetch('http://localhost.evil.com/x')",
+            "fetch('http://127.0.0.1.evil.com/x')",
+            "fetch('http://localhost@evil.com/x')",
+            "fetch('http://example.com.evil.io/x')",
+            "fetch('http://myexample.com/x')",
+        ] {
+            assert!(!post_match_filter("sec-hardcoded-url", line), "{line}");
+        }
+    }
+
+    /// #910: nobody can own these domains (RFC 2606).
+    #[test]
+    fn url_of_a_reserved_domain_is_not_reported() {
+        for line in [
+            "terms = 'http://example.com/terms/'",
+            "For example, in `http://example.com/items`, the path is `/items`.",
+            "{ $ref: 'http://example.com#/properties/hello' }",
+            "url = \"http://API.Example.org:8080/x?y=1\"",
+            "<a href=\"http://domain.invalid/\">you</a>",
+            "let urls = ['http://localhost:3000', 'http://a.test', 'http://app.localhost'];",
+            "let urls = ['http://localhost:3000', `http://${host}/`];",
+        ] {
+            assert!(post_match_filter("sec-hardcoded-url", line), "{line}");
+        }
     }
 
     #[test]

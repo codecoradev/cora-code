@@ -837,7 +837,7 @@ mod tests {
 +++ b/src/client.rs
 @@ -1,2 +1,3 @@
  fn get_url() -> &'static str {
-+    "http://example.com/api/data"
++    "http://example-corp.com/api/data"
  }
 "#;
         let chunks = parse_diff(diff);
