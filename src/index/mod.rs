@@ -856,8 +856,9 @@ fn file_fingerprint(content: &str) -> String {
 /// (#807). 4 records the contents of Rust `mod name { .. }` blocks and the default
 /// methods of traits (#877). 5 records calls and methods for every AST language, and
 /// reads `.cs`, `.tsx` and C++ headers with their own grammar (#878). 7 records which
-/// symbols are test code (#890).
-const EXTRACTOR_VERSION: u32 = 7;
+/// symbols are test code (#890). 8 records the routes of Python and JavaScript files
+/// and no longer records other Go calls as routes (#904).
+const EXTRACTOR_VERSION: u32 = 8;
 
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]
