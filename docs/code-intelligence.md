@@ -276,6 +276,8 @@ cora dead-code --json              # JSON output
 
 > **Tip:** Use `analysis.entry_point_patterns` in `.cora.yaml` to mark entry points (e.g. `*Handler`, `main`) so they're not flagged as dead code.
 
+Outside Rust, a function counts as dead only when its name is mentioned nowhere else in the indexed files, so callbacks, exports and functions named in a configuration file are not reported. A function with the same name as something else in use is therefore missed. Functions that a decorator or annotation hands to a framework (`@app.get("/")`, `@GetMapping`) and the exported names of a Go package are skipped as well; `--include-public` brings the Go names back.
+
 To keep a single function out of the results, write `cora: keep` in a comment on its definition line or directly above it:
 
 ```rust
@@ -292,11 +294,11 @@ Query the call graph with simple pattern syntax.
 ```bash
 cora query "main -> *"             # What does main call?
 cora query "* -> authenticate"     # What calls authenticate?
-cora query "MyStruct"              # Find all edges involving MyStruct
+cora query "authenticate"          # Both: what it calls and what calls it
 cora query --limit 100 "main -> *"
 ```
 
-Pattern syntax: `source -> target`, where each side can be a symbol name or `*` (wildcard).
+Pattern syntax: `source -> target`, where each side can be a symbol name or `*` (wildcard). `target <- source` means the same.
 
 ### `cora routes` — HTTP Route Listing
 
