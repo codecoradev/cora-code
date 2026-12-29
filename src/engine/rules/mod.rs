@@ -50,6 +50,16 @@ const TEST_EXEMPT_RULES: &[&str] = &[
     "sec-hardcoded-secret",
 ];
 
+/// Built-in rules about running code, which skip comment lines (#900): an
+/// `unwrap()` in the example of a doc comment cannot panic in production.
+const CODE_RULES: &[&str] = &[
+    "bug-unwrap",
+    "bug-expect",
+    "bug-println",
+    "qual-clone",
+    "qual-error-ignore",
+];
+
 /// Lint custom rules: returns one message per problem (empty = fine).
 ///
 /// Catches what would otherwise fail silently: a pattern that is not a valid
@@ -154,12 +164,16 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
                 (
                     r,
                     crate::engine::comment_context::is_secret_or_injection_rule(&r.id),
+                    CODE_RULES.contains(&r.id.as_str()),
                     !config.include_tests && TEST_EXEMPT_RULES.contains(&r.id.as_str()),
                 )
             })
             .collect();
+        let block_comment = std::cell::OnceCell::new();
+        let has_block_comment =
+            || *block_comment.get_or_init(|| file.lines.iter().any(|(_, l)| l.contains("/*")));
         for &(line_no, content) in &file.lines {
-            for &(rule, skips_comments, test_exempt) in &rules {
+            for &(rule, skips_comments, code_only, test_exempt) in &rules {
                 // Test code is exempt from the noisy built-in rules (#663).
                 if test_exempt && file.in_test(line_no) {
                     continue;
@@ -173,6 +187,16 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
                 // Comments and Markdown prose never match secret/injection
                 // rules; every other rule keeps scanning them (#845).
                 if skips_comments && file.secret_skip_lines().contains(&line_no) {
+                    continue;
+                }
+
+                // Nor do they match rules about running code (#900). Finding
+                // block comments takes a parse of the file, so only a file
+                // that has one pays for it.
+                if code_only
+                    && (content.trim_start().starts_with("//")
+                        || (has_block_comment() && file.secret_skip_lines().contains(&line_no)))
+                {
                     continue;
                 }
 
@@ -1038,5 +1062,35 @@ mod tests {
                 .iter()
                 .any(|i| i.starts_with("bug-println"))
         );
+    }
+
+    /// #900: examples in doc comments are not code of the program.
+    #[test]
+    fn code_rules_skip_comments() {
+        let src = "\
+/// let a = b.unwrap();
+/// let a = b.expect(\"x\");
+/// println!(\"{a}\"); let _ = fs::remove(a);
+fn f() {
+    // old: x.unwrap();
+    /* y.unwrap();
+       z.unwrap(); */
+    a.unwrap(); // not a comment line
+    let s = \"// b\".parse().unwrap();
+}
+";
+        let entry = crate::engine::scanner::FileEntry {
+            path: "src/lib.rs".to_string(),
+            content: src.to_string(),
+            lines: src.lines().count(),
+        };
+        let config = RulesConfig {
+            enabled: true,
+            max_findings: 0,
+            ..Default::default()
+        };
+        let found = run_rules_in(&scan_input::from_entries(&[entry]), &config);
+        let found: Vec<_> = found.iter().map(|f| (f.rule_id.as_str(), f.line)).collect();
+        assert_eq!(found, [("bug-unwrap", 8), ("bug-unwrap", 9)]);
     }
 }
