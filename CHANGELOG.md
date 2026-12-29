@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cora query "* -> name"` lists the callers of `name` (#906).** It listed every function of the project instead, also in the `cora.query` MCP tool. `name <- *` now means the same, and a single name lists its callees and its callers.
 - **`cora routes` finds routes in Python and JavaScript files (#904).** Flask, FastAPI, Express and Fastify routes in `.py`, `.js`, `.mjs` and `.cjs` files were never found. Express routes now have their method, routes with an inline handler are listed, and Go calls such as `fmt.Printf` are no longer taken for routes. Indexing is also faster. The next `cora index` reads every file once.
 - **`bug-unwrap` and similar rules no longer match comments (#900).** `bug-unwrap`, `bug-expect`, `bug-println`, `qual-clone` and `qual-error-ignore` reported the examples in doc comments: more than half of the `bug-unwrap` findings on 282 published crates. `bug-unwrap` also skips `Regex::new("...").unwrap()` with a literal pattern.
 - **A multi-line string in a test no longer turns the test exemptions off (#895).** `cora scan` took Rust code or an odd brace in such a string for code of the file and then treated the whole `#[cfg(test)]` module as production code. Whole files are now read with the same bracket reader as the index. Rules that apply to test code on purpose, such as injection and high-confidence secrets, still do.

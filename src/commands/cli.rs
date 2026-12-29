@@ -600,7 +600,7 @@ pub enum Command {
 
     /// Query the code graph with simple patterns (e.g. "main -> *", "* -> authenticate")
     Query {
-        /// Graph query pattern (e.g. "main -> *", "* -> main", "MyStruct")
+        /// Graph query pattern (e.g. "main -> *", "* -> main", "main")
         query: String,
         /// Maximum results
         #[clap(long, default_value = "50")]
