@@ -171,6 +171,105 @@ impl ReviewIssue {
     }
 }
 
+/// Token usage tracking
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub estimated_cost_usd: f64,
+}
+
+/// Response from a code review
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewResponse {
+    pub issues: Vec<ReviewIssue>,
+    pub summary: String,
+    pub tokens_used: Option<TokenUsage>,
+    pub should_block: bool,
+    /// Deterministic findings cut by `rules_engine.max_findings` after
+    /// suppression (#624). Never serialized, so JSON/SARIF output is
+    /// unchanged; the CLI reports it on stderr.
+    #[serde(skip)]
+    pub dropped_findings: usize,
+    /// Why the model judge did not run, when the response holds deterministic
+    /// findings only (API error, unparseable reply). `None` when the judge ran
+    /// or was not requested (`--no-llm`). Never serialized (#720): callers use
+    /// it to tell a partial review from a complete one.
+    #[serde(skip)]
+    pub judge_failure: Option<String>,
+}
+
+/// Response from a full project scan
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanResponse {
+    pub issues: Vec<ReviewIssue>,
+    pub summary: String,
+    pub files_scanned: usize,
+    #[serde(default)]
+    pub lines_scanned: usize,
+    pub tokens_used: Option<TokenUsage>,
+    pub should_block: bool,
+}
+
+/// LLM provider configuration
+#[derive(Debug, Clone)]
+pub struct LLMConfig {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub provider: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    /// JSON parameter name for max tokens (resolved from config).
+    pub max_tokens_param: String,
+    pub timeout: u64,
+    /// `reasoning_effort` sent with every request (`none`, `minimal`, `low`,
+    /// ...), so a reasoning model does not spend the output budget on thinking
+    /// (#718). `None` leaves the provider default.
+    pub reasoning_effort: Option<String>,
+}
+
+impl Default for LLMConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            provider: "openai".to_string(),
+            temperature: 0.0,
+            max_tokens: 4096,
+            max_tokens_param: "max_tokens".to_string(),
+            timeout: 600,
+            reasoning_effort: None,
+        }
+    }
+}
+
+/// CLI exit codes.
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_BLOCKED: i32 = 2;
+#[cfg(test)]
+pub const EXIT_AUTH_ERROR: i32 = 3;
+
+/// Maximum diff size in bytes (50KB by default).
+///
+/// Kept for API completeness — future commands may enforce this limit.
+#[cfg(test)]
+pub const MAX_DIFF_SIZE: usize = 50 * 1024;
+
+/// Maximum files per scan batch.
+///
+/// Kept for API completeness — scanner uses matching values inline.
+#[cfg(test)]
+pub const MAX_SCAN_BATCH_FILES: usize = 20;
+
+/// Maximum characters per scan batch.
+///
+/// Kept for API completeness — scanner uses matching values inline.
+#[cfg(test)]
+pub const MAX_SCAN_BATCH_CHARS: usize = 80_000;
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)]
 mod tests {
@@ -360,102 +459,3 @@ mod tests {
         assert_eq!(issue.issue_type.as_deref(), Some("performance"));
     }
 }
-
-/// Token usage tracking
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-    pub estimated_cost_usd: f64,
-}
-
-/// Response from a code review
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewResponse {
-    pub issues: Vec<ReviewIssue>,
-    pub summary: String,
-    pub tokens_used: Option<TokenUsage>,
-    pub should_block: bool,
-    /// Deterministic findings cut by `rules_engine.max_findings` after
-    /// suppression (#624). Never serialized, so JSON/SARIF output is
-    /// unchanged; the CLI reports it on stderr.
-    #[serde(skip)]
-    pub dropped_findings: usize,
-    /// Why the model judge did not run, when the response holds deterministic
-    /// findings only (API error, unparseable reply). `None` when the judge ran
-    /// or was not requested (`--no-llm`). Never serialized (#720): callers use
-    /// it to tell a partial review from a complete one.
-    #[serde(skip)]
-    pub judge_failure: Option<String>,
-}
-
-/// Response from a full project scan
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScanResponse {
-    pub issues: Vec<ReviewIssue>,
-    pub summary: String,
-    pub files_scanned: usize,
-    #[serde(default)]
-    pub lines_scanned: usize,
-    pub tokens_used: Option<TokenUsage>,
-    pub should_block: bool,
-}
-
-/// LLM provider configuration
-#[derive(Debug, Clone)]
-pub struct LLMConfig {
-    pub api_key: String,
-    pub base_url: String,
-    pub model: String,
-    pub provider: String,
-    pub temperature: f32,
-    pub max_tokens: u32,
-    /// JSON parameter name for max tokens (resolved from config).
-    pub max_tokens_param: String,
-    pub timeout: u64,
-    /// `reasoning_effort` sent with every request (`none`, `minimal`, `low`,
-    /// ...), so a reasoning model does not spend the output budget on thinking
-    /// (#718). `None` leaves the provider default.
-    pub reasoning_effort: Option<String>,
-}
-
-impl Default for LLMConfig {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            model: "gpt-4o-mini".to_string(),
-            provider: "openai".to_string(),
-            temperature: 0.0,
-            max_tokens: 4096,
-            max_tokens_param: "max_tokens".to_string(),
-            timeout: 600,
-            reasoning_effort: None,
-        }
-    }
-}
-
-/// CLI exit codes.
-pub const EXIT_OK: i32 = 0;
-pub const EXIT_ERROR: i32 = 1;
-pub const EXIT_BLOCKED: i32 = 2;
-#[cfg(test)]
-pub const EXIT_AUTH_ERROR: i32 = 3;
-
-/// Maximum diff size in bytes (50KB by default).
-///
-/// Kept for API completeness — future commands may enforce this limit.
-#[cfg(test)]
-pub const MAX_DIFF_SIZE: usize = 50 * 1024;
-
-/// Maximum files per scan batch.
-///
-/// Kept for API completeness — scanner uses matching values inline.
-#[cfg(test)]
-pub const MAX_SCAN_BATCH_FILES: usize = 20;
-
-/// Maximum characters per scan batch.
-///
-/// Kept for API completeness — scanner uses matching values inline.
-#[cfg(test)]
-pub const MAX_SCAN_BATCH_CHARS: usize = 80_000;

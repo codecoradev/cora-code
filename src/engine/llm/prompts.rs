@@ -182,12 +182,17 @@ pub(crate) fn enclosing_section(diff: &str) -> String {
     if snippets.is_empty() {
         return String::new();
     }
-    crate::engine::enclosing::render_for_prompt(&snippets, |f| {
+    let text = crate::engine::enclosing::render_for_prompt(&snippets, |f| {
         std::fs::read_to_string(f)
             .map(|c| c.lines().map(String::from).collect())
             .ok()
-    })
+    });
+    // Reference code must not outweigh the change under review (#881).
+    crate::engine::enclosing::cut_at_line(text, diff.len().max(MIN_ENCLOSING_CHARS))
 }
+
+/// Enclosing code a small diff may always bring along, in bytes.
+const MIN_ENCLOSING_CHARS: usize = 8_000;
 
 /// Build the user prompt for diff review.
 #[allow(clippy::format_push_string)]
@@ -211,10 +216,13 @@ pub(crate) fn build_review_prompt(
         prompt.push('\n');
     }
 
-    // Inject static analysis context (clippy output, etc.)
+    // Inject the collected context: clippy output, rule and index findings,
+    // cross-file code. Most of it is pattern matching, so it must not be
+    // presented as verified (#881).
     if let Some(ctx) = static_context {
         if !ctx.is_empty() {
-            prompt.push_str("Static analysis context (pre-verified by compiler/linter):\n");
+            prompt.push_str("Context collected by cora. Tool findings in it are heuristics, not verified facts: \
+                 check each one against the code before you rely on it.\n");
             prompt.push_str("---\n");
             prompt.push_str(ctx);
             prompt.push_str("\n---\n\n");

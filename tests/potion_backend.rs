@@ -309,3 +309,100 @@ fn the_former_shared_index_is_removed_after_the_first_index() {
         assert!(!data.join(f).exists(), "{f} should be gone");
     }
 }
+
+/// An index run updates the vector file instead of building it. It must not
+/// when the file was made by another model or belongs to other symbols: the
+/// result has to be the file that a build from nothing gives.
+#[test]
+fn a_vector_file_that_does_not_fit_is_built_again() {
+    let (guard, proj, home) = sandbox();
+    let model = fixture_model();
+    let index = |model: &Path| {
+        stdout(
+            cora(&proj, &home)
+                .arg("index")
+                .env("CORA_EMBED_MODEL_DIR", model),
+        );
+    };
+    let file = || {
+        let dir = home.join("cora-code").join("vectors");
+        dir.join(&vector_files(&home)[0])
+    };
+    let add = |name: &str, line: &str| std::fs::write(proj.join(name), line).unwrap();
+    // The same database without its vector file.
+    let built_from_nothing = |model: &Path| {
+        std::fs::remove_file(file()).unwrap();
+        index(model);
+        std::fs::read(file()).unwrap()
+    };
+
+    // Another model with the same dimensions.
+    let other = guard.path().join("other-model");
+    std::fs::create_dir(&other).unwrap();
+    for name in ["config.json", "tokenizer.json"] {
+        std::fs::copy(model.join(name), other.join(name)).unwrap();
+    }
+    let mut weights = std::fs::read(model.join("model.safetensors")).unwrap();
+    // 32-bit numbers after the header: turn the sign of every third one.
+    let header = 8 + u64::from_le_bytes(weights[..8].try_into().unwrap()) as usize;
+    for number in weights[header..].chunks_mut(4).step_by(3) {
+        number[3] ^= 0x80;
+    }
+    std::fs::write(other.join("model.safetensors"), weights).unwrap();
+    index(&model);
+    add("b.rs", "pub fn read_text() {}\n");
+    index(&other);
+    let updated = std::fs::read(file()).unwrap();
+    assert_eq!(updated, built_from_nothing(&other), "after a new model");
+    // Also when no source file changed.
+    index(&model);
+    let updated = std::fs::read(file()).unwrap();
+    assert_eq!(
+        updated,
+        built_from_nothing(&model),
+        "back to the first model"
+    );
+    index(&other);
+
+    // `cora.db` goes back in time and hands out the same ids again.
+    let db = home.join("cora-code").join("cora.db");
+    let backup = guard.path().join("backup.db");
+    std::fs::copy(&db, &backup).unwrap();
+    add("c.rs", "pub fn load_path() {}\n");
+    index(&other);
+    for extra in ["cora.db-wal", "cora.db-shm"] {
+        let _ = std::fs::remove_file(db.with_file_name(extra));
+    }
+    std::fs::copy(&backup, &db).unwrap();
+    add("c.rs", "pub fn send_json_query() {}\n");
+    index(&other);
+    let updated = std::fs::read(file()).unwrap();
+    assert_eq!(updated, built_from_nothing(&other), "after a restore");
+}
+
+/// Ignoring every file removes the vectors with the symbols.
+#[test]
+fn a_project_without_symbols_has_no_vector_file() {
+    let (_g, proj, home) = sandbox();
+    let model = fixture_model();
+    let config = std::fs::read_to_string(proj.join(".cora.yaml")).unwrap_or_default();
+    let index = || {
+        cora(&proj, &home)
+            .arg("index")
+            .env("CORA_EMBED_MODEL_DIR", &model)
+            .assert()
+            .success();
+    };
+    index();
+    assert_eq!(vector_files(&home).len(), 1);
+    std::fs::write(
+        proj.join(".cora.yaml"),
+        format!("{config}\nignore:\n  files: [\"**\"]\n"),
+    )
+    .unwrap();
+    index();
+    assert!(vector_files(&home).is_empty());
+    std::fs::write(proj.join(".cora.yaml"), config).unwrap();
+    index();
+    assert_eq!(vector_files(&home).len(), 1);
+}

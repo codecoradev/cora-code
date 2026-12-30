@@ -12,17 +12,22 @@ mod ast;
 #[cfg(feature = "tree-sitter")]
 pub use ast::{get_language, parse};
 pub mod brain;
+#[cfg(feature = "tree-sitter")]
+mod callee;
 mod dead_filters;
 mod edge;
 mod extract;
 pub mod graph;
+pub(crate) mod imports;
 #[cfg(feature = "tree-sitter")]
 mod matcher;
+mod mentions;
 pub mod queries;
 pub mod schema;
 pub mod session;
 pub mod std_names;
 mod symbols;
+mod text;
 pub mod vector;
 
 use std::collections::HashMap;
@@ -51,22 +56,95 @@ pub fn open_global_index() -> anyhow::Result<Connection> {
 /// This is the single place that opens an index connection; the production path
 /// goes through [`open_global_index`], tests may point it at a temp file.
 pub fn open_index_at(db_path: &Path) -> anyhow::Result<Connection> {
-    let conn = Connection::open(db_path)?;
-    // One opener at a time per process: PRAGMA journal_mode and migrations on
-    // the same file must not interleave (#604).
+    let mut conn = Connection::open(db_path)?;
+    // One opener at a time: PRAGMA journal_mode and migrations on the same file
+    // must not interleave, neither between threads (#604) nor processes (#876).
     let _guard = schema::open_lock();
-    apply_pragmas(&conn)?;
+    let _file_guard = lock_open_file(db_path)?;
+    apply_pragmas(&mut conn)?;
     schema::run_migrations_locked(&conn)?;
 
     debug!("Opened index at {}", db_path.display());
     Ok(conn)
 }
 
+/// Exclusive lock on `<db>.lock` between processes, released when the file is
+/// dropped. An error when it stays taken for as long as [`wait_for_writer`]
+/// allows: opening anyway would run migrations next to the holder's. `None` when
+/// the file system has no locks, which leaves only SQLite's own.
+fn lock_open_file(db_path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(".lock");
+    let unavailable = |e: std::io::Error| {
+        debug!("could not lock {}: {e}", Path::new(&path).display());
+        Ok(None)
+    };
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => return unavailable(e),
+    };
+    let mut tries = 0;
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return unavailable(e);
+        }
+        anyhow::ensure!(
+            wait_for_writer(tries),
+            "another cora process is still opening the index; try again when it is done"
+        );
+        tries += 1;
+    }
+    Ok(Some(file))
+}
+
+/// How often a blocked process looks again, and how often in all: 10 seconds, so
+/// that queries, reviews and git hooks never hang behind an index run.
+const WRITER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+const WRITER_TRIES: i32 = 10 * 20;
+/// The same while [`wait_long_for_writers`] is on: 5 minutes.
+const LONG_WRITER_TRIES: i32 = 5 * 60 * 20;
+
+static LONG_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let this process queue behind other writers instead of failing. For commands
+/// whose job is to write the index: another project's run holds the lock for as
+/// long as its write takes (#876).
+pub(crate) fn wait_long_for_writers(on: bool) {
+    LONG_WAIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SQLite busy handler: `tries` is the number of earlier calls for this lock.
+fn wait_for_writer(tries: i32) -> bool {
+    let long = LONG_WAIT.load(std::sync::atomic::Ordering::Relaxed);
+    if long && tries == 20 {
+        eprintln!("Waiting for another cora process that is writing the index...");
+    }
+    std::thread::sleep(WRITER_POLL);
+    tries
+        < if long {
+            LONG_WRITER_TRIES
+        } else {
+            WRITER_TRIES
+        }
+}
+
+/// Start a write transaction. It takes the write lock right away: a transaction
+/// that reads first and writes later fails without waiting when another
+/// connection wrote in between.
+pub(crate) fn write_transaction(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
 /// The one PRAGMA set every read-write index connection uses.
-pub fn apply_pragmas(conn: &Connection) -> anyhow::Result<()> {
+pub fn apply_pragmas(conn: &mut Connection) -> anyhow::Result<()> {
     // First: wait for a competing connection instead of failing with
     // "database is locked" while switching the journal mode.
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.busy_handler(Some(wait_for_writer))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\
          PRAGMA foreign_keys=ON;\
@@ -163,7 +241,7 @@ pub fn index_file(
     let fingerprint = file_fingerprint(content);
     let extracted = extract::extract_all(content, language, file_path);
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_transaction(conn)?;
     let count = index_file_in_tx(
         &tx,
         project_id,
@@ -171,6 +249,7 @@ pub fn index_file(
         &fingerprint,
         language,
         &extracted,
+        &text::symbol_sources(content, file_path, &extracted.symbols),
     )?;
 
     tx.commit()?;
@@ -191,6 +270,7 @@ fn index_file_in_tx(
     fingerprint: &str,
     language: &str,
     extracted: &extract::ExtractedAll,
+    sources: &[text::SymbolSource],
 ) -> anyhow::Result<usize> {
     // Delete existing symbols for this file within this project
     tx.execute(
@@ -220,10 +300,13 @@ fn index_file_in_tx(
     let count = extracted.symbols.len();
     if !extracted.symbols.is_empty() {
         let mut stmt = tx.prepare(
-            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id, parent, is_test)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        for sym in &extracted.symbols {
+        let mut text_stmt =
+            tx.prepare("INSERT INTO symbol_text (rowid, project, text) VALUES (?1, ?2, ?3)")?;
+        let project = text::project_key(project_id);
+        for (sym, source) in extracted.symbols.iter().zip(sources) {
             stmt.execute(rusqlite::params![
                 sym.name,
                 sym.kind.as_str(),
@@ -233,7 +316,15 @@ fn index_file_in_tx(
                 language,
                 project_id,
                 sym.parent,
+                source.is_test,
             ])?;
+            if !source.text.is_empty() {
+                text_stmt.execute(rusqlite::params![
+                    tx.last_insert_rowid(),
+                    project,
+                    source.text
+                ])?;
+            }
         }
     }
 
@@ -358,46 +449,53 @@ pub fn index_project_filtered(
     // Config hash invalidation: if skip_patterns changed, clear fingerprints
     if let Some(patterns) = skip_patterns {
         let new_hash = schema::compute_index_config_hash(patterns);
-        let stored_hash: Option<String> = conn
-            .query_row(
+        let stored_hash = |conn: &Connection| -> Option<String> {
+            conn.query_row(
                 "SELECT index_config_hash FROM projects WHERE id = ?1",
                 rusqlite::params![project_id],
                 |row| row.get(0),
             )
             .ok()
-            .flatten();
+            .flatten()
+        };
 
-        if stored_hash.as_deref() != Some(&new_hash) {
-            if verbose {
-                eprintln!("  ↻ Config changed — invalidating fingerprints for full re-index");
+        if stored_hash(conn).as_deref() != Some(&new_hash) {
+            let tx = write_transaction(conn)?;
+            // Another process may have done this while we waited for the lock;
+            // clearing again would throw its work away.
+            if stored_hash(&tx).as_deref() != Some(&new_hash) {
+                if verbose {
+                    eprintln!("  ↻ Config changed — invalidating fingerprints for full re-index");
+                }
+                // Clear the fingerprints to force a re-index, and the symbols and
+                // edges so they are rebuilt from scratch.
+                for table in ["files", "symbols", "edges", "call_graph"] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE project_id = ?1"),
+                        rusqlite::params![project_id],
+                    )?;
+                }
+                brain::mark_outdated(&tx, project_id)?;
+                tx.execute(
+                    "UPDATE projects SET index_config_hash = ?1 WHERE id = ?2",
+                    rusqlite::params![new_hash, project_id],
+                )?;
             }
-            // Clear all fingerprints for this project to force re-index
-            conn.execute(
-                "DELETE FROM files WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            // Also clear symbols/edges so they're rebuilt from scratch
-            conn.execute(
-                "DELETE FROM symbols WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            conn.execute(
-                "DELETE FROM edges WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            conn.execute(
-                "DELETE FROM call_graph WHERE project_id = ?1",
-                rusqlite::params![project_id],
-            )?;
-            // Store the new config hash
-            conn.execute(
-                "UPDATE projects SET index_config_hash = ?1 WHERE id = ?2",
-                rusqlite::params![new_hash, project_id],
-            )?;
+            tx.commit()?;
         }
     }
 
     index_project_with_id(conn, project_id, root, verbose, skip_patterns, include)
+}
+
+/// What one source file adds to the index.
+struct ExtractedFile<'a> {
+    path: &'a str,
+    language: &'a str,
+    fingerprint: &'a str,
+    extracted: extract::ExtractedAll,
+    /// Per symbol, in the order of `extracted.symbols`.
+    sources: Vec<text::SymbolSource>,
 }
 
 /// Internal: index a project with an already-resolved `project_id`.
@@ -468,7 +566,7 @@ fn index_project_with_id(
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let size = metadata.len();
         let cheap_fp = format!("v{EXTRACTOR_VERSION}:{mtime}:{size}");
@@ -484,7 +582,12 @@ fn index_project_with_id(
         // Only read file content when we know it changed
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(_) => {
+                // Not readable as text (any more): symbols stored for an
+                // earlier version are pruned below instead of staying stale.
+                walked.remove(&rel_str);
+                continue;
+            }
         };
 
         files_to_index.push((rel_str, content, language.to_string(), cheap_fp));
@@ -495,7 +598,7 @@ fn index_project_with_id(
         // Rayon par_iter distributes file parsing across all CPU cores.
         // extract_all is CPU-bound (~4ms/file) and fully thread-safe.
         let t_extract = std::time::Instant::now();
-        let extracted_files: Vec<(String, extract::ExtractedAll, String, String)> = files_to_index
+        let extracted_files: Vec<ExtractedFile> = files_to_index
             .par_iter()
             .map(|(rel_str, content, language, cheap_fp)| {
                 let mut extracted = extract::extract_all(content, language, rel_str);
@@ -503,29 +606,37 @@ fn index_project_with_id(
                 extracted
                     .kg_edges
                     .extend(extract::detect_routes(content, language, rel_str));
-                (
-                    rel_str.clone(),
+                ExtractedFile {
+                    sources: text::symbol_sources(content, rel_str, &extracted.symbols),
                     extracted,
-                    language.clone(),
-                    cheap_fp.clone(),
-                )
+                    path: rel_str,
+                    language,
+                    fingerprint: cheap_fp,
+                }
             })
             .collect();
         let extract_ms = t_extract.elapsed().as_millis();
 
         // ── Phase 2: Serial SQLite writes (single transaction) ─────────
         let t_db = std::time::Instant::now();
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(conn)?;
 
-        // Disable FTS5 triggers during bulk insert to avoid 3x write amplification.
-        tx.execute_batch(
-            "DROP TRIGGER IF EXISTS symbols_fts_insert;\
-             DROP TRIGGER IF EXISTS symbols_fts_delete;\
-             DROP TRIGGER IF EXISTS symbols_fts_update;",
-        )?;
+        // The names of the new symbols are added to the full-text index in one
+        // statement below: a trigger per row writes far more.
+        tx.execute_batch("DROP TRIGGER IF EXISTS symbols_fts_insert;")?;
+        let last_id: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM symbols", [], |r| r.get(0))?;
 
-        for (rel_str, extracted, language, cheap_fp) in &extracted_files {
-            match index_file_in_tx(&tx, project_id, rel_str, cheap_fp, language, extracted) {
+        for f in &extracted_files {
+            match index_file_in_tx(
+                &tx,
+                project_id,
+                f.path,
+                f.fingerprint,
+                f.language,
+                &f.extracted,
+                &f.sources,
+            ) {
                 Ok(n) => {
                     stats.files_indexed += 1;
                     stats.symbols_indexed += n;
@@ -533,43 +644,26 @@ fn index_project_with_id(
                 Err(e) => {
                     stats.errors += 1;
                     if verbose {
-                        eprintln!("  ⚠ Failed to index {rel_str}: {e}");
+                        eprintln!("  ⚠ Failed to index {}: {e}", f.path);
                     }
                 }
             }
         }
 
-        // Rebuild FTS5 index from the content table in one shot.
-        // 'rebuild' tells FTS5 to discard its data and re-read from the
-        // external content table (symbols) — much cheaper than per-row triggers.
-        tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])?;
-
-        // Recreate FTS5 triggers for incremental updates after bulk load
+        tx.execute(
+            "INSERT INTO symbols_fts(rowid, name, signature, file)
+             SELECT id, name, signature, file FROM symbols WHERE id > ?1",
+            [last_id],
+        )?;
         tx.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS symbols_fts_insert
-             AFTER INSERT ON symbols
+            "CREATE TRIGGER symbols_fts_insert AFTER INSERT ON symbols
              BEGIN
-                 INSERT INTO symbols_fts(rowid, name, signature, file)
-                 VALUES (new.id, new.name, new.signature, new.file);
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS symbols_fts_delete
-             AFTER DELETE ON symbols
-             BEGIN
-                 INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, file)
-                 VALUES ('delete', old.id, old.name, old.signature, old.file);
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS symbols_fts_update
-             AFTER UPDATE ON symbols
-             BEGIN
-                 INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, file)
-                 VALUES ('delete', old.id, old.name, old.signature, old.file);
                  INSERT INTO symbols_fts(rowid, name, signature, file)
                  VALUES (new.id, new.name, new.signature, new.file);
              END;",
         )?;
 
+        brain::mark_outdated(&tx, project_id)?;
         tx.commit()?;
         tracing::debug!(
             "extract={}ms (rayon), db={}ms, files={}",
@@ -588,11 +682,14 @@ fn index_project_with_id(
         .collect();
     stats.files_pruned = prune_paths(conn, project_id, &stale)?;
 
-    // Update project's last_indexed timestamp
-    conn.execute(
+    // Update project's last_indexed timestamp. Only informational, so another
+    // writer holding the lock must not fail the run or skip the embedding step.
+    if let Err(e) = conn.execute(
         "UPDATE projects SET last_indexed = datetime('now') WHERE id = ?1",
         rusqlite::params![project_id],
-    )?;
+    ) {
+        tracing::debug!("could not store last_indexed: {e}");
+    }
 
     info!(
         "Index complete: {} files scanned, {} indexed, {} symbols, {} errors",
@@ -608,7 +705,7 @@ fn index_project_with_id(
     // model became the default) also needs a re-embed, files unchanged or not.
     if stats.files_indexed > 0
         || stats.files_pruned > 0
-        || brain::project_needs_embedding(project_id)
+        || brain::project_needs_embedding(conn, project_id)
     {
         match brain::embed_project(conn, project_id) {
             Ok(n) => {
@@ -722,7 +819,7 @@ fn prune_paths(conn: &Connection, project_id: i64, paths: &[String]) -> anyhow::
         return Ok(0);
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_transaction(conn)?;
     for path in paths {
         for table in ["symbols", "call_graph", "edges"] {
             tx.execute(
@@ -735,6 +832,7 @@ fn prune_paths(conn: &Connection, project_id: i64, paths: &[String]) -> anyhow::
             rusqlite::params![path, project_id],
         )?;
     }
+    brain::mark_outdated(&tx, project_id)?;
     tx.commit()?;
 
     info!("Pruned {} deleted files from index", paths.len());
@@ -756,8 +854,12 @@ fn file_fingerprint(content: &str) -> String {
 ///
 /// History: 2 records function values passed as arguments and the functions named in
 /// serde attributes as calls (#802). 3 records the parent scope of each definition
-/// (#807).
-const EXTRACTOR_VERSION: u32 = 3;
+/// (#807). 4 records the contents of Rust `mod name { .. }` blocks and the default
+/// methods of traits (#877). 5 records calls and methods for every AST language, and
+/// reads `.cs`, `.tsx` and C++ headers with their own grammar (#878). 7 records which
+/// symbols are test code (#890). 8 records the routes of Python and JavaScript files
+/// and no longer records other Go calls as routes (#904).
+const EXTRACTOR_VERSION: u32 = 8;
 
 /// Statistics from an index build run.
 #[derive(Debug, Clone, Default)]
@@ -798,6 +900,39 @@ mod tests {
     /// Create a test project and return its project_id.
     fn test_project(conn: &Connection) -> i64 {
         schema::get_or_create_project(conn, "/tmp/test-project").unwrap()
+    }
+
+    /// The step that updates the vectors can be skipped (another process has the
+    /// lock), so the change of the symbols itself has to leave a note.
+    #[test]
+    fn a_change_of_symbols_marks_the_vectors_as_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        schema::run_migrations(&conn).unwrap();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        let run = || {
+            conn.execute("UPDATE projects SET vectors_stamp = 'x'", [])
+                .unwrap();
+            index_project_with_id(&conn, pid, dir.path(), false, None, None).unwrap();
+            let stamp: String = conn
+                .query_row("SELECT vectors_stamp FROM projects", [], |r| r.get(0))
+                .unwrap();
+            stamp
+        };
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        assert_eq!(run(), "outdated:x");
+        assert_eq!(run(), "x", "nothing changed");
+        std::fs::remove_file(dir.path().join("a.rs")).unwrap();
+        assert_eq!(run(), "outdated:x");
+        brain::mark_outdated(&conn, pid).unwrap();
+        let once: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE vectors_stamp = 'outdated:x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(once, 1, "marked twice is marked once");
     }
 
     #[test]

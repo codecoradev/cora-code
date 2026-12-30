@@ -372,8 +372,6 @@ pub struct DeadCodeFlags {
     pub include_tests: bool,
     pub include_pub_api: bool,
     pub min_lines: Option<u32>,
-    /// Project root, to read Rust sources for the test / trait-impl rules.
-    pub project_root: Option<std::path::PathBuf>,
 }
 
 /// Build [`DeadCodeOptions`] from caller flags plus `analysis.entry_point_patterns`
@@ -387,7 +385,6 @@ pub fn dead_code_options(
         min_lines: flags.min_lines,
         entry_point_patterns: config.analysis.entry_point_patterns.clone(),
         include_pub_api: flags.include_pub_api,
-        project_root: flags.project_root,
     }
 }
 

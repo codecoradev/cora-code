@@ -425,7 +425,7 @@ fn sanitize_fts_query(text: &str) -> String {
 /// "simple" → ["simple"]
 /// "snake_case" → ["snake_case"] (no split)
 /// "HTTPResponse" → ["HTTP", "Response"]
-fn split_camel_case(s: &str) -> Vec<String> {
+pub(crate) fn split_camel_case(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let chars: Vec<char> = s.chars().collect();

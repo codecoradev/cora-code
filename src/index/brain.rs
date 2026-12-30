@@ -1,6 +1,6 @@
 //! Brain Mode — hybrid search combining FTS5 + a code embedding model + graph proximity.
 //!
-//! RRF fusion (k=60) merges 3 signal sources into ranked results.
+//! RRF fusion (k=10) merges 4 signal sources into ranked results.
 //! Pattern adopted from uteke `doc_search_hybrid()`.
 //!
 //! Vectors are stored one vecq file per project and model (`index::vector`), rebuilt
@@ -16,8 +16,31 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
-/// RRF constant (standard value from Cormack et al. 2009).
-const RRF_K: f32 = 60.0;
+/// RRF constant. Smaller than the usual 60, so that a first place counts for more.
+const RRF_K: f32 = 10.0;
+
+/// The text of a symbol answers a question better than its name and signature
+/// do, so it counts twice. This and [`RRF_K`] were chosen by measurement (#880):
+/// more weight ranks questions a little better and plain symbol names worse.
+const TEXT_WEIGHT: f32 = 2.0;
+
+/// What is left of the score of test code. The name of a test is a sentence about
+/// behaviour, so it often fits a question better than the code it tests (#890).
+const TEST_FACTOR: f32 = 0.5;
+
+/// Fewest words that can describe one test. One or two are in many names.
+const NAMING_TERMS: usize = 3;
+
+/// Share of the scores of the next best matches in the same file that is added
+/// to a match: several matches in one file support each other (#890).
+const FILE_SUPPORT: f32 = 0.4;
+
+/// How many other matches of a file count for [`FILE_SUPPORT`].
+const FILE_MATCHES: usize = 3;
+
+/// Matches taken from each signal for a question, whatever the caller's limit:
+/// the first results must not depend on how many are asked for.
+const QUESTION_FETCH: usize = 100;
 
 /// A brain search result with provenance information.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -30,7 +53,7 @@ pub struct BrainResult {
     pub signature: String,
     /// Fused RRF score (higher = better).
     pub score: f32,
-    /// Which signals contributed: fts, vector, graph.
+    /// Which signals contributed: fts, vector, graph, text.
     pub signals: Vec<String>,
 }
 
@@ -47,7 +70,7 @@ pub enum VectorState {
     /// The index was built with other dimensions than the active embedding.
     DimsMismatch,
     /// The code embedding model is not available (or `brain.embedding: off`):
-    /// the vector signal is off, keyword and graph signals answer alone.
+    /// the vector signal is off, the other signals answer alone.
     Off,
 }
 
@@ -59,6 +82,8 @@ pub struct BrainDiagnostics {
     pub fts_hits: usize,
     pub vector_hits: usize,
     pub graph_hits: usize,
+    /// Matches in function bodies and comments (questions only).
+    pub text_hits: usize,
     pub vector: VectorState,
     /// Embedding tier the project was indexed with (`static` is text-only).
     pub embedding_tier: Option<String>,
@@ -70,8 +95,8 @@ impl BrainDiagnostics {
         let mut out = Vec::new();
         match self.vector {
             VectorState::IndexEmpty => out.push(
-                "vector index is empty or not loaded: results come from keyword and graph \
-                 signals only (run `cora index`)"
+                "vector index is empty or not loaded: results come from keyword, text and \
+                 graph signals only (run `cora index`)"
                     .to_string(),
             ),
             VectorState::DimsMismatch => out.push(
@@ -81,13 +106,13 @@ impl BrainDiagnostics {
             ),
             VectorState::Off => out.push(
                 "vector signal is off (the code embedding model is not available): results come \
-                 from keyword and graph signals only. Run `cora index` with network access once \
+                 from keyword, text and graph signals only. Run `cora index` with network access once \
                  to download the model, or see CORA_EMBED_MODEL_DIR"
                     .to_string(),
             ),
             _ => {}
         }
-        if self.fts_hits == 0 && self.vector_hits > 0 {
+        if self.fts_hits == 0 && self.text_hits == 0 && self.vector_hits > 0 {
             out.push("no keyword matches: every result comes from the vector signal".to_string());
         }
         out
@@ -149,12 +174,34 @@ fn project_vector_path(project_id: i64) -> std::path::PathBuf {
     vector::project_file(project_id, active_backend().tag())
 }
 
-/// Embed every symbol of a project and replace its vector file.
+/// Identifies a vector file and the model it was made with.
+fn vectors_stamp(file: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(crate::embed::model_fingerprint());
+    hash.update(file);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Before the stamp of a file that lacks the latest symbols.
+const OUTDATED: &str = "outdated:";
+
+/// Note in the transaction that changes symbols that the vector file no longer
+/// has them all, so a later run catches up when this one cannot.
+pub(super) fn mark_outdated(conn: &Connection, project_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE projects SET vectors_stamp = ?2 || vectors_stamp
+         WHERE id = ?1 AND substr(vectors_stamp, 1, length(?2)) != ?2",
+        rusqlite::params![project_id, OUTDATED],
+    )?;
+    Ok(())
+}
+
+/// Bring the project's vector file in line with its symbols and replace it.
 ///
-/// The project's whole vector file is rebuilt (embedding is tens of thousands
-/// of symbols per second), so it never holds a vector of a symbol that no longer
-/// exists, and nothing is shared with other projects. Returns the number of
-/// symbols embedded.
+/// Only new symbols are embedded, and vectors of symbols that no longer exist
+/// are removed; nothing is shared with other projects. Returns the number of
+/// symbols of the project.
 pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
     if active_backend() == Backend::Off {
         // No model, no vectors: drop what an earlier model left so nothing stale is read.
@@ -164,8 +211,11 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         return Ok(0);
     }
     let path = project_vector_path(project_id);
+    // One process at a time from reading the symbols to replacing the file:
+    // otherwise the one that read first can replace a newer file with its own.
+    let tx = super::write_transaction(conn)?;
     let mut stmt =
-        conn.prepare("SELECT id, name, signature FROM symbols WHERE project_id = ?1 ORDER BY id")?;
+        tx.prepare("SELECT id, name, signature FROM symbols WHERE project_id = ?1 ORDER BY id")?;
     let rows: Vec<(i64, String, String)> = stmt
         .query_map(rusqlite::params![project_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -180,25 +230,38 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
         return Ok(0);
     }
 
-    let texts: Vec<String> = rows
-        .iter()
-        .map(|(_, name, signature)| {
-            if signature.is_empty() || signature == name {
-                name.clone()
-            } else {
-                format!("{name} {signature}")
-            }
-        })
-        .collect();
-
-    let t_compute = std::time::Instant::now();
-    let vectors = embed_batch_dispatch(&texts);
-    let compute_ms = t_compute.elapsed().as_millis();
-    let dims = vectors.first().map_or_else(active_dims, Vec::len);
+    let embed = |positions: &[usize]| {
+        let texts: Vec<String> = positions
+            .iter()
+            .map(|i| {
+                let (_, name, signature) = &rows[*i];
+                if signature.is_empty() || signature == name {
+                    name.clone()
+                } else {
+                    format!("{name} {signature}")
+                }
+            })
+            .collect();
+        embed_batch_dispatch(&texts)
+    };
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let dims = active_dims();
     let count = rows.len();
+    // The file is only updated when it is the one this database knows, written
+    // with this model. It is not after a change of model, when `cora.db` was
+    // deleted or restored, or after a crash: its ids may then mean other symbols.
+    let stamp: Option<String> = tx.query_row(
+        "SELECT vectors_stamp FROM projects WHERE id = ?1",
+        rusqlite::params![project_id],
+        |row| row.get(0),
+    )?;
+    let stamp = stamp.as_deref().map(|s| s.trim_start_matches(OUTDATED));
+    let old = std::fs::read(&path)
+        .ok()
+        .filter(|bytes| stamp == Some(vectors_stamp(bytes).as_str()));
 
     let t_write = std::time::Instant::now();
-    ProjectVectors::build(dims, rows.iter().map(|r| r.0).zip(vectors))
+    let saved = ProjectVectors::refresh(old.as_deref(), dims, &ids, embed)
         .save(&path)
         .context("save the project's vectors")?;
     vector::forget(&path);
@@ -211,62 +274,91 @@ pub fn embed_project(conn: &Connection, project_id: i64) -> Result<usize> {
 
     let provider = active_provider_name();
     let tier = active_backend().tier();
-    conn.execute(
+    tx.execute(
         "UPDATE projects SET embedding_tier = ?3, embedding_dims = ?1, \
-         embedding_provider = ?4, last_embedded_at = datetime('now') WHERE id = ?2",
+         embedding_provider = ?4, last_embedded_at = datetime('now'), vectors_stamp = ?5 WHERE id = ?2",
         // rusqlite 0.41 binds only i64; dims and limits are small.
         rusqlite::params![
             i64::try_from(dims).unwrap_or(i64::MAX),
             project_id,
             tier,
-            provider
+            provider,
+            vectors_stamp(&saved)
         ],
     )?;
+    drop(stmt);
+    tx.commit()?;
 
     tracing::info!(
-        "Embedded {count} symbols for project {project_id} (embed {compute_ms} ms, write {write_ms} ms, provider={provider}, dims={dims})",
+        "Embedded {count} symbols for project {project_id} ({write_ms} ms, provider={provider}, dims={dims})",
     );
     Ok(count)
 }
 
-/// Hybrid brain search: FTS5 + vector KNN + graph proximity → RRF fusion.
+/// Hybrid brain search: FTS5 + vector KNN + graph proximity → RRF fusion. A
+/// question ([`brain_search_report`]) also searches the text of the symbols.
 pub fn brain_search(
     conn: &Connection,
     project_id: i64,
     query: &str,
     limit: usize,
 ) -> Result<Vec<BrainResult>> {
-    Ok(brain_search_report(conn, project_id, query, limit, false)?.results)
+    Ok(brain_search_report(conn, project_id, query, limit, QueryKind::Name)?.results)
+}
+
+/// What the text of a brain search is, which decides how it is searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    /// Words of one symbol name: a match needs all of them. That finds nothing
+    /// for a sentence and left only the (noisy) vector signal (#717).
+    Name,
+    /// The name and signature of a symbol, to find similar ones. It is reduced
+    /// to its content words, and a symbol matching more of them ranks higher.
+    Signature,
+    /// A question: like [`Self::Signature`], and the text of the symbols is
+    /// searched too. A signature must not do that, its `pub`, `fn` and `str`
+    /// are in every body.
+    Question,
 }
 
 /// `brain_search` that also reports which signals found what.
-///
-/// With `natural`, the query is a question: it is reduced to its content words
-/// and a symbol matching more of them ranks higher. The plain mode requires
-/// every word in one symbol name, which finds nothing for a sentence and left
-/// only the (noisy) vector signal (#717).
 pub fn brain_search_report(
     conn: &Connection,
     project_id: i64,
     query: &str,
     limit: usize,
-    natural: bool,
+    kind: QueryKind,
 ) -> Result<BrainReport> {
     let limit = limit.min(50);
-    let fetch_limit = limit * 2;
+    let natural = kind != QueryKind::Name;
+    // One word is a name to look up, and must be found as it is.
+    let question = kind == QueryKind::Question && query.split_whitespace().nth(1).is_some();
+    let fetch_limit = if question { QUESTION_FETCH } else { limit * 2 };
 
     let terms = if natural {
         question_terms(query)
     } else {
         Vec::new()
     };
-    let fts_hits = if natural {
+    let fts_hits = if question {
+        fts5_question_search(conn, project_id, &terms, fetch_limit)
+    } else if natural {
         fts5_terms_search(conn, project_id, query, &terms, fetch_limit)
     } else {
         fts5_search(conn, project_id, query, fetch_limit)
     };
     let (vec_hits, vector_state) = vector_search_state(project_id, query, fetch_limit);
     let graph_hits = graph_proximity_search(conn, project_id, &fts_hits, fetch_limit);
+    let text_hits = if kind == QueryKind::Question {
+        crate::index::text::search(conn, project_id, query, STOP_WORDS, fetch_limit).unwrap_or_else(
+            |e| {
+                tracing::warn!("text search error: {e}");
+                Vec::new()
+            },
+        )
+    } else {
+        Vec::new()
+    };
 
     let embedding_tier: Option<String> = conn
         .query_row(
@@ -276,27 +368,23 @@ pub fn brain_search_report(
         )
         .ok();
     // ── RRF Fusion ──────────────────────────────────────────────────────
+    let signals: [(&str, f32, Vec<i64>); 4] = [
+        ("fts", 1.0, fts_hits.iter().map(|h| h.0).collect()),
+        ("vector", 1.0, vec_hits.iter().map(|h| h.0).collect()),
+        ("graph", 1.0, graph_hits.iter().map(|h| h.0).collect()),
+        ("text", TEXT_WEIGHT, text_hits.iter().map(|h| h.0).collect()),
+    ];
     let mut fused: HashMap<i64, (f32, Vec<String>)> = HashMap::new();
-
-    for (rank, (id, _score)) in fts_hits.iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank as f32 + 1.0));
-        let entry = fused.entry(*id).or_insert((0.0, Vec::new()));
-        entry.0 += rrf;
-        entry.1.push("fts".into());
+    for (name, weight, hits) in &signals {
+        for (rank, id) in hits.iter().enumerate() {
+            let entry = fused.entry(*id).or_default();
+            entry.0 += weight / (RRF_K + (rank as f32 + 1.0));
+            entry.1.push((*name).to_string());
+        }
     }
 
-    for (rank, (id, _sim)) in vec_hits.iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank as f32 + 1.0));
-        let entry = fused.entry(*id).or_insert((0.0, Vec::new()));
-        entry.0 += rrf;
-        entry.1.push("vector".into());
-    }
-
-    for (rank, (id, _depth)) in graph_hits.iter().enumerate() {
-        let rrf = 1.0 / (RRF_K + (rank as f32 + 1.0));
-        let entry = fused.entry(*id).or_insert((0.0, Vec::new()));
-        entry.0 += rrf;
-        entry.1.push("graph".into());
+    if question {
+        weigh_by_file(conn, &mut fused, &terms, is_about_tests(query));
     }
 
     let mut ranked: Vec<_> = fused.into_iter().collect();
@@ -318,6 +406,7 @@ pub fn brain_search_report(
             fts_hits: fts_hits.len(),
             vector_hits: vec_hits.len(),
             graph_hits: graph_hits.len(),
+            text_hits: text_hits.len(),
             vector: vector_state,
             embedding_tier,
         },
@@ -328,11 +417,15 @@ pub fn brain_search_report(
 
 /// FTS5 keyword search → (symbol_id, rank_score) pairs.
 fn fts5_search(conn: &Connection, project_id: i64, query: &str, limit: usize) -> Vec<(i64, f64)> {
-    let sq = SymbolQuery::text(query);
-    match crate::index::search(conn, project_id, &sq) {
+    let mut hits = fts5_matches(conn, project_id, &SymbolQuery::text(query));
+    hits.truncate(limit);
+    hits
+}
+
+fn fts5_matches(conn: &Connection, project_id: i64, query: &SymbolQuery) -> Vec<(i64, f64)> {
+    match crate::index::search(conn, project_id, query) {
         Ok(results) => results
             .into_iter()
-            .take(limit)
             .map(|r| (r.symbol.id, r.score))
             .collect(),
         Err(e) => {
@@ -342,7 +435,100 @@ fn fts5_search(conn: &Connection, project_id: i64, query: &str, limit: usize) ->
     }
 }
 
-/// FTS5 search for a question: the whole query first (all words in one name),
+/// Whether a question asks for tests.
+fn is_about_tests(query: &str) -> bool {
+    query.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_lowercase().as_str(),
+            "test" | "tests" | "tested" | "testing" | "unittest" | "unittests" | "pytest"
+        )
+    })
+}
+
+/// Adjust the scores for a question: test code counts less, and matches in one
+/// file support each other. A test counts in full when the question is about
+/// tests or when its name has all of at least [`NAMING_TERMS`] words, so it can be
+/// found by its name.
+fn weigh_by_file(
+    conn: &Connection,
+    fused: &mut HashMap<i64, (f32, Vec<String>)>,
+    terms: &[String],
+    about_tests: bool,
+) {
+    let Ok(mut stmt) = conn.prepare("SELECT file, is_test, name FROM symbols WHERE id = ?1") else {
+        return;
+    };
+    let mut files: HashMap<String, Vec<(i64, f32)>> = HashMap::new();
+    for (id, (score, _)) in fused.iter() {
+        let row = stmt.query_row([id], |r| {
+            Ok((r.get(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?))
+        });
+        let Ok((file, is_test, name)) = row else {
+            continue;
+        };
+        let named = || {
+            let name = name.to_lowercase();
+            terms.len() >= NAMING_TERMS && terms.iter().all(|t| name.contains(t.as_str()))
+        };
+        let factor = if is_test && !about_tests && !named() {
+            TEST_FACTOR
+        } else {
+            1.0
+        };
+        files.entry(file).or_default().push((*id, score * factor));
+    }
+    for matches in files.values_mut() {
+        matches.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (at, (id, score)) in matches.iter().enumerate() {
+            let others = matches.iter().enumerate().filter(|(other, _)| *other != at);
+            let support: f32 = others.take(FILE_MATCHES).map(|(_, m)| m.1).sum();
+            if let Some(entry) = fused.get_mut(id) {
+                entry.0 = score + FILE_SUPPORT * support;
+            }
+        }
+    }
+}
+
+/// FTS5 search for the words of a question. A symbol is ranked by the words it
+/// matches, a rare word counting more than one that is in many names, then by
+/// its best rank for any of them.
+fn fts5_question_search(
+    conn: &Connection,
+    project_id: i64,
+    terms: &[String],
+    limit: usize,
+) -> Vec<(i64, f64)> {
+    let count = "SELECT COUNT(*) FROM symbols WHERE project_id = ?1";
+    let symbols: i64 = conn
+        .query_row(count, [project_id], |r| r.get(0))
+        .unwrap_or(0);
+    // id -> (weight of the words matched, best position, best score)
+    let mut found: HashMap<i64, (f64, usize, f64)> = HashMap::new();
+    for term in terms {
+        // All of them: their number says how rare the word is.
+        let query = SymbolQuery {
+            limit: usize::MAX,
+            ..SymbolQuery::text(term)
+        };
+        let hits = fts5_matches(conn, project_id, &query);
+        let rarity = (symbols as f64 / (hits.len() as f64 + 1.0)).ln().max(0.1);
+        for (pos, (id, score)) in hits.into_iter().enumerate() {
+            let e = found.entry(id).or_insert((0.0, pos, score));
+            e.0 += rarity;
+            if pos < e.1 {
+                (e.1, e.2) = (pos, score);
+            }
+        }
+    }
+    let mut ranked: Vec<_> = found.into_iter().collect();
+    ranked.sort_by(|(a_id, a), (b_id, b)| {
+        b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a_id.cmp(b_id))
+    });
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(id, m)| (id, m.2)).collect()
+}
+
+/// FTS5 search for a signature: the whole query first (all words in one name),
 /// then each content word on its own. A symbol is ranked by how many of the
 /// words it matches, then by its best rank for any of them.
 fn fts5_terms_search(
@@ -391,18 +577,32 @@ fn fts5_terms_search(
         .collect()
 }
 
-/// True when the project's vector file for the active model is missing, from an
-/// older format or built with other dimensions: it must be (re)built even if no
+/// True when the project's vector file is missing or is not the one written for
+/// the present symbols with the active model: it must be updated even if no
 /// source file changed since the last `cora index`, for example on the first run
-/// after the model changed.
-pub fn project_needs_embedding(project_id: i64) -> bool {
+/// after the model changed or after a run that could not write it.
+pub fn project_needs_embedding(conn: &Connection, project_id: i64) -> bool {
     if active_backend() == Backend::Off {
         return false;
     }
-    !matches!(
-        vector::load_cached(&project_vector_path(project_id), active_dims()),
-        Loaded::Ready(_)
-    )
+    let stamp: Option<String> = conn
+        .query_row(
+            "SELECT vectors_stamp FROM projects WHERE id = ?1",
+            rusqlite::params![project_id],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    match std::fs::read(project_vector_path(project_id)) {
+        Ok(bytes) => stamp != Some(vectors_stamp(&bytes)),
+        // Without symbols there is nothing to embed.
+        Err(_) => conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM symbols WHERE project_id = ?1)",
+                rusqlite::params![project_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(true),
+    }
 }
 
 /// Meaning-based matches for a multi-word query, to complete a keyword search
@@ -422,7 +622,7 @@ pub fn semantic_matches(
     if room == 0 || text.split_whitespace().count() < 2 {
         return Vec::new();
     }
-    let Ok(report) = brain_search_report(conn, project_id, text, 50, true) else {
+    let Ok(report) = brain_search_report(conn, project_id, text, 50, QueryKind::Question) else {
         return Vec::new();
     };
     report
@@ -500,10 +700,16 @@ fn graph_proximity_search(
     };
 
     let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT s.id FROM symbols s
-         JOIN edges e ON (e.target = s.name OR e.source = s.name)
-         WHERE (e.source = ?1 OR e.target = ?1) AND e.project_id = ?2
-         AND s.project_id = ?2 AND s.id != ?3
+        // The names on both ends of the edges of the top match, then their
+        // symbols: joining the two tables on `OR` compares every pair.
+        "WITH near AS (
+             SELECT source, target FROM edges WHERE source = ?1 AND project_id = ?2
+             UNION
+             SELECT source, target FROM edges WHERE target = ?1 AND project_id = ?2)
+         SELECT id FROM symbols
+         WHERE name IN (SELECT source FROM near UNION SELECT target FROM near)
+         AND project_id = ?2 AND id != ?3
+         ORDER BY id
          LIMIT ?4",
     ) else {
         return Vec::new();
@@ -640,6 +846,31 @@ pub fn tzif() {}
     }
 
     #[test]
+    fn neighbours_in_the_graph_come_from_the_same_project() {
+        let (conn, a) = db();
+        let b = crate::index::schema::get_or_create_project(&conn, "/tmp/other").unwrap();
+        for (name, project) in [("top", a), ("near", a), ("far", a), ("near", b), ("up", a)] {
+            conn.execute(
+                "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
+                 VALUES (?1, 'function', 'f.rs', 1, '', 'rs', ?2)",
+                rusqlite::params![name, project],
+            )
+            .unwrap();
+        }
+        for (source, target, project) in [("top", "near", a), ("up", "top", a), ("top", "far", b)] {
+            conn.execute(
+                "INSERT INTO edges (source, kind, target, file, line, project_id)
+                 VALUES (?1, 'USES', ?2, 'f.rs', 1, ?3)",
+                rusqlite::params![source, target, project],
+            )
+            .unwrap();
+        }
+        let found = graph_proximity_search(&conn, a, &[(1, 1.0)], 10);
+        let ids: Vec<i64> = found.iter().map(|f| f.0).collect();
+        assert_eq!(ids, [2, 5]);
+    }
+
+    #[test]
     fn a_question_is_reduced_to_its_content_words() {
         let t = question_terms("how does web_search pick its backend and read env");
         assert_eq!(
@@ -692,7 +923,7 @@ pub fn tzif() {}
     fn the_web_search_question_finds_its_answer_by_keyword() {
         let (conn, pid) = fixture();
         let q = "how does web_search pick its backend and read env";
-        let report = brain_search_report(&conn, pid, q, 5, true).unwrap();
+        let report = brain_search_report(&conn, pid, q, 5, QueryKind::Question).unwrap();
         // Only the keyword signal is under test: a vector index on disk (the
         // developer's own) may add hits that carry no `fts` signal.
         let got: Vec<&str> = report
@@ -721,13 +952,175 @@ pub fn tzif() {}
         assert!(report.diagnostics.fts_hits >= 3);
     }
 
+    /// #880: the words of a question that are only in a comment or a body.
+    #[test]
+    fn a_question_finds_a_function_by_its_body_and_comment() {
+        let (conn, pid) = db();
+        let other = conn
+            .query_row(
+                "INSERT INTO projects (root_path, name) VALUES ('/o', 'o') RETURNING id",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        let source = "fn alpha() {\n    parkingMeter();\n}\n\n/// Retries when the server is overloaded.\nfn beta() {}\n";
+        crate::index::index_file(&conn, pid, "a.rs", source, "rs").unwrap();
+        crate::index::index_file(&conn, other, "a.rs", source, "rs").unwrap();
+        let find = |q: &str| -> Vec<String> {
+            let report = brain_search_report(&conn, pid, q, 5, QueryKind::Question).unwrap();
+            let by_text = |r: &BrainResult| r.signals.iter().any(|s| s == "text");
+            let hits = report.results.into_iter().filter(by_text);
+            hits.map(|r| r.name).collect()
+        };
+        assert_eq!(find("what happens on a server overload"), ["beta"]);
+        assert_eq!(find("where is the parking handled"), ["alpha"]);
+
+        // A changed file and a deleted project take their text along.
+        crate::index::index_file(&conn, pid, "a.rs", "fn alpha() {}\n", "rs").unwrap();
+        assert!(find("server overload parking").is_empty());
+        crate::index::schema::delete_project(&conn, other).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM symbol_text", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    fn best(conn: &Connection, pid: i64, q: &str, limit: usize) -> Vec<String> {
+        let report = brain_search_report(conn, pid, q, limit, QueryKind::Question).unwrap();
+        // Without the matches that only a vector file of the developer adds.
+        let by_words = |r: &BrainResult| r.signals.iter().any(|s| s == "fts" || s == "text");
+        let hits = report.results.into_iter().filter(by_words);
+        hits.map(|r| r.name).collect()
+    }
+
+    /// #890: the name of a test says what happens, like the question does.
+    #[test]
+    fn a_question_ranks_the_code_before_its_test() {
+        let (conn, pid) = db();
+        let code = "fn retry() {\n    // The server is overloaded.\n}\n";
+        let test = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn an_overloaded_server_is_asked_again() {}\n}\n";
+        crate::index::index_file(&conn, pid, "src/net.rs", &format!("{code}{test}"), "rs").unwrap();
+        crate::index::index_file(
+            &conn,
+            pid,
+            "tests/net.rs",
+            "fn overloaded_server_in_a_test_file() {}\n",
+            "rs",
+        )
+        .unwrap();
+        let got = best(&conn, pid, "what if the server is overloaded", 5);
+        assert_eq!(got[0], "retry", "{got:?}");
+        let got = best(&conn, pid, "is it overloaded", 5);
+        assert_eq!(got[0], "retry", "one word does not name a test: {got:?}");
+        // A question about tests and the name of a test still find the test.
+        let got = best(&conn, pid, "test for an overloaded server", 5);
+        assert_ne!(got[0], "retry", "{got:?}");
+        let name = "an_overloaded_server_is_asked_again";
+        assert_eq!(best(&conn, pid, name, 5)[0], name);
+        assert_eq!(best(&conn, pid, &name.replace('_', " "), 5)[0], name);
+    }
+
+    #[test]
+    fn a_question_about_tests_is_known_by_its_words() {
+        for q in [
+            "which tests cover it",
+            "Test the cache",
+            "run test_cache",
+            "one two three four five six seven eight nine ten unit tests",
+        ] {
+            assert!(is_about_tests(q), "{q}");
+        }
+        for q in ["the latest version", "testament of a contest", ""] {
+            assert!(!is_about_tests(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn matches_in_one_file_support_each_other() {
+        let mut fused: HashMap<i64, (f32, Vec<String>)> = HashMap::new();
+        let (conn, pid) = db();
+        for (id, file, is_test, score) in [
+            (1, "one.rs", false, 1.0),
+            (2, "many.rs", false, 0.9),
+            (3, "many.rs", false, 0.5),
+            (4, "many.rs", true, 0.8),
+            (5, "many.rs", false, 0.3),
+            (6, "many.rs", false, 0.2),
+        ] {
+            conn.execute(
+                "INSERT INTO symbols (id, name, kind, file, line, project_id, is_test)
+                 VALUES (?1, 'f', 'function', ?2, 1, ?3, ?4)",
+                rusqlite::params![id, file, pid, is_test],
+            )
+            .unwrap();
+            fused.insert(id, (score, vec![]));
+        }
+        let mut about_tests = fused.clone();
+        weigh_by_file(&conn, &mut fused, &["x".to_string()], false);
+        weigh_by_file(&conn, &mut about_tests, &["x".to_string()], true);
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-5, "{got} != {want}");
+        near(fused[&1].0, 1.0);
+        // The next three: 0.5, the test at half of 0.8, and 0.3.
+        near(fused[&2].0, 0.9 + 0.4 * 1.2);
+        near(fused[&4].0, 0.4 + 0.4 * 1.7);
+        near(about_tests[&2].0, 0.9 + 0.4 * 1.6);
+        near(about_tests[&4].0, 0.8 + 0.4 * 1.7);
+    }
+
+    #[test]
+    fn a_rare_word_counts_more_than_common_ones() {
+        let (conn, pid) = db();
+        let mut source = String::from("fn quota() {}\nfn read_file() {}\n");
+        for i in 0..40 {
+            source.push_str(&format!("fn read_{i}() {{}}\nfn file_{i}() {{}}\n"));
+        }
+        crate::index::index_file(&conn, pid, "a.rs", &source, "rs").unwrap();
+        let terms = ["read", "file", "quota"].map(String::from);
+        let id = |name: &str| -> i64 {
+            conn.query_row("SELECT id FROM symbols WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let got = fts5_question_search(&conn, pid, &terms, 3);
+        assert_eq!(got[0].0, id("quota"));
+        assert_eq!(got[1].0, id("read_file"), "two words before one");
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn the_first_results_do_not_depend_on_the_limit() {
+        let (conn, pid) = db();
+        let add = |file: String, source: String| {
+            crate::index::index_file(&conn, pid, &file, &source, "rs").unwrap();
+        };
+        // Four are better by name, four others by body: the one that is good in
+        // both is only seen when enough matches of each are looked at.
+        for i in 0..4 {
+            add(format!("n{i}.rs"), format!("fn profile_{i}() {{}}\n"));
+            let body = "zebra ".repeat(20);
+            add(
+                format!("b{i}.rs"),
+                format!("fn f{i}() {{\n    // {body}\n}}\n"),
+            );
+        }
+        let both = "fn a_much_longer_profile_name() {\n    // a zebra among many other words\n}\n";
+        add("both.rs".into(), both.into());
+        let q = "zebra profile";
+        let all = best(&conn, pid, q, 50);
+        assert_eq!(all[0], "a_much_longer_profile_name", "{all:?}");
+        for limit in [1, 2, 5] {
+            assert_eq!(best(&conn, pid, q, limit), all[..limit], "limit {limit}");
+        }
+    }
+
     /// The plain mode needs every word in one name, so the same sentence finds
     /// nothing by keyword; that is the failure the natural mode fixes.
     #[test]
     fn plain_mode_finds_nothing_for_a_sentence() {
         let (conn, pid) = fixture();
         let q = "how does web_search pick its backend and read env";
-        let plain = brain_search_report(&conn, pid, q, 5, false).unwrap();
+        let plain = brain_search_report(&conn, pid, q, 5, QueryKind::Name).unwrap();
         assert_eq!(plain.diagnostics.fts_hits, 0);
     }
 
@@ -738,6 +1131,7 @@ pub fn tzif() {}
             fts_hits: 2,
             vector_hits: 0,
             graph_hits: 0,
+            text_hits: 0,
             vector: VectorState::IndexEmpty,
             embedding_tier: None,
         };
@@ -769,7 +1163,7 @@ pub fn tzif() {}
     #[test]
     fn a_search_reports_the_signals_that_answered() {
         let (conn, pid) = fixture();
-        let report = brain_search_report(&conn, pid, "web_search", 5, true).unwrap();
+        let report = brain_search_report(&conn, pid, "web_search", 5, QueryKind::Question).unwrap();
         assert!(report.diagnostics.fts_hits >= 1);
         assert_eq!(report.diagnostics.terms[0], "web_search");
     }
@@ -781,6 +1175,7 @@ pub fn tzif() {}
             fts_hits: 0,
             vector_hits: 4,
             graph_hits: 0,
+            text_hits: 0,
             vector: VectorState::Used,
             embedding_tier: Some("potion".to_string()),
         };
@@ -799,6 +1194,7 @@ pub fn tzif() {}
             fts_hits: 3,
             vector_hits: 0,
             graph_hits: 0,
+            text_hits: 0,
             vector: VectorState::Off,
             embedding_tier: None,
         };

@@ -174,7 +174,14 @@ pub async fn execute_scan(
     } else {
         DEFAULT_MAX_FILES_PER_BATCH
     };
-    let batches = batch_files(&files, DEFAULT_BATCH_CHAR_BUDGET, max_files_per_batch);
+    // Batches and brain context go to the judge only: without one, making them
+    // took longer than the checks themselves (#898).
+    let has_judge = matches!(judge, JudgeChoice::Llm(_));
+    let batches = if has_judge {
+        batch_files(&files, DEFAULT_BATCH_CHAR_BUDGET, max_files_per_batch)
+    } else {
+        Vec::new()
+    };
     debug!(
         batches = batches.len(),
         max_files = max_files_per_batch,
@@ -184,7 +191,7 @@ pub async fn execute_scan(
     // 4. Build brain context once for the entire scan (if use_brain enabled).
     //    Extracts defined symbols from the file list and queries the symbol
     //    index for impact analysis, affected tests, and related patterns.
-    let brain_ctx = if config.context_chain.use_brain {
+    let brain_ctx = if has_judge && config.context_chain.use_brain {
         crate::engine::review::build_scan_brain_context(
             &files,
             config.context_chain.impact_depth,
@@ -320,6 +327,7 @@ pub(crate) fn index_findings(
         usize::MAX,
         &index_skip,
         config.scan_keep_generated,
+        &config.analysis.entry_point_patterns,
     )
 }
 
@@ -1032,5 +1040,75 @@ mod tests {
         ];
         let err = judge_batches(&judge, &config, &batches, &[], None, false).await;
         assert!(err.is_err());
+    }
+
+    /// #893: `cora scan` reported every inline test as dead, because only
+    /// `cora dead-code` told the query where the sources are. All three surfaces
+    /// must give the same answer.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn scan_and_review_agree_with_the_dead_code_command() {
+        let src = "\
+fn orphan() {}
+
+fn plugin_start_up() {}
+
+fn kept() {} // cora: keep
+
+trait Shape {
+    fn area(&self) -> u8 {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adds_up() {}
+}
+";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), src).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::index::schema::run_migrations(&conn).unwrap();
+        let pid = crate::index::ensure_project(&conn, dir.path()).unwrap();
+        crate::index::index_file(&conn, pid, "src/main.rs", src, "rs").unwrap();
+
+        let mut config = crate::config::schema::Config::default();
+        config.analysis.entry_point_patterns = vec!["plugin_*".to_string()];
+        let command = crate::index::queries::find_dead_code(
+            &conn,
+            pid,
+            &config,
+            crate::index::queries::DeadCodeFlags::default(),
+        )
+        .unwrap();
+        let command: Vec<_> = command.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(command, ["orphan"]);
+
+        let bridge = crate::engine::index_bridge::IndexBridge::from_connection(conn, dir.path())
+            .expect("bridge");
+        let title = "[index-dead-code] Potentially dead code: orphan";
+        let entry = crate::engine::scanner::FileEntry {
+            path: "src/main.rs".to_string(),
+            content: src.to_string(),
+            lines: src.lines().count(),
+        };
+        let scan = index_findings(&config, &bridge, &[entry]).findings;
+        let scan: Vec<_> = scan.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(scan, [title]);
+
+        let diff = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -0,0 +1,1 @@
++fn orphan() {}
+";
+        let chunks = crate::engine::diff_parser::parse_diff(diff);
+        let review = crate::engine::deterministic::run(&chunks, &config, &bridge, None).index_dead;
+        let review: Vec<_> = review.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(review, [title]);
     }
 }

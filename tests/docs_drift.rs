@@ -552,3 +552,62 @@ fn agent_md_names_every_workflow() {
     }
     assert!(seen >= 5, "found only {seen} workflows");
 }
+
+/// The paths in the code tree of AGENT.md, from its `src/` block.
+fn agent_md_tree_paths(agent: &str) -> Vec<String> {
+    let tree = agent
+        .split("```\nsrc/\n")
+        .nth(1)
+        .and_then(|t| t.split("```").next())
+        .expect("AGENT.md has no src/ tree");
+    let mut dirs: Vec<String> = Vec::new();
+    let mut paths = Vec::new();
+    for line in tree.lines() {
+        // Each level is four characters wide: `│   ` or `├── `.
+        let Some(mark) = line.find("── ") else {
+            continue;
+        };
+        let depth = line[..mark].chars().count() / 4;
+        let name = line[mark + "── ".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap();
+        dirs.truncate(depth);
+        paths.push(format!("src/{}{name}", dirs.concat()));
+        if name.ends_with('/') {
+            dirs.push(name.to_string());
+        }
+    }
+    paths
+}
+
+#[test]
+fn the_code_tree_in_agent_md_exists() {
+    let paths = agent_md_tree_paths(&read("AGENT.md"));
+    assert!(paths.contains(&"src/engine/rules/builtin.rs".to_string()));
+    let missing: Vec<_> = paths.iter().filter(|p| !root().join(p).exists()).collect();
+    assert!(missing.is_empty(), "AGENT.md names {missing:?}");
+}
+
+#[test]
+fn agent_md_has_the_current_rust_and_schema_versions() {
+    let agent = read("AGENT.md");
+    let msrv = format!("(MSRV {})", cargo_package_value("rust-version"));
+    assert!(agent.contains(&msrv), "AGENT.md should say {msrv}");
+
+    let latest = Regex::new(r"if current < (\d+)")
+        .unwrap()
+        .captures_iter(&read("src/index/schema.rs"))
+        .map(|c| c[1].parse::<u32>().unwrap())
+        .max()
+        .expect("schema.rs has migrations");
+    let named = Regex::new(r"schema v(\d+)").unwrap();
+    let named: Vec<u32> = named
+        .captures_iter(&agent)
+        .map(|c| c[1].parse().unwrap())
+        .collect();
+    assert!(
+        !named.is_empty() && named.iter().all(|v| *v == latest),
+        "{named:?}, not {latest}"
+    );
+}

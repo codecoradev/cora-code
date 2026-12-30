@@ -57,9 +57,30 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// `cora ... | head -1` closes our output early. `println!` panics then; end
+/// without a message instead, with the status a shell shows for a program
+/// stopped by SIGPIPE (#899). Every other panic is reported as usual.
+fn exit_quietly_on_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed_pipe = info
+            .payload()
+            .downcast_ref::<String>()
+            .is_some_and(|message| {
+                message.starts_with("failed printing to std") && message.contains("Broken pipe")
+            });
+        if closed_pipe {
+            std::process::exit(141);
+        }
+        report(info);
+    }));
+}
+
 #[allow(clippy::too_many_lines)]
 #[tokio::main]
 async fn main() -> Result<()> {
+    exit_quietly_on_closed_pipe();
+
     let cli = Cli::parse();
 
     // Set up logging based on verbosity
@@ -486,8 +507,13 @@ async fn main() -> Result<()> {
             index::session::configure_for_search(index::session::ConfigSource::Full(
                 cli.global.config.as_deref(),
             ));
-            let report =
-                index::brain::brain_search_report(&conn, project_id, &query_str, limit, true)?;
+            let report = index::brain::brain_search_report(
+                &conn,
+                project_id,
+                &query_str,
+                limit,
+                index::brain::QueryKind::Question,
+            )?;
             let diag = &report.diagnostics;
             let results = report.results;
 
@@ -496,8 +522,9 @@ async fn main() -> Result<()> {
             eprintln!(
                 "{}",
                 format!(
-                    "signals: keyword={} vector={} graph={} (terms: {})",
+                    "signals: keyword={} text={} vector={} graph={} (terms: {})",
                     diag.fts_hits,
+                    diag.text_hits,
                     diag.vector_hits,
                     diag.graph_hits,
                     diag.terms.join(", ")
@@ -928,7 +955,7 @@ async fn main() -> Result<()> {
         } => {
             // Resolve the project root the same way `cora index` does, so
             // dead-code queries the workspace the index actually built (#522).
-            let (conn, project_id, project_root) =
+            let (conn, project_id, _) =
                 engine::index_bridge::IndexBridge::open_or_create_cwd()?.into_strict_parts()?;
 
             // Load config for entry_point_patterns
@@ -945,7 +972,6 @@ async fn main() -> Result<()> {
                 include_tests,
                 include_pub_api: include_public,
                 min_lines,
-                project_root: Some(project_root.clone()),
             };
             let results = index::queries::find_dead_code(&conn, project_id, &config, flags)?;
             if json {
