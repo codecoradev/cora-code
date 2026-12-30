@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-29
+
 ### Changed
 
 - **The code intelligence commands are much faster, with the same results.** (#888) Measured on a 389-file Rust workspace with 56,000 calls:
@@ -1270,7 +1272,11 @@ Benchmarked on the cora-code repository (1,864 symbols, 115 Rust files, x86_64):
 - **Cross-platform** — Linux (x86_64, ARM64), macOS (Apple Silicon), Windows (x86_64)
 - **MIT License** — fully open source
 
-[Unreleased]: https://github.com/codecoradev/cora-code/compare/v0.21.1...develop
+[Unreleased]: https://github.com/codecoradev/cora-code/compare/v0.24.0...develop
+[0.24.0]: https://github.com/codecoradev/cora-code/compare/v0.23.0...v0.24.0
+[0.23.0]: https://github.com/codecoradev/cora-code/compare/v0.22.1...v0.23.0
+[0.22.1]: https://github.com/codecoradev/cora-code/compare/v0.22.0...v0.22.1
+[0.22.0]: https://github.com/codecoradev/cora-code/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/codecoradev/cora-code/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/codecoradev/cora-code/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/codecoradev/cora-code/compare/v0.19.0...v0.20.0
