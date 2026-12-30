@@ -176,9 +176,25 @@ Runtime embedding backend selection — no recompilation needed to switch.
 - `BrainConfig` + `BrainEmbeddingMode` in config schema — ✓ Done
 - Schema v7 — `embed_fingerprint TEXT` column on `symbols` — ✓ Done
 
-## Future — What's Next
+## v0.14 to v0.24
 
-### Other
+The highlights of each version. The [changelog](https://github.com/codecoradev/cora-code/blob/main/CHANGELOG.md) has every change.
 
-- [#117](https://github.com/codecoradev/cora-code/issues/117) Lightweight agent follow-up — 1 capped tool-call — → Planned
-- [#132](https://github.com/codecoradev/cora-code/issues/132) GitHub App backend MVP in Rust (Axum) — → Planned
+- **v0.14** — Relicensed to Apache-2.0; dead-code skips the public API; prompts show the enclosing scope — ✓ Done
+- **v0.15** — Quantized vector store for Brain Mode — ✓ Done
+- **v0.16** — Inline suppression with `cora-ignore:`; a project config can no longer redirect the API key — ✓ Done
+- **v0.17** — A `rule_id` on deterministic findings; suppression matches rule ids — ✓ Done
+- **v0.18** — Signed release checksums, verified by `install.sh` and `cora upgrade` ([#591](https://github.com/codecoradev/cora-code/issues/591)) — ✓ Done
+- **v0.19** — The calling agent as the reviewer ([#647](https://github.com/codecoradev/cora-code/issues/647)); review and scan without an API key ([#646](https://github.com/codecoradev/cora-code/issues/646)) — ✓ Done
+- **v0.20** — Commit gate for agents ([#674](https://github.com/codecoradev/cora-code/issues/674)); rules scoped to paths ([#680](https://github.com/codecoradev/cora-code/issues/680)) — ✓ Done
+- **v0.21** — A code embedding model inside the release binaries ([#746](https://github.com/codecoradev/cora-code/issues/746), [#761](https://github.com/codecoradev/cora-code/issues/761)); setup of Claude Code, Hermes, pi, omp and opencode ([#753](https://github.com/codecoradev/cora-code/issues/753)); large diffs reviewed in chunks ([#720](https://github.com/codecoradev/cora-code/issues/720)) — ✓ Done
+- **v0.22** — `cora grep` ([#813](https://github.com/codecoradev/cora-code/issues/813)); MCP resources and skills ([#814](https://github.com/codecoradev/cora-code/issues/814)); ignore defaults per language ([#828](https://github.com/codecoradev/cora-code/issues/828)); parallel review and scan ([#811](https://github.com/codecoradev/cora-code/issues/811), [#846](https://github.com/codecoradev/cora-code/issues/846)) — ✓ Done
+- **v0.23** — Internal split of `main.rs` and `ast.rs` ([#848](https://github.com/codecoradev/cora-code/issues/848)) — ✓ Done
+- **v0.24** — Call graph for every language with AST support ([#878](https://github.com/codecoradev/cora-code/issues/878)); much faster code intelligence ([#888](https://github.com/codecoradev/cora-code/issues/888)); `cora brain` searches the code itself ([#880](https://github.com/codecoradev/cora-code/issues/880)); one dead-code check for all commands ([#893](https://github.com/codecoradev/cora-code/issues/893)) — ✓ Done
+
+## On hold
+
+Closed for now. Open an issue if you need one of these.
+
+- [#117](https://github.com/codecoradev/cora-code/issues/117) Lightweight agent follow-up — 1 capped tool-call — deferred
+- [#132](https://github.com/codecoradev/cora-code/issues/132) GitHub App backend in Rust (Axum) — on hold, the focus is the CLI

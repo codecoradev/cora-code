@@ -230,7 +230,7 @@ Measured on the cora-code repository (1,996 symbols, 179 files, release build, w
 | [Providers](https://codecora.dev/cora/docs/providers) | Supported LLM providers |
 | [Examples](https://codecora.dev/cora/docs/examples) | Common workflows & CI setup |
 | [Changelog](https://codecora.dev/cora/docs/changelog) | Release history |
-| [Roadmap](https://codecora.dev/cora/docs/roadmap) | Planned features |
+| [Roadmap](https://codecora.dev/cora/docs/roadmap) | What each version brought, and what is on hold |
 
 ## Star History
 
