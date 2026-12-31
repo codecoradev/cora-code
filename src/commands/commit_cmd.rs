@@ -20,7 +20,7 @@ const EXIT_BLOCKED: i32 = 2;
 pub struct CommitOptions {
     /// YOLO mode — auto-commit, no prompts.
     pub yolo: bool,
-    /// Force commit even if quality gate fails.
+    /// Commit even if the review blocks or the model did not review.
     pub force: bool,
     /// Skip review, only generate commit message.
     pub no_review: bool,
@@ -82,9 +82,7 @@ pub async fn execute_commit(
     }
 
     // 2. Review (unless --no-review)
-    let _review_response = if opts.no_review {
-        None
-    } else {
+    if !opts.no_review {
         let response = crate::engine::review::review_diff_with_cache(
             config,
             llm_config,
@@ -108,8 +106,6 @@ pub async fn execute_commit(
                 ci: false,
             },
         );
-        let gate_result = shaped.gate.clone();
-        let gate_failed = shaped.gate_failed();
 
         // Review history in cora.db (best-effort)
         finalize::save_history(
@@ -125,12 +121,13 @@ pub async fn execute_commit(
             &shaped,
         );
 
-        if gate_failed && !opts.force {
+        // Same decision as `cora review`: the quality gate, or `hook.mode: block`.
+        if shaped.exit_code == EXIT_BLOCKED && !opts.force {
             // Print findings
             let formatter = crate::formatters::formatter_for(OutputFormat::Pretty);
             let output = formatter.format_review(&filtered)?;
             print!("{output}");
-            if let Some(gate) = &gate_result {
+            if let Some(gate) = &shaped.gate {
                 print!("{}", quality_gate::format_gate_output(gate));
             }
             eprintln!(
@@ -149,8 +146,24 @@ pub async fn execute_commit(
             eprint!("{output}");
         }
 
-        Some(filtered)
-    };
+        // The model did not review this diff: only the deterministic checks ran.
+        if let Some(why) = &response.judge_failure {
+            eprintln!(
+                "{}",
+                format!("The model review failed: {why}. Only the deterministic checks ran.")
+                    .yellow()
+            );
+            if config.review.fail_on_incomplete && !opts.force {
+                eprintln!(
+                    "{}",
+                    "Not committed. Try again, or use: cora commit --force"
+                        .red()
+                        .bold()
+                );
+                return Ok(EXIT_ERROR);
+            }
+        }
+    }
 
     // 3. Generate commit message
     if !opts.quiet {

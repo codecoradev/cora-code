@@ -63,13 +63,6 @@ impl Shape {
             None => "disabled",
         }
     }
-
-    /// True when the quality gate ran and failed.
-    pub fn gate_failed(&self) -> bool {
-        self.gate
-            .as_ref()
-            .is_some_and(|g| g.status == GateStatus::Fail)
-    }
 }
 
 /// Filter `issues` in place, then decide gate, blocking and exit code against
@@ -295,14 +288,12 @@ mod tests {
         // A critical finding fails the default gate (max_critical = 0)...
         let mut issues = vec![issue(Severity::Critical)];
         let shaped = shape_issues(&mut issues, &config("warn", true), &opts(Severity::Info));
-        assert!(shaped.gate_failed());
         assert_eq!(shaped.gate_label(), "failed");
         assert_eq!(shaped.exit_code, EXIT_BLOCKED);
 
         // ...and a clean list passes it.
         let mut none: Vec<ReviewIssue> = vec![];
         let shaped = shape_issues(&mut none, &config("warn", true), &opts(Severity::Info));
-        assert!(!shaped.gate_failed());
         assert_eq!(shaped.gate_label(), "passed");
         assert_eq!(shaped.exit_code, EXIT_OK);
     }

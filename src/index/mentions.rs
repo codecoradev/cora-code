@@ -1,7 +1,7 @@
 //! Which names a project mentions outside their definition (#907).
 //!
-//! The call graph holds calls. Outside Rust it does not see a function that is
-//! passed as a value, exported in an object or named in a configuration file, so
+//! The call graph holds calls. It does not see every function that is passed as a
+//! value, exported in an object, or named in a macro or a configuration file, so
 //! dead-code detection looks the name up in the text of the indexed files, as
 //! [`super::imports`] does for imports. Only names without a caller get here.
 
@@ -24,7 +24,7 @@ pub(crate) fn word(name: &str) -> &str {
 }
 
 /// The [`word`]s of the `names` that some indexed file mentions on a line that
-/// does not define them. Comment lines do not count, nor do Markdown and Rust files.
+/// does not define them. Comment lines do not count, nor do Markdown files.
 pub(crate) fn mentioned<'a>(
     conn: &Connection,
     project_id: i64,
@@ -54,7 +54,7 @@ pub(crate) fn mentioned<'a>(
     }
 
     let files: Vec<String> = conn
-        .prepare("SELECT path FROM files WHERE project_id = ?1 AND language NOT IN ('rs', 'md')")?
+        .prepare("SELECT path FROM files WHERE project_id = ?1 AND language <> 'md'")?
         .query_map([project_id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
 
