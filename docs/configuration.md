@@ -274,7 +274,7 @@ review:
 | `follow_depth` | `1` | Outbound recursion depth (`1` = direct references). |
 | `include_tests` | `true` | Map changed source to its test files. |
 | `include_callers` | `true` | Inbound caller resolution. When the symbol index is unavailable (regex fallback): gitignore-aware file scan bounded to ≤400 files and ≤3 call-sites per symbol. When the index is available (default path, `prefer_index: true`): up to 20 call-sites per symbol, filtered by `ignore.files` patterns. |
-| `auto_index` | `true` | Before a review or scan with a judge (an LLM, or an agent through `cora.review_prepare` / `cora.scan_prepare`) builds its context, bring the project's index and vectors up to date (incremental: unchanged files are skipped). Without it a fresh checkout, such as a CI runner, has no code intelligence and the code embedding model goes unused. A `--no-llm` run only reads an existing index. `false` reads an existing index only. |
+| `auto_index` | `true` | Before a review or scan with a judge (an LLM, or an agent through `cora.review_prepare` / `cora.scan_prepare`) builds its context, bring the project's index and vectors up to date (incremental: unchanged files are skipped). Without it a fresh checkout, such as a CI runner, has no code intelligence and the code embedding model goes unused. A `--no-llm` run only reads an existing index. The MCP index tools (`cora.search_symbols`, `cora.find_callers`, ...) refresh an index that exists before they answer. `false` reads an existing index only. |
 | `use_brain` | `true` | Enrich prompt with symbol-index intelligence (impact analysis, affected tests, semantic search). Only active when `cora index` has been run. |
 | `impact_depth` | `2` | Blast-radius traversal depth. See [Impact depth guidance](#impact-depth-guidance) below. |
 | `prefer_index` | `true` | Prefer symbol index (FTS5 + call graph) over regex scanning for outbound resolution. |
@@ -562,9 +562,10 @@ Tests legitimately `unwrap()`, `println!`, clone, use `http://` fixtures and fak
 
 - **What counts as test code:** whole files under test paths (`tests/`, `*_test.*`, `*.test.ts`, `spec/`, `__tests__/`, `fixtures/`, `examples/`), Rust `#[cfg(test)]` modules and `#[test]` functions (found by brace matching), and, in a diff, a hunk inside `mod tests`.
 - **What is skipped there:** the built-in rules `bug-unwrap`, `bug-expect`, `bug-println`, `qual-clone`, `qual-error-ignore`, `sec-hardcoded-url` and `sec-hardcoded-secret`. The secret scanners only run their high-confidence patterns (AWS keys, GitHub tokens, private keys, ...) on test code, so a real credential committed in a test is still found.
+- `bug-unwrap`, `bug-expect`, `bug-println`, `qual-clone` and `qual-error-ignore` also skip comment lines, such as examples in doc comments. `bug-unwrap` skips `Regex::new("...").unwrap()` with a literal pattern.
 - `bug-println` is also skipped in program entry points (`main.rs`, `src/bin/`, `examples/`, `benches/`). Other CLI modules keep the rule; use `ignore.rules` to silence it there.
 - **Not exempt:** custom rules, `bug-todo`, and every other pattern. In particular, injection, `eval`, weak-crypto and similar security patterns still apply inside inline test blocks, so wrapping code in a test-looking block does not hide it. (Whole test *files* by path keep the older behavior: only high-confidence secrets are scanned.)
-- Set `rules_engine.include_tests: true` to scan test code like any other code. Detection is conservative: when it cannot tell, the line stays scanned. A `#[cfg(test)]` region is only trusted when brace matching and indentation agree (block comments are skipped; a region that never closes, or has an item starting at or left of its own indentation, is ignored rather than extended over the code after it), and a diff that does not show the `mod tests` line is scanned normally.
+- Set `rules_engine.include_tests: true` to scan test code like any other code. Detection is conservative: when it cannot tell, the line stays scanned. In a whole file (`cora scan`), strings and comments are skipped when the end of a `#[cfg(test)]` item is looked for; an item that never closes, or an attribute on something that is not an item or statement, exempts nothing. In a diff, a region is only trusted when brace matching and indentation agree, and a diff that does not show the `mod tests` line is scanned normally.
 
 #### What `max_findings` caps
 
@@ -597,7 +598,7 @@ brain:
 
 | Value | Description |
 |-------|-------------|
-| `auto` (default) | Use the code model. While it is not available (offline before the first download, `CORA_EMBED_OFFLINE=1`), the vector signal is off: search uses keywords and the call graph and says so |
+| `auto` (default) | Use the code model. While it is not available (offline before the first download, `CORA_EMBED_OFFLINE=1`), the vector signal is off: search uses keywords, text and the call graph and says so |
 | `off` | Never use embeddings |
 
 `potion` still loads and means `auto`. `hashing` and `pretrained` were removed (#751): they load, mean `auto` and print one warning.
@@ -612,7 +613,7 @@ brain:
 | `CORA_EMBED_MODEL_URL` | Fetch the files from this base URL instead of the Hugging Face hub (an internal mirror). The pinned hashes still apply |
 | `CORA_EMBED_OFFLINE=1` | Never touch the network; use the model only if it is already downloaded |
 
-> **One vector file per project and model.** Vectors live in `<data dir>/vectors/<project id>.<model>.vecq` and are rebuilt from the project's symbols after every index run that changed them. Changing `brain.embedding`, or the first run after the code model became available, re-embeds the project on the next `cora index` even when no file changed; the file of a model no longer used is removed. `brain.vector_store` and `brain.vector_bits` were removed: a config that still sets them loads and warns once.
+> **One vector file per project and model.** Vectors live in `<data dir>/vectors/<project id>.<model>.vecq` and are brought in line with the project's symbols after every index run that changed them (only new symbols are embedded). Changing `brain.embedding`, or the first run after the code model became available, re-embeds the project on the next `cora index` even when no file changed; the file of a model no longer used is removed. `brain.vector_store` and `brain.vector_bits` were removed: a config that still sets them loads and warns once.
 
 ## Inline Suppression (`cora-ignore`)
 
@@ -860,7 +861,7 @@ analysis:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `entry_point_patterns` | `[]` | Glob patterns identifying entry-point symbols (used by `dead-code`, `trace`, and `arch` commands to avoid false positives on intentionally-unreachable functions) |
+| `entry_point_patterns` | `[]` | Glob patterns identifying entry-point symbols (used by the `dead-code`, `scan`, `review`, `trace`, and `arch` commands to avoid false positives on intentionally-unreachable functions) |
 
 ## Tech Debt Tracker
 
@@ -921,7 +922,7 @@ cora serve    # Start MCP server + auto-reindex on startup (ensures fresh index)
 | `cora.get_debt` | Get tech debt report from review history |
 | `cora.get_project_info` | Get project context (repo, branch, cora version, index status) |
 | `cora.get_memory` | Recall project patterns from Uteke (requires `uteke` CLI) |
-| `cora.brain_search` | Hybrid code search: FTS5 + vector + graph → RRF fusion |
+| `cora.brain_search` | Hybrid code search: FTS5 (names and text) + vector + graph → RRF fusion |
 | `cora.install` | Detect installed AI agents and configure cora as MCP server |
 | `cora.dead_code` | Find potentially dead code (functions with no callers) |
 | `cora.query` | Query the code graph with simple patterns (e.g. `main -> *`) |

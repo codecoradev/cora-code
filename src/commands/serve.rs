@@ -10,6 +10,8 @@ pub fn execute_serve(config_path: Option<&str>) -> anyhow::Result<()> {
     let session = IndexSession::open(ConfigSource::Full(config_path))?;
     let stats = session.index(false)?;
     drop(session);
+    // From here on this process answers queries, which must not hang.
+    crate::index::wait_long_for_writers(false);
 
     if stats.files_indexed > 0 {
         eprintln!(

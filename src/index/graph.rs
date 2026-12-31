@@ -169,9 +169,15 @@ pub fn find_callers_opts(
         }
         None => {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT cg.caller, cg.file, cg.line, cg.qualifier, cg.caller_type
-                 FROM call_graph cg
-                 WHERE (cg.callee = ?1 OR cg.qualifier = ?1) AND cg.project_id = ?2
+                // Two lookups instead of an `OR`, which reads every call.
+                "SELECT caller, file, line, qualifier, caller_type
+                 FROM call_graph
+                 WHERE id IN (
+                     SELECT id FROM call_graph WHERE callee = ?1 AND project_id = ?2
+                     UNION
+                     SELECT id FROM call_graph WHERE qualifier = ?1 AND project_id = ?2)
+                 GROUP BY caller, file, line, qualifier, caller_type
+                 ORDER BY MIN(id)
                  LIMIT ?3",
             )?;
             stmt.query_map(rusqlite::params![q.name, project_id, limit as i64], map)?
@@ -195,10 +201,12 @@ pub fn find_callers_cross_project(
     let pattern = symbol_name;
 
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT cg.caller, cg.file, cg.line, p.root_path
+        "SELECT cg.caller, cg.file, cg.line, p.root_path
          FROM call_graph cg
          JOIN projects p ON cg.project_id = p.id
          WHERE cg.callee = ?1
+         GROUP BY cg.caller, cg.file, cg.line, p.root_path
+         ORDER BY MIN(cg.id)
          LIMIT ?2",
     )?;
 
@@ -693,19 +701,17 @@ pub struct DeadCodeResult {
 pub struct DeadCodeOptions {
     /// Include test functions (starting with `test_` or `_test`) in dead code detection.
     pub include_tests: bool,
-    /// If set, only report symbols whose span is at least this many lines long.
+    /// If set, only report symbols at least this many lines long. A symbol whose
+    /// source cannot be read is reported.
     pub min_lines: Option<u32>,
-    /// Additional entry-point method name patterns to exclude from dead-code.
-    /// Each entry is a SQL LIKE pattern (e.g. `%Handler`, `%Listener`, `%Route`).
-    /// These are checked against symbol names in addition to WELL_KNOWN_NAMES.
+    /// Additional entry-point name patterns to exclude from dead code
+    /// (`prefix*`, `*suffix`, `*part*` or an exact name, any case), in addition
+    /// to WELL_KNOWN_NAMES.
     pub entry_point_patterns: Vec<String>,
     /// Include public API surface (`pub`/`export` items) in dead code results.
     /// By default these are skipped: their purpose is external consumption,
     /// so absence of internal callers does not make them dead (#520).
     pub include_pub_api: bool,
-    /// Project root, used to read Rust sources for the `#[test]`, `cfg(test)`
-    /// and trait-impl rules. Without it only the path/name rules apply.
-    pub project_root: Option<std::path::PathBuf>,
 }
 
 /// Well-known symbol names that should not be flagged as dead code even when
@@ -863,23 +869,74 @@ const FRAMEWORK_ENTRY_SUFFIXES: &[&str] = &[
     "Provider",
 ];
 
-/// Find dead code: symbols that have no recorded callers and are not
-/// well-known names or (by default) test functions.
-///
-/// `find_dead_code` looks for `function`, `method`, and `procedure` symbols
-/// that never appear as a `callee` in the `call_graph` table for the given
-/// project. Results are ordered by file then line.
+/// Find dead code in a project: symbols that have no recorded callers and are
+/// not well-known names or (by default) test functions, trait methods or public
+/// API. Results are ordered by file then line.
 pub fn find_dead_code(
     conn: &Connection,
     project_id: i64,
+    opts: &DeadCodeOptions,
+) -> anyhow::Result<Vec<DeadCodeResult>> {
+    let rows = dead_symbols(conn, project_id, None, opts)?;
+    without_mentioned(conn, project_id, rows)
+}
+
+/// [`find_dead_code`] for the symbols of some files, as a review needs it. Callers
+/// and mentions are still looked up in the whole project, the mentions once.
+pub fn find_dead_code_in_files<'a>(
+    conn: &Connection,
+    files: impl Iterator<Item = &'a str>,
+    project_id: i64,
+    opts: &DeadCodeOptions,
+) -> anyhow::Result<Vec<DeadCodeResult>> {
+    let mut rows = Vec::new();
+    for file in files {
+        rows.extend(dead_symbols(conn, project_id, Some(file), opts)?);
+    }
+    without_mentioned(conn, project_id, rows)
+}
+
+/// Drop the functions that are used without a call. Outside Rust such a use is
+/// only visible in the text (#907), so this reads the files of the project.
+fn without_mentioned(
+    conn: &Connection,
+    project_id: i64,
+    mut rows: Vec<DeadCodeResult>,
+) -> anyhow::Result<Vec<DeadCodeResult>> {
+    let in_rust = |r: &DeadCodeResult| r.file.ends_with(".rs");
+    let root = project_root(conn, project_id);
+    let names: Vec<String> = rows
+        .iter()
+        .filter(|r| !in_rust(r))
+        .map(|r| r.name.clone())
+        .collect();
+    let mentioned = super::mentions::mentioned(
+        conn,
+        project_id,
+        std::path::Path::new(&root),
+        names.iter().map(String::as_str),
+    )?;
+    rows.retain(|r| in_rust(r) || !mentioned.contains(super::mentions::word(&r.name)));
+    Ok(rows)
+}
+
+/// The one implementation behind `cora dead-code`, `cora scan`, `cora review`
+/// and the MCP tools, so that they agree on what is dead (#893).
+///
+/// [`without_mentioned`] completes it. Looks for `function`, `method`, and `procedure` symbols that never appear as
+/// a `callee` in the `call_graph` table for the given project. The rules that
+/// need the source read it below the root the project was indexed at.
+fn dead_symbols(
+    conn: &Connection,
+    project_id: i64,
+    file: Option<&str>,
     opts: &DeadCodeOptions,
 ) -> anyhow::Result<Vec<DeadCodeResult>> {
     // Build the `NOT IN (...)` placeholder list for well-known names.
     let placeholders: Vec<&str> = WELL_KNOWN_NAMES.iter().map(|_| "?").collect();
     let not_in_clause = placeholders.join(", ");
 
-    // Build the base SQL. We use dynamic bind parameters: project_id (twice),
-    // then the well-known names, then optionally test-name LIKE patterns.
+    // Bind parameters: ?1 = project_id, then the well-known names, then the file.
     let mut sql = String::from(
         "SELECT s.name, s.kind, s.file, s.line, s.signature
          FROM symbols s
@@ -895,14 +952,14 @@ pub fn find_dead_code(
                WHERE cg.callee = s.name AND cg.project_id = ?1
            )",
     );
+    if file.is_some() {
+        sql.push_str(" AND s.file = ?");
+    }
 
     // Exclude test functions unless requested.
     if !opts.include_tests {
         sql.push_str(" AND s.name NOT LIKE 'test_%' AND s.name NOT LIKE '%_test'");
     }
-
-    // Exclude symbols with `// cora: keep` suppression marker in their signature.
-    sql.push_str(" AND (s.signature IS NULL OR s.signature NOT LIKE '%cora: keep%')");
 
     // Exclude framework entry-point methods by name prefix.
     for prefix in FRAMEWORK_ENTRY_PREFIXES {
@@ -914,29 +971,17 @@ pub fn find_dead_code(
         sql.push_str(&format!(" AND s.name NOT LIKE '%{suffix}'"));
     }
 
-    // Exclude user-configured entry-point patterns via post-filter below.
-    let _ = &opts.entry_point_patterns; // patterns applied in post-filter
-
-    // Optional min_lines filter — applied post-query below when span metadata
-    // becomes available. Kept for API compatibility.
-    if opts.min_lines.is_some() {
-        // Placeholder: span filtering not yet supported (no start/end_line cols)
-    }
-
     sql.push_str(" ORDER BY s.file, s.line");
 
     let mut stmt = conn.prepare(&sql)?;
 
-    // Bind parameters in order.
-    // Bind parameters: ?1 = project_id, followed by well-known names.
-    let project_id_ref = &project_id;
-
-    // rusqlite's `query_map` with `params!` macro is awkward for a dynamic
-    // number of args, so build a `Vec<&dyn rusqlite::ToSql>`.
-    let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + WELL_KNOWN_NAMES.len());
-    params_vec.push(project_id_ref);
+    let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + WELL_KNOWN_NAMES.len());
+    params_vec.push(&project_id);
     for name in WELL_KNOWN_NAMES {
         params_vec.push(name);
+    }
+    if let Some(file) = &file {
+        params_vec.push(file);
     }
 
     let rows = stmt.query_map(params_vec.as_slice(), |row| {
@@ -954,78 +999,78 @@ pub fn find_dead_code(
             reason: "no callers found".to_string(),
         })
     })?;
-
-    // Default exclusions that need more than SQL (#716).
-    let known_files = if opts.include_pub_api {
-        Default::default()
-    } else {
-        dead_filters::load_known_files(conn, project_id)?
-    };
-    let mut sources = opts
-        .project_root
-        .as_deref()
-        .map(dead_filters::SourceCache::new);
     let mut rows: Vec<DeadCodeResult> = rows.filter_map(|r| r.ok()).collect();
+
+    // Default exclusions that need more than SQL (#716), cheapest first.
+    let mut lib_crates = dead_filters::LibCrates::new(conn, project_id);
+    let root = project_root(conn, project_id);
+    let mut sources = dead_filters::SourceCache::new(std::path::Path::new(&root));
     rows.retain(|r| {
-        let sig = r.signature.as_deref().unwrap_or("");
-        let is_rust = r.file.ends_with(".rs");
         if !opts.include_tests && dead_filters::is_test_path(&r.file) {
             return false;
         }
+        if dead_filters::is_called_by_syntax(&r.name)
+            || matches_entry_point(&r.name, &opts.entry_point_patterns)
+        {
+            return false;
+        }
+        let sig = r.signature.as_deref().unwrap_or("");
+        let is_rust = r.file.ends_with(".rs");
         // Public API: a Rust `pub` item is external surface only when its
         // crate has a lib target; in a bin-only crate nothing is consumed
         // from outside. `export` (TS/JS) is always public.
         if !opts.include_pub_api && dead_filters::is_public_signature(sig) {
-            let exposed = if is_rust && !sig.trim_start().starts_with("export ") {
-                dead_filters::lib_root_for(&r.file).is_some_and(|l| known_files.contains(&l))
-            } else {
-                true
-            };
-            if exposed {
+            let is_export = !is_rust || sig.trim_start().starts_with("export ");
+            if is_export || lib_crates.contains(&r.file) {
                 return false;
             }
         }
-        if is_rust
-            && let Some(ctx) = sources
-                .as_mut()
-                .and_then(|s| s.rust_context(&r.file, r.line))
-        {
+        if !opts.include_pub_api && sources.is_go_api(&r.file, sig, &r.name) {
+            return false;
+        }
+        if sig.contains(dead_filters::KEEP_MARKER) || sources.is_kept(&r.file, r.line, &r.name) {
+            return false;
+        }
+        if is_rust && let Some(ctx) = sources.rust_context(&r.file, r.line, &r.name) {
             // Trait methods are reached through dispatch: always skipped.
             if ctx.is_trait_method || (ctx.is_test && !opts.include_tests) {
                 return false;
             }
         }
-        true
-    });
-
-    // Post-filter by user-configured entry_point_patterns (safe LIKE matching).
-    let results: Vec<DeadCodeResult> = rows
-        .into_iter()
-        .filter(|r| {
-            // Skip if any user pattern matches
-            let name_lower = r.name.to_lowercase();
-            !opts.entry_point_patterns.iter().any(|p| {
-                // Simple glob-like matching: prefix*, *suffix, or exact
-                if p.starts_with('*') && p.ends_with('*') && p.len() > 2 {
-                    name_lower.contains(&p[1..p.len() - 1].to_lowercase())
-                } else if let Some(suffix) = p.strip_prefix('*') {
-                    name_lower.ends_with(&suffix.to_lowercase())
-                } else if let Some(prefix) = p.strip_suffix('*') {
-                    name_lower.starts_with(&prefix.to_lowercase())
-                } else {
-                    name_lower == p.to_lowercase()
-                }
-            })
+        if !is_rust && sources.is_registered(&r.file, r.line, &r.name) {
+            return false;
+        }
+        opts.min_lines.is_none_or(|min| {
+            sources
+                .line_count(&r.file, r.line, &r.name)
+                .is_none_or(|lines| lines >= min)
         })
-        .collect();
+    });
+    Ok(rows)
+}
 
-    Ok(results)
+/// Whether a user-configured entry-point pattern names this symbol. Simple
+/// glob-like matching: `prefix*`, `*suffix`, `*part*` or exact.
+fn matches_entry_point(name: &str, patterns: &[String]) -> bool {
+    let name = name.to_lowercase();
+    patterns.iter().any(|p| {
+        let p = p.to_lowercase();
+        if p.starts_with('*') && p.ends_with('*') && p.len() > 2 {
+            name.contains(&p[1..p.len() - 1])
+        } else if let Some(suffix) = p.strip_prefix('*') {
+            name.ends_with(suffix)
+        } else if let Some(prefix) = p.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            name == p
+        }
+    })
 }
 
 /// Result of unused import analysis for a single file.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UnusedImportResult {
-    /// The imported symbol or module name.
+    /// The name the import binds.
     pub target: String,
     /// The source (importing) symbol — usually the file module or import statement.
     pub source: String,
@@ -1035,145 +1080,70 @@ pub struct UnusedImportResult {
     pub line: u32,
 }
 
-/// Find unused imports in a specific file using the edges table.
+/// Find imported names that a file never mentions (#881).
 ///
-/// For each IMPORTS edge in the file, checks if the imported symbol is
-/// referenced anywhere else (as a callee in call_graph, or as source/target
-/// in non-IMPORTS edges). If not referenced → unused import.
+/// The IMPORTS edges say where the import statements are; the names come from
+/// the source text, see [`super::imports`]. A file that cannot be read yields
+/// nothing, because the graph alone cannot tell an unused import from a type, a
+/// macro or a re-export.
 pub fn find_unused_imports(
     conn: &Connection,
     file: &str,
     project_id: i64,
 ) -> anyhow::Result<Vec<UnusedImportResult>> {
-    // 1. Get all IMPORTS edges for this file
-    let mut imports_stmt = conn.prepare(
-        "SELECT source, target, line FROM edges
-         WHERE file = ?1 AND kind = 'IMPORTS' AND project_id = ?2",
+    let mut stmt = conn.prepare(
+        "SELECT source, MIN(line) FROM edges
+         WHERE file = ?1 AND kind = 'IMPORTS' AND project_id = ?2
+         GROUP BY source, line ORDER BY line",
     )?;
-
-    let imports: Vec<(String, String, u32)> = imports_stmt
+    let imports: Vec<(String, u32)> = stmt
         .query_map(rusqlite::params![file, project_id], |row| {
-            let source: String = row.get(0)?;
-            let target: String = row.get(1)?;
-            let line: u32 = row.get::<_, i64>(2)? as u32;
-            Ok((source, target, line))
+            Ok((row.get(0)?, row.get::<_, i64>(1)? as u32))
         })?
-        .filter_map(|r| r.ok())
-        .collect();
-
+        .collect::<Result<_, _>>()?;
     if imports.is_empty() {
         return Ok(Vec::new());
     }
 
+    let root = std::path::PathBuf::from(project_root(conn, project_id));
+    let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+        return Ok(Vec::new());
+    };
+    let mut kinds =
+        conn.prepare("SELECT DISTINCT kind FROM symbols WHERE name = ?1 AND project_id = ?2")?;
+
     let mut unused = Vec::new();
-
-    for (source, target, line) in &imports {
-        // Check if the imported target is used in this file:
-        // - As callee in call_graph
-        // - As source or target in non-IMPORTS edges within this file
-        let is_used = conn.query_row(
-            "SELECT COUNT(*) FROM (
-                SELECT 1 FROM call_graph cg
-                WHERE cg.callee = ?1 AND cg.file = ?2 AND cg.project_id = ?3
-                UNION
-                SELECT 1 FROM edges e
-                WHERE e.target = ?1 AND e.file = ?2 AND e.kind != 'IMPORTS' AND e.project_id = ?3
-            )",
-            rusqlite::params![target, file, project_id],
-            |row| row.get::<_, i64>(0),
-        )? > 0;
-
-        if !is_used {
-            // Additional check: is the target referenced as a symbol in any
-            // edge from this file (could be a type used in signatures, etc.)
-            let is_referenced = conn.query_row(
-                "SELECT COUNT(*) FROM edges e
-                 WHERE (e.source = ?1 OR e.target = ?1)
-                   AND e.file = ?2
-                   AND e.project_id = ?3
-                   AND e.kind != 'IMPORTS'",
-                rusqlite::params![target, file, project_id],
-                |row| row.get::<_, i64>(0),
-            )?;
-
-            if is_referenced == 0 {
-                unused.push(UnusedImportResult {
-                    target: target.clone(),
-                    source: source.clone(),
-                    file: file.to_string(),
-                    line: *line,
-                });
+    let children = super::imports::Children::new();
+    for (source, line) in imports {
+        for name in super::imports::unused_names(&root, file, &text, line, &children) {
+            if file.ends_with(".rs") {
+                let original = name.path.rsplit("::").next().unwrap_or(&name.path);
+                let kinds: Vec<String> = kinds
+                    .query_map(rusqlite::params![original, project_id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if super::imports::may_be_rust_trait(&name, &kinds) {
+                    continue;
+                }
             }
+            unused.push(UnusedImportResult {
+                target: name.name,
+                source: source.clone(),
+                file: file.to_string(),
+                line,
+            });
         }
     }
-
     Ok(unused)
 }
 
-/// Find dead code (symbols with no callers) within a specific file.
-///
-/// Unlike the standalone `find_dead_code` which scans the whole project,
-/// this function is scoped to changed files for use in review context.
-pub fn find_dead_code_in_file(
-    conn: &Connection,
-    file: &str,
-    project_id: i64,
-    include_tests: bool,
-) -> anyhow::Result<Vec<DeadCodeResult>> {
-    let mut sql = String::from(
-        "SELECT s.name, s.kind, s.file, s.line, s.signature
-         FROM symbols s
-         WHERE s.file = ?1
-           AND s.project_id = ?2
-           AND s.kind IN ('function', 'method', 'procedure')
-           AND s.name NOT IN (",
-    );
-
-    let placeholders: Vec<&str> = WELL_KNOWN_NAMES.iter().map(|_| "?").collect();
-    sql.push_str(&placeholders.join(", "));
-    sql.push_str(
-        ")
-           AND NOT EXISTS (
-               SELECT 1 FROM call_graph cg
-               WHERE cg.callee = s.name AND cg.project_id = ?2
-           )",
-    );
-
-    if !include_tests {
-        sql.push_str(" AND s.name NOT LIKE 'test_%' AND s.name NOT LIKE '%_test'");
-    }
-
-    sql.push_str(" ORDER BY s.line");
-
-    let mut stmt = conn.prepare(&sql)?;
-
-    let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> =
-        Vec::with_capacity(2 + WELL_KNOWN_NAMES.len());
-    params_vec.push(Box::new(file.to_string()));
-    params_vec.push(Box::new(project_id));
-    for name in WELL_KNOWN_NAMES {
-        params_vec.push(Box::new(*name));
-    }
-
-    let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
-
-    let rows = stmt.query_map(params_refs.as_slice(), |row| {
-        let name: String = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let file: String = row.get(2)?;
-        let line: u32 = row.get::<_, i64>(3)? as u32;
-        let signature: Option<String> = row.get(4)?;
-        Ok(DeadCodeResult {
-            name,
-            kind,
-            file,
-            line,
-            signature,
-            reason: "no callers found".to_string(),
-        })
-    })?;
-
-    Ok(rows.filter_map(|r| r.ok()).collect())
+/// Root path the project was indexed at, empty when it is not known.
+fn project_root(conn: &Connection, project_id: i64) -> String {
+    conn.query_row(
+        "SELECT root_path FROM projects WHERE id = ?1",
+        [project_id],
+        |r| r.get(0),
+    )
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1185,6 +1155,41 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         super::super::schema::run_migrations(&conn).unwrap();
         conn
+    }
+
+    /// Callers come in the order they were indexed, from the asked project only,
+    /// whether the name is the callee or the type of the call.
+    #[test]
+    fn callers_keep_their_order_and_their_project() {
+        let conn = mem_conn();
+        let a = super::super::schema::get_or_create_project(&conn, "/tmp/a").unwrap();
+        let b = super::super::schema::get_or_create_project(&conn, "/tmp/b").unwrap();
+        for (caller, callee, qualifier, project) in [
+            ("z", "Store", None, b),
+            ("y", "open", Some("Store"), a),
+            ("m", "Store", None, a),
+            ("m", "Store", None, a),
+            ("other", "open", Some("Store"), b),
+            ("c", "Store", None, a),
+        ] {
+            conn.execute(
+                "INSERT INTO call_graph (caller, callee, file, line, project_id, qualifier)
+                 VALUES (?1, ?2, 'f.rs', 1, ?3, ?4)",
+                rusqlite::params![caller, callee, project, qualifier],
+            )
+            .unwrap();
+        }
+        let names = |symbol: &str, limit| -> Vec<String> {
+            let found = find_callers(&conn, a, symbol, limit).unwrap();
+            found.into_iter().map(|c| c.caller).collect()
+        };
+        assert_eq!(names("Store", 10), ["y", "m", "c"]);
+        assert_eq!(names("Store", 2), ["y", "m"]);
+        assert_eq!(names("Store::open", 10), ["y"]);
+        // All projects: also in the order of indexing, not by project.
+        let all = find_callers_cross_project(&conn, "Store", 2).unwrap();
+        let all: Vec<_> = all.iter().map(|c| c.caller.as_str()).collect();
+        assert_eq!(all, ["z", "m"]);
     }
 
     /// Create a test project and return its project_id.
@@ -1810,28 +1815,158 @@ fn internal_only_helper() -> u8 { 7 }
         assert!(names_all.contains(&"internal_only_helper"));
     }
 
+    /// #877: the review scan reads the changed file only, and its inline tests
+    /// and trait methods have no caller either.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_in_file_skips_inline_tests_and_trait_methods() {
+        use super::super::{ensure_project, index_file};
+        let src = r#"fn orphan() {}
+
+trait Shape {
+    fn area(&self) -> u8 { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    fn unused_fixture() {}
+
+    #[test]
+    fn adds_up() {}
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), src).unwrap();
+        let conn = mem_conn();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        index_file(&conn, pid, "src/a.rs", src, "rs").unwrap();
+        let names = |include_tests| -> Vec<String> {
+            {
+                let opts = DeadCodeOptions {
+                    include_tests,
+                    ..Default::default()
+                };
+                find_dead_code_in_files(&conn, ["src/a.rs"].into_iter(), pid, &opts).unwrap()
+            }
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+        };
+        assert_eq!(names(false), vec!["orphan"]);
+        assert_eq!(names(true), vec!["orphan", "unused_fixture", "adds_up"]);
+    }
+
     /// Index `files` (path, source) under a temp project root and return the
     /// dead-code names for `opts`.
     fn dead_names(files: &[(&str, &str)], opts: DeadCodeOptions) -> Vec<String> {
-        use super::super::index_file;
+        use super::super::{ensure_project, index_file};
         let dir = tempfile::tempdir().unwrap();
         let conn = mem_conn();
-        let pid = test_project(&conn);
+        let pid = ensure_project(&conn, dir.path()).unwrap();
         for (path, src) in files {
             let full = dir.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, src).unwrap();
-            index_file(&conn, pid, path, src, "rs").unwrap();
+            let ext = path.rsplit('.').next().unwrap();
+            index_file(&conn, pid, path, src, ext).unwrap();
         }
-        let opts = DeadCodeOptions {
-            project_root: Some(dir.path().to_path_buf()),
-            ..opts
-        };
         find_dead_code(&conn, pid, &opts)
             .unwrap()
             .into_iter()
             .map(|d| d.name)
             .collect()
+    }
+
+    /// #907: handlers and callbacks are used without a call.
+    #[test]
+    fn dead_code_in_python_needs_a_name_nothing_mentions() {
+        let app = r#"
+@app.get("/users")
+async def list_users(user=Depends(current_user)):
+    pass
+
+@cli.command(
+    help="x",
+)
+def migrate():
+    pass
+
+@lru_cache
+def forgotten():
+    pass
+
+@property
+def orphan(self):
+    pass
+
+# leftover is not used any more
+def leftover():
+    pass
+"#;
+        let deps = "def current_user():\n    pass\n\ndef configured():\n    pass\n";
+        let files = [
+            ("app.py", app),
+            ("deps.py", deps),
+            ("serverless.yml", "handler: deps.configured\n"),
+            ("README.md", "Call `leftover` first.\n"),
+        ];
+        assert_eq!(
+            dead_names(&files, DeadCodeOptions::default()),
+            ["forgotten", "orphan", "leftover"]
+        );
+    }
+
+    /// #907
+    #[test]
+    fn dead_code_in_javascript_knows_exports_and_callbacks() {
+        let files = [(
+            "lib/parser.js",
+            "function buildParser() {}\nfunction onError(e) {}\nfunction unused() {}\n\
+             process.on('error', onError);\nmodule.exports = { buildParser };\n",
+        )];
+        assert_eq!(dead_names(&files, DeadCodeOptions::default()), ["unused"]);
+    }
+
+    /// #907. Without tree-sitter, the methods of a class are not indexed.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_in_typescript_knows_decorated_methods() {
+        let files = [(
+            "src/users.controller.ts",
+            "class Users {\n  @Get('/users')\n  findAll() {}\n  private stale() {}\n}\n",
+        )];
+        assert_eq!(dead_names(&files, DeadCodeOptions::default()), ["stale"]);
+    }
+
+    /// #907: exported names are the API of a Go package, except in a program.
+    #[test]
+    fn dead_code_in_go_skips_the_api_of_a_package() {
+        let files = [
+            (
+                "mw/mw.go",
+                "package mw\n\nfunc RequestID() {}\n\nfunc (n nodes) Less() bool {\n\treturn true\n}\n\n\
+                 func helper() {}\n",
+            ),
+            (
+                "cmd/main.go",
+                "// Tool.\npackage main\n\nfunc main() {\n\tr.Get(\"/\", rs.List)\n}\n\n\
+                 func (rs todos) List() {}\n\nfunc Unused() {}\n",
+            ),
+            ("internal/x/x.go", "package x\n\nfunc Hidden() {}\n"),
+        ];
+        assert_eq!(
+            dead_names(&files, DeadCodeOptions::default()),
+            ["Unused", "Hidden", "helper"]
+        );
+        let with_api = DeadCodeOptions {
+            include_pub_api: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dead_names(&files, with_api),
+            ["Unused", "Hidden", "RequestID", "Less", "helper"]
+        );
     }
 
     const MIXED_SRC: &str = "\
@@ -1924,10 +2059,10 @@ impl R {
         assert!(names.contains(&"lonely".to_string()), "{names:?}");
     }
 
-    /// Regression: without the project root the source rules cannot run, but
+    /// Regression: without readable sources the source rules cannot run, but
     /// the path rule still applies.
     #[test]
-    fn test_dead_code_without_root_keeps_path_rules() {
+    fn test_dead_code_without_sources_keeps_path_rules() {
         use super::super::index_file;
         let conn = mem_conn();
         let pid = test_project(&conn);
@@ -1966,5 +2101,150 @@ impl R {
             },
         );
         assert!(names.contains(&"api_item".to_string()), "{names:?}");
+    }
+
+    /// #893: `cora: keep` counts on the definition line and in the comment or
+    /// attributes directly above it.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_honors_the_keep_marker() {
+        let rust = "\
+fn one_line() {} // cora: keep
+
+// Called from the FFI side.
+// cora: keep
+#[inline]
+fn below_comment() {
+    let _ = 1;
+}
+
+fn in_signature() { // cora: keep
+    let _ = 1;
+}
+
+// cora: keep
+
+fn after_blank_line() {}
+
+fn inside_only() {
+    // cora: keep
+}
+";
+        let python = "\
+# cora: keep
+@decorated
+def kept():
+    pass
+
+
+def orphan():
+    pass
+";
+        let names = dead_names(
+            &[("src/main.rs", rust), ("app.py", python)],
+            DeadCodeOptions::default(),
+        );
+        assert_eq!(names, ["orphan", "after_blank_line", "inside_only"]);
+    }
+
+    /// #893: `min_lines` was accepted and ignored.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_min_lines_drops_shorter_functions() {
+        let rust = "\
+fn one_line() {}
+
+fn three_lines() {
+    let _ = 1;
+}
+
+fn six_lines(
+    a: u8,
+) -> u8
+{
+    a
+}
+
+fn five_lines() -> &'static str {
+    r#\"
+text at the margin
+\"#
+}
+";
+        let python = "\
+def two_lines():
+    pass
+
+
+def five_lines_py(
+    a,
+):
+
+    return a
+
+
+X = 1
+";
+        let files = [("src/main.rs", rust), ("app.py", python)];
+        let dead = |min_lines| {
+            dead_names(
+                &files,
+                DeadCodeOptions {
+                    min_lines,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(dead(None).len(), 6);
+        assert_eq!(
+            dead(Some(3)),
+            ["five_lines_py", "three_lines", "six_lines", "five_lines"]
+        );
+        assert_eq!(dead(Some(5)), ["five_lines_py", "six_lines", "five_lines"]);
+        assert_eq!(dead(Some(6)), ["six_lines"]);
+    }
+
+    /// #893: in a review the index can be older than the file. The source rules
+    /// then read the wrong line and reported a test as dead code.
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn dead_code_finds_functions_that_moved_since_the_index_was_built() {
+        use super::super::{ensure_project, index_file};
+        let src = "\
+// cora: keep
+fn kept() {}
+
+fn orphan() {
+    let _ = 1;
+}
+
+impl Shape for Square {
+    fn area(&self) -> u8 {
+        0
+    }
+}
+
+#[cfg(test)]
+fn gated() {}
+
+#[test]
+fn adds_up() {}
+";
+        let dir = tempfile::tempdir().unwrap();
+        let conn = mem_conn();
+        let pid = ensure_project(&conn, dir.path()).unwrap();
+        index_file(&conn, pid, "main.rs", src, "rs").unwrap();
+        let opts = DeadCodeOptions {
+            min_lines: Some(3),
+            ..Default::default()
+        };
+        for added in ["", "\n", "fn added() {}\n\n", "use a::b;\n\n\n\n\n\n\n"] {
+            std::fs::write(dir.path().join("main.rs"), format!("{added}{src}")).unwrap();
+            for opts in [&opts, &DeadCodeOptions::default()] {
+                let dead = find_dead_code(&conn, pid, opts).unwrap();
+                let names: Vec<_> = dead.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, ["orphan"], "{added:?}");
+            }
+        }
     }
 }

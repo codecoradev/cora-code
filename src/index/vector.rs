@@ -1,8 +1,8 @@
 //! Vector files: one quantized (vecq) file per project and embedding model.
 //!
 //! A project's vectors live in `<data dir>/vectors/<project id>.<model tag>.vecq`,
-//! keyed by symbol id. The file is rebuilt from the project's symbols after every
-//! index run that changed them and replaced atomically (write to a temporary
+//! keyed by symbol id. The file is brought in line with the project's symbols after
+//! every index run that changed them and replaced atomically (write to a temporary
 //! file, then rename), so it never holds a vector of a symbol that is gone and
 //! a reader never sees half a file. A search loads only the current project's
 //! file and scans it: no other project's vectors are read, filtered or
@@ -14,7 +14,7 @@
 //! in 0.1 ms and needs no resident memory for an idle project (#750).
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
@@ -53,6 +53,7 @@ pub enum Loaded {
 
 impl ProjectVectors {
     /// Build a project's vectors from `(symbol id, vector)` pairs.
+    #[cfg(test)]
     pub fn build(dims: usize, items: impl IntoIterator<Item = (i64, Vec<f32>)>) -> Self {
         let mut index = VecqIndex::with_residual(dims, SEED);
         for (id, v) in items {
@@ -65,15 +66,52 @@ impl ProjectVectors {
         Self { index }
     }
 
-    /// Write the file atomically: a temporary file in the same directory, then a rename.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// The vectors of `ids` (ascending): the file `old` without those that
+    /// are gone and with the missing ones added, or a new build when there is
+    /// no usable file. `embed` gets positions in `ids`. The saved file is the
+    /// same either way.
+    ///
+    /// A symbol id always stands for the same text: a changed symbol gets a new
+    /// id, and ids are never used twice.
+    pub fn refresh(
+        old: Option<&[u8]>,
+        dims: usize,
+        ids: &[i64],
+        embed: impl Fn(&[usize]) -> Vec<Vec<f32>>,
+    ) -> Self {
+        let mut index = match old.map(|bytes| parse(bytes, dims)) {
+            Some(Loaded::Ready(old)) => Arc::into_inner(old).map(|v| v.index),
+            _ => None,
+        }
+        .unwrap_or_else(|| VecqIndex::with_residual(dims, SEED));
+        let wanted: HashSet<u64> = ids.iter().map(|id| *id as u64).collect();
+        for slot in 0..index.slots() {
+            if let Some(key) = index.key_of(slot).filter(|k| !wanted.contains(k)) {
+                index.remove_keyed(key);
+            }
+        }
+        let missing: Vec<usize> = (0..ids.len())
+            .filter(|i| !index.contains_key(ids[*i] as u64))
+            .collect();
+        for (i, v) in missing.iter().zip(embed(&missing)) {
+            // As in `build`: a zero vector cannot be stored.
+            if usable(&v) {
+                index.add_keyed(ids[*i] as u64, &v);
+            }
+        }
+        Self { index }
+    }
+
+    /// Write the file atomically: a temporary file in the same directory, then a
+    /// rename. Returns what was written.
+    pub fn save(&self, path: &Path) -> Result<Vec<u8>> {
         let dir = path.parent().context("vector file has no directory")?;
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let tmp = path.with_extension(format!("{EXT}.tmp-{}", std::process::id()));
-        std::fs::write(&tmp, self.index.to_bytes())
-            .with_context(|| format!("write {}", tmp.display()))?;
+        let bytes = self.index.to_bytes();
+        std::fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
-        Ok(())
+        Ok(bytes)
     }
 
     /// The `k` nearest symbols of the project as `(symbol id, similarity)`,
@@ -118,7 +156,11 @@ fn read_file(path: &Path, dims: usize) -> Loaded {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
         Err(e) => return Loaded::Unreadable(e.to_string()),
     };
-    match VecqIndex::from_bytes(&bytes) {
+    parse(&bytes, dims)
+}
+
+fn parse(bytes: &[u8], dims: usize) -> Loaded {
+    match VecqIndex::from_bytes(bytes) {
         Ok(index) if index.dim() != dims => Loaded::DimsMismatch {
             file: index.dim(),
             wanted: dims,
@@ -210,6 +252,46 @@ mod tests {
     fn unit(x: &[f32]) -> Vec<f32> {
         let n = x.iter().map(|v| v * v).sum::<f32>().sqrt();
         x.iter().map(|v| v / n).collect()
+    }
+
+    /// An update embeds only what is new, forgets what is gone, and finds the
+    /// same as a rebuild; when much is gone it is one.
+    #[test]
+    fn a_refresh_equals_a_rebuild_and_embeds_only_what_is_missing() {
+        let vec_of = |id: i64| {
+            let x = id as f32;
+            let v: Vec<f32> = (0..32).map(|d| (x * 1.7 + d as f32 * 0.9).sin()).collect();
+            unit(&v)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.t.vecq");
+        let old: Vec<i64> = (1..=40).collect();
+        ProjectVectors::build(32, old.iter().map(|id| (*id, vec_of(*id))))
+            .save(&path)
+            .unwrap();
+
+        let refresh = |ids: &[i64]| {
+            let embedded = std::cell::RefCell::new(0);
+            let old = std::fs::read(&path).unwrap();
+            let v = ProjectVectors::refresh(Some(&old), 32, ids, |positions| {
+                *embedded.borrow_mut() += positions.len();
+                positions.iter().map(|i| vec_of(ids[*i])).collect()
+            });
+            v.save(&path).unwrap();
+            let fresh = ProjectVectors::build(32, ids.iter().map(|id| (*id, vec_of(*id))));
+            assert_eq!(std::fs::read(&path).unwrap(), fresh.index.to_bytes());
+            embedded.into_inner()
+        };
+        // Two edited files: a few ids are gone, a few are new.
+        let ids: Vec<i64> = (4..=43).collect();
+        assert_eq!(refresh(&ids), 3);
+        assert_eq!(refresh(&ids), 0);
+        // All but a few are gone.
+        let ids: Vec<i64> = (40..=50).collect();
+        assert_eq!(refresh(&ids), 7);
+        // A damaged file is replaced.
+        std::fs::write(&path, b"junk").unwrap();
+        assert_eq!(refresh(&ids), ids.len());
     }
 
     /// A word the model does not know embeds to the zero vector; it must not

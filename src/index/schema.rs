@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 /// Current schema version.
 #[cfg(test)]
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 13;
 
 /// Serialises index opening (PRAGMAs + migrations) within a process: several
 /// connections to the same database file (parallel tests, concurrent sessions)
@@ -76,6 +76,16 @@ pub(crate) fn run_migrations_locked(conn: &Connection) -> anyhow::Result<()> {
     if current < 10 {
         migrate_v10(conn)?;
     }
+    if current < 11 {
+        migrate_v11(conn)?;
+    }
+    if current < 12 {
+        migrate_v12(conn)?;
+    }
+
+    if current < 13 {
+        migrate_v13(conn)?;
+    }
 
     Ok(())
 }
@@ -111,6 +121,78 @@ fn migrate_v10(conn: &Connection) -> anyhow::Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch("ALTER TABLE symbols ADD COLUMN parent TEXT;")?;
     tx.execute("INSERT INTO schema_version (version) VALUES (10)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration v12: lookups inside a project use one index for both columns.
+///
+/// With separate indexes SQLite picked the one on `project_id` for
+/// `callee = ? AND project_id = ?`, so each lookup read every call of the
+/// project: `dead-code` took 13 seconds with 56,000 calls. The name comes first
+/// because it is also looked up across projects.
+fn migrate_v12(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (index, table, column) in [
+        ("idx_symbols_name", "symbols", "name"),
+        ("idx_symbols_file", "symbols", "file"),
+        ("idx_cg_caller", "call_graph", "caller"),
+        ("idx_cg_callee", "call_graph", "callee"),
+        ("idx_cg_qualifier", "call_graph", "qualifier"),
+        ("idx_cg_file", "call_graph", "file"),
+        ("idx_edges_source", "edges", "source"),
+        ("idx_edges_target", "edges", "target"),
+        ("idx_edges_file", "edges", "file"),
+    ] {
+        tx.execute_batch(&format!(
+            "DROP INDEX IF EXISTS {index};
+             CREATE INDEX {index} ON {table}({column}, project_id);"
+        ))?;
+    }
+    // Index runs used to rebuild the full-text index of the names each time and
+    // now only update it, so it must be complete from here on.
+    tx.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])?;
+    // Which vector file belongs to the ids in this database (`index::brain`).
+    tx.execute_batch("ALTER TABLE projects ADD COLUMN vectors_stamp TEXT;")?;
+    tx.execute("INSERT INTO schema_version (version) VALUES (12)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration v13: which symbols are test code (#890).
+///
+/// `cora brain` ranks them lower for a question. The next index run fills the
+/// column, because the extractor version changed with it.
+fn migrate_v13(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE symbols ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;")?;
+    tx.execute("INSERT INTO schema_version (version) VALUES (13)", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration v11: full-text index of symbol bodies and comments (#880).
+///
+/// Contentless, with the symbol id as rowid; see `index::text`. It stays empty
+/// for a file until the file is re-indexed.
+fn migrate_v11(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE VIRTUAL TABLE symbol_text USING fts5(
+            project,
+            text,
+            content='',
+            contentless_delete=1,
+            tokenize='porter unicode61 remove_diacritics 1'
+        );
+        CREATE TRIGGER symbol_text_delete AFTER DELETE ON symbols
+        BEGIN
+            DELETE FROM symbol_text WHERE rowid = old.id;
+        END;
+        ",
+    )?;
+    tx.execute("INSERT INTO schema_version (version) VALUES (11)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -522,18 +604,40 @@ pub fn get_or_create_project(conn: &Connection, root_path: &str) -> anyhow::Resu
         return Ok(id);
     }
 
-    // Extract project name from directory name
-    let name = std::path::Path::new(root_path)
+    // Another process may add the same project at this moment (#876).
+    conn.execute(
+        "INSERT OR IGNORE INTO projects (root_path, name) VALUES (?1, ?2)",
+        rusqlite::params![root_path, project_name(root_path)],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM projects WHERE root_path = ?1",
+        rusqlite::params![root_path],
+        |row| row.get(0),
+    )?)
+}
+
+/// The directory name, shown in project lists.
+fn project_name(root_path: &str) -> &str {
+    std::path::Path::new(root_path)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("unknown");
+        .unwrap_or("unknown")
+}
 
-    conn.execute(
-        "INSERT INTO projects (root_path, name) VALUES (?1, ?2)",
-        rusqlite::params![root_path, name],
+/// Drop everything stored for a project and register it again, in one step and
+/// under the same id: another process that is indexing the project holds on to
+/// that id (#876). Returns the id, which differs only when another process had
+/// registered the project anew.
+pub fn reset_project(conn: &Connection, project_id: i64, root_path: &str) -> anyhow::Result<i64> {
+    let tx = super::write_transaction(conn)?;
+    delete_project(&tx, project_id)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO projects (id, root_path, name) VALUES (?1, ?2, ?3)",
+        rusqlite::params![project_id, root_path, project_name(root_path)],
     )?;
-
-    Ok(conn.last_insert_rowid())
+    let id = get_or_create_project(&tx, root_path)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 /// Remove a project and all its associated data (CASCADE).
@@ -558,6 +662,65 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         run_migrations(&conn).unwrap();
         conn
+    }
+
+    /// Index runs no longer rebuild the table of names, so v12 completes it.
+    #[test]
+    fn v12_completes_the_full_text_index_of_the_names() {
+        let conn = mem_conn();
+        let pid = get_or_create_project(&conn, "/tmp/fts").unwrap();
+        conn.execute_batch(
+            "DELETE FROM schema_version WHERE version >= 12;
+             ALTER TABLE symbols DROP COLUMN is_test;
+             ALTER TABLE projects DROP COLUMN vectors_stamp;
+             DROP TRIGGER symbols_fts_insert;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (name, kind, file, line, signature, language, project_id)
+             VALUES ('forgotten', 'function', 'f.rs', 1, '', 'rs', ?1)",
+            [pid],
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbols_fts WHERE symbols_fts MATCH 'forgotten'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+        // Deleting a row the table does not have fails as a damaged database.
+        conn.execute("DELETE FROM symbols", []).unwrap();
+    }
+
+    /// A lookup by name inside a project must not read the whole project.
+    #[test]
+    fn project_lookups_use_the_name_index() {
+        let conn = mem_conn();
+        for (table, column) in [
+            ("symbols", "name"),
+            ("symbols", "file"),
+            ("call_graph", "caller"),
+            ("call_graph", "callee"),
+            ("call_graph", "qualifier"),
+            ("call_graph", "file"),
+            ("edges", "source"),
+            ("edges", "target"),
+            ("edges", "file"),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {column} = ?1 AND project_id = ?2"
+            );
+            let plan: String = conn
+                .query_row(&sql, ["a", "1"], |r| r.get("detail"))
+                .unwrap();
+            assert!(
+                plan.contains(&format!("({column}=? AND project_id=?)")),
+                "{plan}"
+            );
+        }
     }
 
     /// Many connections migrating one fresh database file at once must all
@@ -825,7 +988,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 10);
+        assert_eq!(version, 13);
     }
 
     #[test]

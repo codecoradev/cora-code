@@ -30,8 +30,11 @@ pub struct Route {
 const ROUTE_FRAMEWORKS: &[(&[&str], &[&str])] = &[
     (&["rs"], &["Axum", "Actix-web"]),
     (&["go"], &["net/http", "chi/gin"]),
-    (&["ts", "tsx", "javascript", "jsx"], &["Express", "Fastify"]),
-    (&["python"], &["Flask", "FastAPI"]),
+    (
+        &["js", "mjs", "cjs", "jsx", "ts", "tsx"],
+        &["Express", "Fastify"],
+    ),
+    (&["py"], &["Flask", "FastAPI"]),
 ];
 
 /// What `cora routes` looked at: the frameworks it can detect in the
@@ -277,12 +280,20 @@ mod tests {
         add_file(&conn, pid, "src/a.rs", "rs");
         add_file(&conn, pid, "src/b.rs", "rs");
         add_file(&conn, pid, "web/app.ts", "ts");
+        add_file(&conn, pid, "api/app.py", "py");
         add_file(&conn, pid, "README.md", "markdown");
         let scan = route_scan(&conn, pid).unwrap();
-        assert_eq!(scan.files_scanned, 3);
+        assert_eq!(scan.files_scanned, 4);
         assert_eq!(
             scan.frameworks,
-            vec!["Axum", "Actix-web", "Express", "Fastify"]
+            vec![
+                "Axum",
+                "Actix-web",
+                "Express",
+                "Fastify",
+                "Flask",
+                "FastAPI"
+            ]
         );
     }
 

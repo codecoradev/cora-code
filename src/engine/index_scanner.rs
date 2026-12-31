@@ -19,7 +19,7 @@ use crate::engine::path_match::PathMatcher;
 use crate::engine::rules::types::RuleFinding;
 use crate::index::graph;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Per-line symbol-declaration patterns, one per language.
 ///
@@ -191,8 +191,8 @@ pub fn scan_unused_imports(
                         severity: Severity::Minor,
                         title: format!("[index-unused-import] Unused import: {}", u.target),
                         body: format!(
-                            "Import `{}` is never used in this file. \
-                                 Consider removing it to keep imports clean.",
+                            "No use of the imported `{}` was found in the text of this file. \
+                                 Check it, then remove the import.",
                             u.target
                         ),
                     });
@@ -204,6 +204,16 @@ pub fn scan_unused_imports(
         },
     )
 }
+
+/// Dead-code options of `cora review` and `cora scan`: the defaults of
+/// `cora dead-code` with the project's `analysis.entry_point_patterns`.
+fn dead_code_options(entry_point_patterns: &[String]) -> graph::DeadCodeOptions {
+    graph::DeadCodeOptions {
+        entry_point_patterns: entry_point_patterns.to_vec(),
+        ..Default::default()
+    }
+}
+
 /// Scan for dead code (unreachable symbols) in changed files using the symbol index.
 ///
 /// For each changed file, finds functions/methods with zero callers in the
@@ -221,12 +231,32 @@ pub fn scan_dead_code_in_review(
     max_findings: usize,
     skip_patterns: &[String],
     keep_generated: bool,
+    entry_point_patterns: &[String],
 ) -> DeadCodeFindings {
+    let opts = dead_code_options(entry_point_patterns);
     let select = FileSelect {
         skip_deleted: true,
         require_additions: false,
         dedupe: true,
     };
+    // One lookup for all files: outside Rust it reads the text of the project.
+    let skip = PathMatcher::new(skip_patterns);
+    let changed: HashSet<&str> = chunks
+        .iter()
+        .filter_map(|c| c.new_path.as_deref())
+        .filter(|file| !skip.is_match(file))
+        .collect();
+    let mut dead: HashMap<String, Vec<graph::DeadCodeResult>> = HashMap::new();
+    if let Some((conn, project_id)) = bridge.parts() {
+        match graph::find_dead_code_in_files(conn, changed.into_iter(), project_id, &opts) {
+            Ok(found) => {
+                for d in found {
+                    dead.entry(d.file.clone()).or_default().push(d);
+                }
+            }
+            Err(e) => debug!("dead code scan failed: {e}"),
+        }
+    }
     let mut suppressed = 0usize;
     let findings = scan_changed_files(
         bridge,
@@ -235,32 +265,28 @@ pub fn scan_dead_code_in_review(
         max_findings,
         skip_patterns,
         select,
-        |conn, project_id, file, chunk, findings| match graph::find_dead_code_in_file(
-            conn, file, project_id, false,
-        ) {
-            Ok(dead) => {
-                if !keep_generated && is_generated_file(file, &generated_header_source(chunk)) {
-                    suppressed += dead.len();
-                    return;
-                }
-                for d in &dead {
-                    findings.push(RuleFinding {
-                        rule_id: "index-dead-code".to_string(),
-                        file: d.file.clone(),
-                        line: d.line,
-                        severity: Severity::Info,
-                        title: format!("[index-dead-code] Potentially dead code: {}", d.name),
-                        body: format!(
-                            "Function `{}` ({}) has no callers in the \
-                             project. Verify it's not called via reflection, \
-                             trait dispatch, or external entry points.",
-                            d.name, d.kind
-                        ),
-                    });
-                }
+        |_, _, file, chunk, findings| {
+            let Some(dead) = dead.get(file) else {
+                return;
+            };
+            if !keep_generated && is_generated_file(file, &generated_header_source(chunk)) {
+                suppressed += dead.len();
+                return;
             }
-            Err(e) => {
-                debug!("dead code scan failed for {}: {}", file, e);
+            for d in dead {
+                findings.push(RuleFinding {
+                    rule_id: "index-dead-code".to_string(),
+                    file: d.file.clone(),
+                    line: d.line,
+                    severity: Severity::Info,
+                    title: format!("[index-dead-code] Potentially dead code: {}", d.name),
+                    body: format!(
+                        "Function `{}` ({}) has no callers in the \
+                         project. Verify it's not called via reflection, \
+                         trait dispatch, or external entry points.",
+                        d.name, d.kind
+                    ),
+                });
             }
         },
     );
@@ -560,6 +586,7 @@ pub fn scan_project_index(
     max_findings: usize,
     skip_patterns: &[String],
     keep_generated: bool,
+    entry_point_patterns: &[String],
 ) -> ProjectIndexFindings {
     use crate::engine::ReviewIssue;
 
@@ -593,8 +620,8 @@ pub fn scan_project_index(
                             )
                             .with_type("index")
                             .with_body(format!(
-                                "Import `{}` is never used in this file. \
-                                 Consider removing it to keep imports clean.",
+                                "No use of the imported `{}` was found in the text of this file. \
+                                 Check it, then remove the import.",
                                 u.target
                             ))
                             .with_rule_id("index-unused-import"),
@@ -620,7 +647,7 @@ pub fn scan_project_index(
 
     // Scan for dead code in the indexed project. Generated files are excluded
     // from this family only (#856): unused imports above still report on them.
-    let opts = graph::DeadCodeOptions::default();
+    let opts = dead_code_options(entry_point_patterns);
     let mut suppressed = 0usize;
     let generated: std::collections::HashSet<&str> = files
         .iter()
@@ -734,7 +761,8 @@ mod tests {
     fn scan_dead_code_no_index_graceful() {
         let chunks = vec![make_chunk("src/main.rs", "+fn foo() {}")];
         let findings =
-            scan_dead_code_in_review(&IndexBridge::unavailable(), &chunks, 10, &[], false).findings;
+            scan_dead_code_in_review(&IndexBridge::unavailable(), &chunks, 10, &[], false, &[])
+                .findings;
         assert!(
             findings.is_empty(),
             "should gracefully return empty without index"
@@ -1289,7 +1317,7 @@ mod tests {
             deleted_chunk("src/gone.rs"),
             chunk_lines("src/live.rs", &[("+", "fn orphan() {}")]),
         ];
-        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false).findings;
+        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[]).findings;
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "src/live.rs");
     }
@@ -1303,7 +1331,7 @@ mod tests {
             chunk_lines("src/c.test.rs", &[("+", "x")]),
         ];
         let skip = vec!["gen/**".to_string(), "*.test.rs".to_string()];
-        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &skip, false).findings;
+        let findings = scan_dead_code_in_review(&bridge, &chunks, 10, &skip, false, &[]).findings;
         let files: Vec<_> = findings.iter().map(|f| f.file.as_str()).collect();
         assert_eq!(files, ["src/a.rs"]);
     }
@@ -1316,7 +1344,7 @@ mod tests {
             chunk_lines("src/a.rs", &[("+", "y")]),
         ];
         assert_eq!(
-            scan_dead_code_in_review(&bridge, &chunks, 10, &[], false)
+            scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[])
                 .findings
                 .len(),
             1
@@ -1332,7 +1360,7 @@ mod tests {
             chunk_lines("src/c.rs", &[("+", "x")]),
         ];
         assert_eq!(
-            scan_dead_code_in_review(&bridge, &chunks, 2, &[], false)
+            scan_dead_code_in_review(&bridge, &chunks, 2, &[], false, &[])
                 .findings
                 .len(),
             2
@@ -1341,11 +1369,14 @@ mod tests {
 
     #[test]
     fn unused_imports_require_additions() {
-        let root = std::path::Path::new("/fixture/proj");
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
         let conn = rusqlite::Connection::open_in_memory().expect("db");
         crate::index::schema::run_migrations(&conn).expect("migrations");
         let pid = crate::index::ensure_project(&conn, root).expect("project");
         for file in ["src/a.rs", "src/b.rs"] {
+            std::fs::write(root.join(file), "use crate::lodash;\n").unwrap();
             conn.execute(
                 "INSERT INTO edges (source, kind, target, file, line, project_id) \
                  VALUES (?1, 'IMPORTS', 'lodash', ?1, 1, ?2)",
@@ -1531,7 +1562,7 @@ mod tests {
             chunk_lines("lib/l10n/app_localizations_en.g.dart", &[("+", L10N)]),
             chunk_lines("lib/l10n/messages.dart", &[("+", "class Messages {}")]),
         ];
-        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false);
+        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[]);
         let files: Vec<&str> = out.findings.iter().map(|f| f.file.as_str()).collect();
         assert!(
             !files.contains(&"lib/l10n/app_localizations_en.g.dart"),
@@ -1557,7 +1588,7 @@ mod tests {
                 &[("+", "// talks about generated code in a later comment")],
             ),
         ];
-        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false);
+        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], false, &[]);
         assert_eq!(out.findings.len(), 1, "{:?}", out.findings);
         assert_eq!(out.findings[0].file, "lib/plain.dart");
         assert_eq!(out.suppressed_generated, 1);
@@ -1570,7 +1601,7 @@ mod tests {
             "lib/l10n/app_localizations_en.g.dart",
             &[("+", L10N)],
         )];
-        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], true);
+        let out = scan_dead_code_in_review(&bridge, &chunks, 10, &[], true, &[]);
         assert_eq!(out.findings.len(), 1);
         assert_eq!(out.suppressed_generated, 0);
         assert!(suppression_note(out.suppressed_generated).is_none());
@@ -1601,7 +1632,7 @@ mod tests {
             content: "class Live {}".to_string(),
             lines: 1,
         }];
-        let out = scan_project_index(&bridge, &selection, usize::MAX, &[], false);
+        let out = scan_project_index(&bridge, &selection, usize::MAX, &[], false, &[]);
         assert_eq!(out.findings.len(), 1, "only the non-generated file reports");
         assert_eq!(out.findings[0].file, "lib/live.dart");
         assert_eq!(out.suppressed_generated_dead, 1);

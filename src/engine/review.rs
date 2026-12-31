@@ -374,6 +374,12 @@ pub fn prepare(
             index_bridge,
         ) {
             Some(brain_ctx) if !brain_ctx.is_empty() => {
+                // The brain context shares `max_context_tokens` with the
+                // cross-file context, and keeps a quarter when that used it all.
+                let budget = config.context_chain.max_context_tokens.saturating_mul(4);
+                let left = budget.saturating_sub(context_chain.text.len());
+                let brain_ctx =
+                    crate::engine::enclosing::cut_at_line(brain_ctx, left.max(budget / 4));
                 debug!(
                     brain_context_len = brain_ctx.len(),
                     "brain enrichment applied"
@@ -637,9 +643,13 @@ pub(crate) fn build_brain_context(
             continue;
         }
         let query = meaning_query(conn, project_id, &def.name, &def.file);
-        if let Ok(report) =
-            crate::index::brain::brain_search_report(conn, project_id, &query, 4, true)
-        {
+        if let Ok(report) = crate::index::brain::brain_search_report(
+            conn,
+            project_id,
+            &query,
+            4,
+            crate::index::brain::QueryKind::Signature,
+        ) {
             for r in report.results {
                 if r.name == def.name && r.file == def.file {
                     continue;
@@ -796,9 +806,13 @@ pub(crate) fn build_scan_brain_context(
     let mut seen_related: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, sym) in by_impact.iter().take(6) {
         let query = meaning_query(conn, project_id, &sym.name, &sym.file);
-        if let Ok(report) =
-            crate::index::brain::brain_search_report(conn, project_id, &query, 4, true)
-        {
+        if let Ok(report) = crate::index::brain::brain_search_report(
+            conn,
+            project_id,
+            &query,
+            4,
+            crate::index::brain::QueryKind::Signature,
+        ) {
             for r in report.results {
                 if scanned.contains(r.file.as_str()) {
                     continue;

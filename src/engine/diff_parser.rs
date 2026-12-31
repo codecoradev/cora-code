@@ -268,10 +268,11 @@ pub fn detect_language(path: &str) -> &'static str {
             "c" => "c",
             "cpp" | "cc" | "cxx" => "cpp",
             "h" | "hpp" | "hxx" => "h",
+            "cs" => "cs",
             "rb" => "rb",
             "php" => "php",
             "swift" => "swift",
-            "scala" => "scala",
+            "scala" | "sc" => "scala",
             "r" => "r",
             "sql" => "sql",
             "sh" | "bash" | "zsh" => "sh",
@@ -568,6 +569,7 @@ diff --git a/src/foo.rs b/src/foo.rs
         assert_eq!(detect_language("server.js"), "js");
         assert_eq!(detect_language("main.go"), "go");
         assert_eq!(detect_language("App.java"), "java");
+        assert_eq!(detect_language("App.cs"), "cs");
         assert_eq!(detect_language("Makefile"), "unknown");
         assert_eq!(detect_language("path/to/no_ext"), "unknown");
         assert_eq!(detect_language("style.scss"), "css");

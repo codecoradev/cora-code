@@ -100,7 +100,46 @@ pub fn extract_enclosing_snippets(diff: &str, root: &std::path::Path) -> Vec<Enc
             }
         }
     }
-    out
+    drop_repeated(out)
+}
+
+/// Several hunks of one function give the same block, and a hunk in a small
+/// inner block gives a part of one already shown. Keep each line range once
+/// (#881). A block that is shown clamped does not stand in for its inner ones.
+fn drop_repeated(snippets: Vec<EnclosingSnippet>) -> Vec<EnclosingSnippet> {
+    let shown_by = |inner: &EnclosingSnippet, outer: &EnclosingSnippet| {
+        outer.file == inner.file
+            && outer.lines <= MAX_CONTEXT_LINES
+            && outer.lines > inner.lines
+            && outer.start_line <= inner.start_line
+            && inner.start_line + inner.lines <= outer.start_line + outer.lines
+    };
+    let mut kept: Vec<EnclosingSnippet> = Vec::new();
+    for s in &snippets {
+        let same = |k: &EnclosingSnippet| {
+            (&k.file, k.start_line, k.lines) == (&s.file, s.start_line, s.lines)
+        };
+        if !kept.iter().any(same) && !snippets.iter().any(|o| shown_by(s, o)) {
+            kept.push(s.clone());
+        }
+    }
+    kept
+}
+
+/// `text` cut after the last whole line that fits in `max` bytes, with a note.
+pub(crate) fn cut_at_line(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let end = text
+        .match_indices('\n')
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= max)
+        .last()
+        .unwrap_or(0);
+    text.truncate(end);
+    text.push_str("\n(cut: the context budget is used up)");
+    text
 }
 
 /// Render snippets as a prompt section with their post-image code attached.
@@ -211,6 +250,33 @@ pub(crate) fn clamp_context_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_is_cut_after_a_whole_line() {
+        let text = "one\ntwö\nthree".to_string();
+        assert_eq!(cut_at_line(text.clone(), 100), text);
+        let cut = cut_at_line(text.clone(), 9);
+        assert!(cut.starts_with("one\ntwö\n(cut"), "{cut}");
+        assert!(cut_at_line(text, 1).starts_with("\n(cut"));
+    }
+
+    #[test]
+    fn a_block_shown_once_is_not_repeated() {
+        let sn = |start_line, lines| EnclosingSnippet {
+            file: "a.rs".into(),
+            start_line,
+            lines,
+        };
+        let kept = drop_repeated(vec![
+            sn(10, 5),
+            sn(1, 50),
+            sn(1, 50),
+            sn(200, 300),
+            sn(210, 5),
+        ]);
+        let ranges: Vec<_> = kept.iter().map(|s| (s.start_line, s.lines)).collect();
+        assert_eq!(ranges, [(1, 50), (200, 300), (210, 5)]);
+    }
 
     /// Acceptance fixture (#523): a call added inside a SHARED match arm fed
     /// by two producers. The hunk alone shows only the arm; the enclosing

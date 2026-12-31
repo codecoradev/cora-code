@@ -15,12 +15,15 @@
 //! rules, secrets, security, index unused imports, index dead code, index
 //! breaking changes.
 
+use rayon::prelude::*;
+
 use crate::config::schema::Config;
 use crate::engine::ReviewIssue;
 use crate::engine::comment_sanitizer::{self, SanitizeReport};
 use crate::engine::diff_parser::FileChunk;
 use crate::engine::index_bridge::IndexBridge;
 use crate::engine::rules::{self, types::RuleFinding};
+use crate::engine::scan_input::ScanFile;
 use crate::engine::{index_scanner, secrets_scanner, security_scanner};
 
 /// Max findings per family listed in the LLM prompt context.
@@ -93,6 +96,7 @@ pub fn run(
         max,
         &skip,
         config.scan_keep_generated,
+        &config.analysis.entry_point_patterns,
     );
 
     DeterministicReport {
@@ -121,12 +125,34 @@ pub fn run_files(
         max_findings: 0,
         ..config.rules_config.clone()
     };
+    // The same order as one call of the scanner with all files.
+    let mut secrets = scan_all(&scan_files, secrets_scanner::scan_secrets_in);
+    secrets.sort_by_key(|f| f.severity);
+    let mut security = scan_all(&scan_files, security_scanner::scan_security_in);
+    security.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    tracing::debug!(
+        secrets = secrets.len(),
+        security = security.len(),
+        "secrets and security scan complete"
+    );
     DeterministicReport {
         rules: rules::run_rules_in(&scan_files, &uncapped_rules),
-        secrets: secrets_scanner::scan_secrets_in(&scan_files, usize::MAX),
-        security: security_scanner::scan_security_in(&scan_files, usize::MAX),
+        secrets,
+        security,
         ..DeterministicReport::default()
     }
+}
+
+/// Run a scanner without a limit over many files, one file per task. The
+/// findings are in file order; each scanner has its own final order.
+fn scan_all(
+    files: &[ScanFile<'_>],
+    scan: fn(&[ScanFile<'_>], usize) -> Vec<RuleFinding>,
+) -> Vec<RuleFinding> {
+    files
+        .par_iter()
+        .flat_map_iter(|f| scan(std::slice::from_ref(f), usize::MAX))
+        .collect()
 }
 
 impl DeterministicReport {
@@ -212,12 +238,18 @@ mod tests {
     use super::*;
     use crate::engine::diff_parser::parse_diff;
 
-    const ROOT: &str = "/fixture/proj";
-
     /// In-memory index: an unused import and an uncalled function in
-    /// `src/app.js`, plus a caller of `important_api`.
-    fn fixture_bridge() -> IndexBridge {
-        let root = std::path::Path::new(ROOT);
+    /// `src/app.js`, plus a caller of `important_api`. The directory holds the
+    /// source file the import check reads.
+    fn fixture_bridge() -> (IndexBridge, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.js"),
+            "import leftpad from 'leftpad';\nfunction orphan_helper() {}\n",
+        )
+        .unwrap();
         let conn = rusqlite::Connection::open_in_memory().expect("db");
         crate::index::schema::run_migrations(&conn).expect("migrations");
         let pid = crate::index::ensure_project(&conn, root).expect("project");
@@ -239,7 +271,39 @@ mod tests {
             [pid],
         )
         .unwrap();
-        IndexBridge::from_connection(conn, root).expect("bridge")
+        let bridge = IndexBridge::from_connection(conn, root).expect("bridge");
+        (bridge, dir)
+    }
+
+    /// Files are scanned one by one; the findings are ordered over all of them.
+    #[test]
+    fn findings_of_several_files_are_ordered_by_severity() {
+        let entry = |path: &str, content: &str| crate::engine::scanner::FileEntry {
+            path: path.to_string(),
+            content: content.to_string(),
+            lines: content.lines().count(),
+        };
+        let weak = "import hashlib\nh = hashlib.md5(data)\n";
+        // In two parts, so a review of this file does not report the sample itself.
+        let bad = concat!("eval", "(request.args['x'])\n");
+        let files = [
+            entry("a.py", weak),
+            entry("b.py", bad),
+            entry("c.py", weak),
+            entry("d.py", bad),
+        ];
+        let report = run_files(&files, &Config::default());
+        let all = crate::engine::scan_input::from_entries(&files);
+        let key = |f: &RuleFinding| (f.rule_id.clone(), f.file.clone(), f.line, f.severity);
+        let one_call = security_scanner::scan_security_in(&all, usize::MAX);
+        let got: Vec<_> = report.security.iter().map(key).collect();
+        assert_eq!(got, one_call.iter().map(key).collect::<Vec<_>>());
+        let severities: std::collections::HashSet<_> =
+            got.iter().map(|k| format!("{:?}", k.3)).collect();
+        assert!(
+            severities.len() > 1,
+            "the files differ in severity: {got:?}"
+        );
     }
 
     const DIFF: &str = "\
@@ -263,7 +327,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn runs_every_family_without_an_llm() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
+        let report = run(&chunks, &Config::default(), &fixture_bridge().0, None);
 
         assert!(!report.secrets.is_empty(), "secrets scanner");
         assert!(!report.security.is_empty(), "security scanner");
@@ -310,7 +374,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn context_is_ordered_and_optional() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
+        let report = run(&chunks, &Config::default(), &fixture_bridge().0, None);
 
         let ctx = report.context(Some("STATIC")).expect("context");
         assert!(ctx.starts_with("STATIC\n\n"));
@@ -371,7 +435,7 @@ diff --git a/src/api.js b/src/api.js
         let chunks = parse_diff(DIFF);
         let mut config = Config::default();
         config.ignore.files.push("src/**".to_string());
-        let report = run(&chunks, &config, &fixture_bridge(), None);
+        let report = run(&chunks, &config, &fixture_bridge().0, None);
         assert!(report.index_unused.is_empty());
         assert!(report.index_dead.is_empty());
         assert!(report.index_breaking.is_empty());
@@ -382,7 +446,7 @@ diff --git a/src/api.js b/src/api.js
     #[test]
     fn merge_into_keeps_issues_first_and_skips_covered_locations() {
         let chunks = parse_diff(DIFF);
-        let report = run(&chunks, &Config::default(), &fixture_bridge(), None);
+        let report = run(&chunks, &Config::default(), &fixture_bridge().0, None);
         let total = report.len();
         let first = report.secrets[0].clone();
         let llm = vec![ReviewIssue::new(

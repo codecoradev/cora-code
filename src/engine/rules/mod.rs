@@ -4,6 +4,7 @@ pub mod builtin;
 pub mod matching;
 pub mod types;
 
+use rayon::prelude::*;
 use tracing::debug;
 
 #[cfg(test)]
@@ -47,6 +48,16 @@ const TEST_EXEMPT_RULES: &[&str] = &[
     "qual-error-ignore",
     "sec-hardcoded-url",
     "sec-hardcoded-secret",
+];
+
+/// Built-in rules about running code, which skip comment lines (#900): an
+/// `unwrap()` in the example of a doc comment cannot panic in production.
+const CODE_RULES: &[&str] = &[
+    "bug-unwrap",
+    "bug-expect",
+    "bug-println",
+    "qual-clone",
+    "qual-error-ignore",
 ];
 
 /// Lint custom rules: returns one message per problem (empty = fine).
@@ -139,44 +150,53 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
         "running rules against diff chunks"
     );
 
-    let mut findings = Vec::new();
-
-    for file in files {
+    let scan_file = |file: &ScanFile<'_>| -> Vec<RuleFinding> {
+        let mut findings = Vec::new();
         let file_path = file.path;
-        // Comment-only lines and Markdown prose are out of scope for the
-        // secret/injection rules (#845); every other rule keeps scanning them.
-        let secret_skip = crate::engine::comment_context::secret_skip_lines(file);
-
+        // Language and exclude filters are the same for every line.
+        let rules: Vec<_> = all_rules
+            .iter()
+            .filter(|r| {
+                matching::matches_language(r, file.language)
+                    && !matching::matches_exclude(r, file_path)
+            })
+            .map(|r| {
+                (
+                    r,
+                    crate::engine::comment_context::is_secret_or_injection_rule(&r.id),
+                    CODE_RULES.contains(&r.id.as_str()),
+                    !config.include_tests && TEST_EXEMPT_RULES.contains(&r.id.as_str()),
+                )
+            })
+            .collect();
+        let block_comment = std::cell::OnceCell::new();
+        let has_block_comment =
+            || *block_comment.get_or_init(|| file.lines.iter().any(|(_, l)| l.contains("/*")));
         for &(line_no, content) in &file.lines {
-            for rule in &all_rules {
-                // Check language filter
-                if !matching::matches_language(rule, file.language) {
-                    continue;
-                }
-
-                // Check exclude filter
-                if matching::matches_exclude(rule, file_path) {
-                    continue;
-                }
-
-                // Comments and Markdown prose never match secret/injection
-                // rules (#845).
-                if crate::engine::comment_context::is_secret_or_injection_rule(&rule.id)
-                    && secret_skip.contains(&line_no)
-                {
-                    continue;
-                }
-
+            for &(rule, skips_comments, code_only, test_exempt) in &rules {
                 // Test code is exempt from the noisy built-in rules (#663).
-                if !config.include_tests
-                    && file.in_test(line_no)
-                    && TEST_EXEMPT_RULES.contains(&rule.id.as_str())
-                {
+                if test_exempt && file.in_test(line_no) {
                     continue;
                 }
 
                 // Check pattern match
                 if !matching::match_rule_against_line(rule, content) {
+                    continue;
+                }
+
+                // Comments and Markdown prose never match secret/injection
+                // rules; every other rule keeps scanning them (#845).
+                if skips_comments && file.secret_skip_lines().contains(&line_no) {
+                    continue;
+                }
+
+                // Nor do they match rules about running code (#900). Finding
+                // block comments takes a parse of the file, so only a file
+                // that has one pays for it.
+                if code_only
+                    && (content.trim_start().starts_with("//")
+                        || (has_block_comment() && file.secret_skip_lines().contains(&line_no)))
+                {
                     continue;
                 }
 
@@ -200,7 +220,9 @@ pub fn run_rules_in(files: &[ScanFile<'_>], config: &RulesConfig) -> Vec<RuleFin
                 });
             }
         }
-    }
+        findings
+    };
+    let mut findings: Vec<RuleFinding> = files.par_iter().flat_map_iter(scan_file).collect();
 
     // Sort by severity descending (Critical first) then by file + line
     findings.sort_by(|a, b| {
@@ -381,7 +403,7 @@ pub fn format_rule_context(findings: &[RuleFinding]) -> String {
         return String::new();
     }
 
-    let mut ctx = String::from("Static rule engine findings (pre-verified):\n");
+    let mut ctx = String::from("Static rule engine findings (pattern matches, not verified):\n");
     ctx.push_str("---\n");
 
     for f in findings {
@@ -815,7 +837,7 @@ mod tests {
 +++ b/src/client.rs
 @@ -1,2 +1,3 @@
  fn get_url() -> &'static str {
-+    "http://example.com/api/data"
++    "http://example-corp.com/api/data"
  }
 "#;
         let chunks = parse_diff(diff);
@@ -1040,5 +1062,35 @@ mod tests {
                 .iter()
                 .any(|i| i.starts_with("bug-println"))
         );
+    }
+
+    /// #900: examples in doc comments are not code of the program.
+    #[test]
+    fn code_rules_skip_comments() {
+        let src = "\
+/// let a = b.unwrap();
+/// let a = b.expect(\"x\");
+/// println!(\"{a}\"); let _ = fs::remove(a);
+fn f() {
+    // old: x.unwrap();
+    /* y.unwrap();
+       z.unwrap(); */
+    a.unwrap(); // not a comment line
+    let s = \"// b\".parse().unwrap();
+}
+";
+        let entry = crate::engine::scanner::FileEntry {
+            path: "src/lib.rs".to_string(),
+            content: src.to_string(),
+            lines: src.lines().count(),
+        };
+        let config = RulesConfig {
+            enabled: true,
+            max_findings: 0,
+            ..Default::default()
+        };
+        let found = run_rules_in(&scan_input::from_entries(&[entry]), &config);
+        let found: Vec<_> = found.iter().map(|f| (f.rule_id.as_str(), f.line)).collect();
+        assert_eq!(found, [("bug-unwrap", 8), ("bug-unwrap", 9)]);
     }
 }

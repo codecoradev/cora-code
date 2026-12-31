@@ -13,8 +13,10 @@
 //! - [`ScanFile::from_entry`]: every line of a scanned file (`cora scan`, MCP
 //!   snippet check).
 
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::engine::diff_parser::{DiffLineType, FileChunk};
 use crate::engine::scanner::FileEntry;
@@ -41,9 +43,18 @@ pub struct ScanFile<'a> {
     /// Lines inside inline test code (Rust `#[cfg(test)]` modules, `#[test]`
     /// functions), see [`test_context`].
     pub test_lines: HashSet<u32>,
+    /// Filled by [`Self::secret_skip_lines`].
+    skip_lines: OnceLock<HashSet<u32>>,
 }
 
 impl<'a> ScanFile<'a> {
+    /// Lines that secret and injection rules skip (`comment_context`). Several
+    /// scanners ask, and the answer needs a parse of the file: it is kept.
+    pub fn secret_skip_lines(&self) -> &HashSet<u32> {
+        self.skip_lines
+            .get_or_init(|| crate::engine::comment_context::secret_skip_lines(self))
+    }
+
     /// Is `line` test code (whole-file test path or an inline test block)?
     pub fn in_test(&self, line: u32) -> bool {
         self.test_path || self.test_lines.contains(&line)
@@ -76,7 +87,7 @@ impl<'a> ScanFile<'a> {
             .filter(|l| l.line_type != DiffLineType::Remove)
             .filter_map(|l| l.new_line_no.map(|n| (n, l.content.as_str())))
             .collect();
-        set.extend(test_context::rust_test_lines(&post, true));
+        set.extend(test_context::rust_diff_test_lines(&post));
         for hunk in &chunk.chunks {
             if test_context::hunk_header_is_test_module(&hunk.header) {
                 set.extend(hunk.lines.iter().filter_map(|l| l.new_line_no));
@@ -115,6 +126,7 @@ impl<'a> ScanFile<'a> {
             context_lines,
             test_path: test_context::is_test_path(path),
             test_lines: Self::chunk_test_lines(chunk),
+            skip_lines: OnceLock::new(),
         }
     }
 
@@ -141,6 +153,7 @@ impl<'a> ScanFile<'a> {
             context_lines: Vec::new(),
             test_path: test_context::is_test_path(path),
             test_lines: Self::chunk_test_lines(chunk),
+            skip_lines: OnceLock::new(),
         }
     }
 
@@ -158,7 +171,7 @@ impl<'a> ScanFile<'a> {
             .map(|(t, n)| (n, t))
             .collect();
         let test_lines = if language == "rs" {
-            test_context::rust_test_lines(&lines, false)
+            test_context::rust_file_test_lines(&entry.content)
         } else {
             HashSet::new()
         };
@@ -170,6 +183,7 @@ impl<'a> ScanFile<'a> {
             context_lines: Vec::new(),
             test_path: test_context::is_test_path(&entry.path),
             test_lines,
+            skip_lines: OnceLock::new(),
         }
     }
 }
@@ -181,7 +195,7 @@ pub fn from_chunks(chunks: &[FileChunk]) -> Vec<ScanFile<'_>> {
 
 /// Whole-file view of every entry (file adapter).
 pub fn from_entries(entries: &[FileEntry]) -> Vec<ScanFile<'_>> {
-    entries.iter().map(ScanFile::from_entry).collect()
+    entries.par_iter().map(ScanFile::from_entry).collect()
 }
 
 #[cfg(test)]

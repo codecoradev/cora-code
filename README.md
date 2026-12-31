@@ -42,7 +42,7 @@ Pick **one** install method — mixing channels can leave stale binaries on your
 | **`cargo install cora-code`** | You already have a Rust toolchain; builds from source (no bundled model) |
 | **Pre-built binaries** | Manual download from [Releases](https://github.com/codecoradev/cora-code/releases) |
 
-> Pin a version: `curl -fsSL https://raw.githubusercontent.com/codecoradev/cora-code/main/install.sh | CORA_VERSION=v0.23.0 sh`. The installer verifies the SHA-256 checksum (and the Sigstore signature when `cosign` is installed).
+> Pin a version: `curl -fsSL https://raw.githubusercontent.com/codecoradev/cora-code/main/install.sh | CORA_VERSION=v0.24.0 sh`. The installer verifies the SHA-256 checksum (and the Sigstore signature when `cosign` is installed).
 >
 > **AI agents and CI:** install the release binary, do not build it from source: only the release binary contains the model and works offline.
 
@@ -122,7 +122,7 @@ cora init  # creates .cora.yaml + installs the pre-commit hook
 **Code intelligence**
 
 - 🔍 **Index** symbols across 18 languages with a call graph; trace, impact analysis, dead code, affected tests
-- 🧠 **Brain Mode** — hybrid semantic search (FTS5 + a local code embedding model + graph) with RRF fusion; the 33.5 MB model is inside the release binaries (a `cargo install` build downloads it once on first use), no API key, no GPU
+- 🧠 **Brain Mode** — hybrid semantic search (FTS5 over names, bodies and comments + a local code embedding model + graph) with RRF fusion; the 33.5 MB model is inside the release binaries (a `cargo install` build downloads it once on first use), no API key, no GPU
 - 🌳 **Tree-sitter** — AST-based symbol extraction for 13 languages: Rust, Go, Python, TypeScript/TSX, Java, C, C++, C#, Ruby, PHP, Scala, JavaScript, **Svelte** (via TypeScript delegation, zero extra dependency)
 - 🗄️ **Multi-project database** — one global symbol index, search across all your repos at once (vectors are one file per project)
 
@@ -186,7 +186,7 @@ Works on **all CI platforms** — [Gitea, GitLab, Bitbucket →](https://codecor
 | `cora scan` | Scan files for issues |
 | `cora commit` | Review + generate commit message + commit |
 | `cora index` | Index project symbols, vectors and call graph |
-| `cora brain` | Hybrid semantic search (FTS5 + vectors + graph) |
+| `cora brain` | Hybrid semantic search (FTS5 names and text + vectors + graph) |
 | `cora callers` / `impact` / `trace` | Who calls a symbol, what a change breaks, call chains |
 | `cora install` | Configure AI coding agents (hooks, MCP, skill) |
 | `cora mcp` | Start the MCP server (23 tools) for AI coding agents |
@@ -230,7 +230,7 @@ Measured on the cora-code repository (1,996 symbols, 179 files, release build, w
 | [Providers](https://codecora.dev/cora/docs/providers) | Supported LLM providers |
 | [Examples](https://codecora.dev/cora/docs/examples) | Common workflows & CI setup |
 | [Changelog](https://codecora.dev/cora/docs/changelog) | Release history |
-| [Roadmap](https://codecora.dev/cora/docs/roadmap) | Planned features |
+| [Roadmap](https://codecora.dev/cora/docs/roadmap) | What each version brought, and what is on hold |
 
 ## Star History
 

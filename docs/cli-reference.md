@@ -129,7 +129,7 @@ See [Code Intelligence](./code-intelligence) for detailed usage.
 | `cora explore --language` `rust` | Filter by language |
 | `cora explore --limit` `N` | Max results (default: 50); prints "Showing N of M" when cut |
 | `cora explore --docs` | Also match signature / doc words (default: names only) |
-| `cora brain` `<query>` | Hybrid search: FTS5 + vector + graph → RRF fusion |
+| `cora brain` `<query>` | Hybrid search: FTS5 (names and text) + vector + graph → RRF fusion |
 | `cora brain --limit N` | Max results (default: 20) |
 | `cora grep` `<pattern>` | Raw-content search (grep-style): literal text by default, `--regex` for a regular expression; prints `file:line:text` per hit, exit 1 when nothing matches |
 | `cora grep -i` / `--ignore-case` | Match case-insensitively |

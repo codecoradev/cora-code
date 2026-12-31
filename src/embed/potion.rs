@@ -9,6 +9,9 @@
 
 use anyhow::{Context, Result};
 use model2vec_rs::model::StaticModel;
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -16,16 +19,34 @@ use std::sync::OnceLock;
 pub struct PotionModel {
     model: StaticModel,
     dim: usize,
+    fingerprint: [u8; 32],
 }
 
 impl PotionModel {
     /// Load `config.json`, `tokenizer.json` and `model.safetensors` from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.to_str().context("model path is not valid UTF-8")?;
-        let model = StaticModel::from_pretrained(path, None, None, None)
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read(&path).with_context(|| format!("read {}", path.display()))
+        };
+        let tokenizer = read("tokenizer.json")?;
+        let tokenizer = without_padding_token(&tokenizer).unwrap_or(tokenizer);
+        let weights = read("model.safetensors")?;
+        let config = read("config.json")?;
+        let fingerprint = fingerprint(&[&config, &tokenizer], &weights);
+        let model = StaticModel::from_bytes(tokenizer, weights, config, None)
             .with_context(|| format!("load the embedding model from {}", dir.display()))?;
         let dim = model.dim();
-        Ok(Self { model, dim })
+        Ok(Self {
+            model,
+            dim,
+            fingerprint,
+        })
+    }
+
+    /// Differs between models, also when their dimensions are the same.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
 
     /// Number of dimensions of every embedding.
@@ -51,6 +72,40 @@ impl PotionModel {
             .pop()
             .unwrap_or_else(|| vec![0.0; self.dim])
     }
+}
+
+/// Hash of the model files. Of large weights only a part of each block is read:
+/// all 32 MB would take longer than loading the model.
+fn fingerprint(small: &[&[u8]], weights: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    small.iter().for_each(|file| hash.update(file));
+    hash.update(weights.len().to_le_bytes());
+    let part = if weights.len() > 1 << 20 { 64 } else { 4096 };
+    for block in weights.chunks(4096) {
+        hash.update(&block[..part.min(block.len())]);
+    }
+    hash.finalize().into()
+}
+
+/// The tokenizer without its `[PAD]` entry, or `None` when there is none.
+///
+/// Padding is never used here, but the flags of that entry keep the library off
+/// its fast path: it then reads the 1 MB vocabulary three times, which took most
+/// of the 130 ms every command needed to load the model. A literal `[pad]` in the
+/// text becomes the word `pad` instead of the padding token.
+fn without_padding_token(tokenizer: &[u8]) -> Option<Vec<u8>> {
+    // Raw values: the vocabulary is copied, not parsed.
+    let mut json: BTreeMap<&str, &RawValue> = serde_json::from_slice(tokenizer).ok()?;
+    let mut added: Vec<serde_json::Value> =
+        serde_json::from_str(json.get("added_tokens")?.get()).ok()?;
+    let before = added.len();
+    added.retain(|t| t["content"] != "[PAD]");
+    if added.len() == before {
+        return None;
+    }
+    let added = serde_json::value::to_raw_value(&added).ok()?;
+    json.insert("added_tokens", &added);
+    serde_json::to_vec(&json).ok()
 }
 
 static MODEL: OnceLock<PotionModel> = OnceLock::new();
@@ -107,6 +162,22 @@ mod tests {
         let batch = m.embed_batch(&["send http request".to_string(), "zzz qqq".to_string()]);
         assert_eq!(batch[0], m.embed("send http request"));
         assert!(batch.iter().flatten().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn the_padding_entry_is_dropped_and_nothing_else() {
+        let json = br#"{"model":{"vocab":{"[PAD]":0,"a":1}},"added_tokens":[{"content":"[PAD]"},{"content":"[UNK]"}]}"#;
+        let got: serde_json::Value =
+            serde_json::from_slice(&without_padding_token(json).unwrap()).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "model": {"vocab": {"[PAD]": 0, "a": 1}},
+                "added_tokens": [{"content": "[UNK]"}]
+            })
+        );
+        assert!(without_padding_token(br#"{"added_tokens":[]}"#).is_none());
+        assert!(without_padding_token(b"junk").is_none());
     }
 
     #[test]

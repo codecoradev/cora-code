@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-29
+
+### Changed
+
+- **The code intelligence commands are much faster, with the same results.** (#888) Measured on a 389-file Rust workspace with 56,000 calls:
+
+  | Command | Before | After |
+  |---|---|---|
+  | `cora scan --no-llm` | 17.4 s | 0.45 s |
+  | `cora dead-code` | 12.4 s | 0.06 s |
+  | `cora review --no-llm` | 1.3 s | 0.10 s |
+  | `cora impact` | 0.43 to 0.93 s | 0.01 to 0.02 s |
+  | `cora brain`, `cora explore`, prompt hook | 0.9 s | 0.10 to 0.12 s |
+  | `cora index` after one edit (8 projects in the index) | 0.55 s | 0.24 s |
+
+  Lookups of a name inside a project read the whole project before; they now use an index on both columns (the database is migrated on first use: under a second normally, about 9 seconds for one of 500 MB). A scan parses each file at most once, only when a pattern matched in it, and uses all cores. An index run after an edit writes only the changed files instead of the names of all projects and all vectors of the project. The embedding model loads in 90 ms instead of 130 ms.
+- **`cora scan --no-llm` no longer prepares context for a model that is not used (#898).** On 9,516 files a scan takes 5.9 s instead of 15.5 s, with the same findings.
+- **`cora brain` puts the right file first more often (#890).** For a question, test code now counts half (unless the question is about tests or has the words of its name), matches in one file support each other, and rare words count more than common ones. On 50 questions that were not used for tuning and were written without seeing any results, the right file came first for 54% (34% before) and in the top three for 68% (60%). With commit titles and plain symbol names as queries the results stayed about the same. The first results no longer depend on `--limit`. This also serves the MCP tool `brain_search`, the prompt hook and the meaning-based results of `cora explore`. Existing indexes are re-extracted once.
+- **`cora brain` searches the code itself, not only names (#880).** The words in the body of a symbol and in the comment above it are now a fourth search signal, next to names and signatures, meaning and the call graph. It also serves the MCP tool `brain_search`, the prompt hook and the meaning-based results of `cora explore`. Measured with commit titles as questions (a hit is a file the commit changed): on `uteke` the right file came first for 71% of 80 commits (56% before) and in the top three for 90% (72%); on this repository 78% (61%) and 95% (82%). On 25 hand-written questions the top three had it for 72% (40%). Searching for a symbol by name did not get worse. The index database grows by about 15%. Existing indexes are re-extracted once. The `score` values in the JSON output are larger than before; only their order has a meaning.
+
+### Fixed
+
+- **`sec-hardcoded-url` checks every URL of a line (#910).** A local URL such as `http://localhost:3000` hid a public one next to it, and the host `localhost.evil.com` passed as local. Domains reserved for documentation, such as `example.com` and `.test`, are no longer reported.
+- **`cora dead-code` no longer reports functions that are in use in Python, JavaScript, Go and other languages (#907).** Route handlers, callbacks, exports and decorated functions have no call in the code and were all reported. Outside Rust, a function is now dead only when nothing else mentions its name. `cora scan` and `cora review` follow the same rule.
+- **`cora query "* -> name"` lists the callers of `name` (#906).** It listed every function of the project instead, also in the `cora.query` MCP tool. `name <- *` now means the same, and a single name lists its callees and its callers.
+- **`cora routes` finds routes in Python and JavaScript files (#904).** Flask, FastAPI, Express and Fastify routes in `.py`, `.js`, `.mjs` and `.cjs` files were never found. Express routes now have their method, routes with an inline handler are listed, and Go calls such as `fmt.Printf` are no longer taken for routes. Indexing is also faster. The next `cora index` reads every file once.
+- **`bug-unwrap` and similar rules no longer match comments (#900).** `bug-unwrap`, `bug-expect`, `bug-println`, `qual-clone` and `qual-error-ignore` reported the examples in doc comments: more than half of the `bug-unwrap` findings on 282 published crates. `bug-unwrap` also skips `Regex::new("...").unwrap()` with a literal pattern.
+- **A multi-line string in a test no longer turns the test exemptions off (#895).** `cora scan` took Rust code or an odd brace in such a string for code of the file and then treated the whole `#[cfg(test)]` module as production code. Whole files are now read with the same bracket reader as the index. Rules that apply to test code on purpose, such as injection and high-confidence secrets, still do.
+- **`cora scan`, `cora review` and `cora dead-code` agree on what is dead (#893).** Each had its own set of rules. With inline tests in the index (#877), `cora scan` would have reported nearly all of them: 1,365 findings on this repository, where `cora dead-code` has 5. All three, and the MCP tools, now run the same check. For `cora scan` and `cora review` that means `analysis.entry_point_patterns` is honored; for `cora review` also `cora: keep`, framework entry-point names and the public API of library crates. `cora.dead_code` over MCP gives the same answer from a subdirectory. The rules also hold for a file that was edited after it was indexed.
+- **Piping output to `head`, `grep -q` or a pager no longer ends in a panic message (#899).** cora stops quietly with status 141.
+- **`cora dead-code --min-lines` works (#893).** The option, and `min_lines` over MCP, was accepted and ignored.
+- **`cora: keep` is found where one would write it (#893):** on the line of the definition, also after a one-line body, or in the comment above the function. Before, it counted only between the opening brace and the end of that line.
+- **Code inside a Rust `mod name { .. }` block is indexed (#877).** The extractor recorded the module name and skipped its body, so most inline unit tests were missing from `search`, `callers` and `impact`. The body is now read like a file, at any depth, and so are the default methods of a `trait`. On a 389-file Rust workspace the index went from 675 to 2,762 of 2,766 test functions, and callers in test code from 24% to 99%; the database there grew from 8.7 MB to 15.6 MB. The dead-code check of `cora review` now skips inline tests and trait methods, as `cora dead-code` already did. Existing indexes are re-extracted once.
+
+- **The call graph covers every language with AST support (#878).** Only the call syntax of Rust, Go, C-like and JS functions was recognized, so `callers`, `impact` and `dead-code` had no data for Python, Java, Ruby, PHP, C#, most of Scala and the methods of JS/TS classes, and reported used functions as dead. Each grammar's calls, constructor calls and method calls are now read, with the class as the caller type. On Flask, 2,727 of 2,824 calls found by Python's own parser are in the graph (0 before), and functions reported dead fell from 233 to 59. More definitions are found too: decorated and nested Python definitions, C and C++ functions (their name was read from the wrong node, and headers inside an include guard were skipped), Ruby `def self.x`, PHP traits and enums, Scala methods, and turbofish calls (`f::<T>()`) in Rust.
+- **C# files are indexed (#878).** `.cs` was missing from the language table. `.tsx` files and C++ headers are now parsed with their own grammar.
+- **`cora dead-code` skips methods the language calls itself (#878)**, such as `__enter__`, `__construct`, `initialize`, destructors and operators, and test files named `FooTest.java`, `FooTests.cs` or `x_spec.rb`.
+
+- **The MCP index tools answer from the current files (#879).** `search_symbols`, `find_callers`, `find_impact`, `find_affected_tests`, `index_status`, `brain_search`, `dead_code` and `query` read the index as it was last built, so an agent did not see code it had just written. They now pick up new, changed and deleted files first, at most every 0.5 seconds. On a 389-file project a query takes 14 ms instead of 12 ms when nothing changed. When the index cannot be refreshed, `context_chain.auto_index` is off, the index was built with other ignore settings, or the project was never indexed, the result ends with a note that says so. A file changed twice within one second with the same size is no longer missed, and a file that is no longer valid text drops its old symbols.
+- **`review_prepare` and `scan_prepare` no longer drop `src/bin/` from the index (#879).** The MCP server kept built-in ignores such as `**/bin/**` active in projects of another language, unlike `cora index`, so it rebuilt the index without those files.
+- **`index-unused-import` reports only names the file never mentions (#881).** It compared the text of the whole import statement with call graph names, so types, macros, re-exports, grouped imports and `#include`s were reported as unused. Each imported name is now looked up in the source text. Re-exports, glob and side-effect imports, C/C++ includes, C# `using` and Rust names that may be a trait are not judged. On two Rust workspaces that pass clippy, findings fell from 901 to 3 and from 595 to 1, and all four are imports that really are unused.
+- **The review prompt no longer calls findings verified (#881).** Rule and index findings were introduced as "pre-verified by compiler/linter"; the prompt now says they are heuristics to check.
+- **Less context in front of the diff (#881).** The code intelligence section shares `context_chain.max_context_tokens` with the cross-file context, the surrounding code of a function is shown once instead of once per hunk, and that part is limited to the size of the diff (at least 8,000 characters).
+- **Several `cora index` runs can work at the same time (#876).** Processes that opened a new database together could each apply the schema migrations and fail with `duplicate column name` or `database is locked`; opening is now locked between processes. `cora index`, `watch` and `serve` now wait up to 5 minutes for another writer and say so, instead of failing after 10 seconds; queries, reviews and hooks still give up after 10 seconds. `cora index --rebuild` no longer breaks a run of the same project that is in progress.
+
 ## [0.23.0] - 2026-12-17
 
 ### Changed
@@ -1227,7 +1272,11 @@ Benchmarked on the cora-code repository (1,864 symbols, 115 Rust files, x86_64):
 - **Cross-platform** — Linux (x86_64, ARM64), macOS (Apple Silicon), Windows (x86_64)
 - **MIT License** — fully open source
 
-[Unreleased]: https://github.com/codecoradev/cora-code/compare/v0.21.1...develop
+[Unreleased]: https://github.com/codecoradev/cora-code/compare/v0.24.0...develop
+[0.24.0]: https://github.com/codecoradev/cora-code/compare/v0.23.0...v0.24.0
+[0.23.0]: https://github.com/codecoradev/cora-code/compare/v0.22.1...v0.23.0
+[0.22.1]: https://github.com/codecoradev/cora-code/compare/v0.22.0...v0.22.1
+[0.22.0]: https://github.com/codecoradev/cora-code/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/codecoradev/cora-code/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/codecoradev/cora-code/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/codecoradev/cora-code/compare/v0.19.0...v0.20.0

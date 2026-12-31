@@ -183,14 +183,19 @@ fn lookup(prompt: &str, cwd: &std::path::Path, limit: usize, max_chars: usize) -
         crate::index::session::ConfigSource::ProjectOnlyAt(bridge.root()),
     );
     let question: String = prompt.chars().take(400).collect();
-    let Ok(report) =
-        crate::index::brain::brain_search_report(conn, project_id, &question, limit, true)
-    else {
+    let Ok(report) = crate::index::brain::brain_search_report(
+        conn,
+        project_id,
+        &question,
+        limit,
+        crate::index::brain::QueryKind::Question,
+    ) else {
         return String::new();
     };
-    // Without a keyword or vector signal the list is only graph neighbours of
+    // Without one of these signals the list is only graph neighbours of
     // nothing: say nothing.
-    if report.diagnostics.fts_hits == 0 && report.diagnostics.vector_hits == 0 {
+    let found = &report.diagnostics;
+    if found.fts_hits + found.vector_hits + found.text_hits == 0 {
         return String::new();
     }
     format_block(&report.results, max_chars)

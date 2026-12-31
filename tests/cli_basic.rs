@@ -274,3 +274,46 @@ fn cli_help_does_not_print_url_or_deployment_env_values() {
             .stdout(predicate::str::contains("internal-provider-y").not());
     }
 }
+
+/// #899: `cora ... | head -1` ended in a panic message.
+#[cfg(unix)]
+#[test]
+fn a_closed_output_pipe_ends_the_program_quietly() {
+    for args in [["providers"].as_slice(), &["completion", "bash"]] {
+        let home = tempfile::tempdir().unwrap();
+        // Closed before the start, so that the first write already fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cora"))
+            .args(args)
+            .env("HOME", home.path())
+            .env("CORA_NO_UPDATE_CHECK", "1")
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr, "", "{args:?}");
+        assert_eq!(out.status.code(), Some(141), "{args:?}");
+    }
+}
+
+/// Only a closed pipe is silent: output lost for another reason is an error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_is_still_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cora"))
+        .arg("providers")
+        .env("HOME", home.path())
+        .env("CORA_NO_UPDATE_CHECK", "1")
+        .stdout(full)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("No space left"), "{stderr}");
+    assert!(!matches!(out.status.code(), Some(0 | 141)));
+}
