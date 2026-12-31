@@ -72,7 +72,7 @@ pub async fn execute_upload(opts: &UploadOptions) -> Result<i32> {
     // Build the upload request
     let url = format!("https://api.github.com/repos/{owner}/{repo}/code-scanning/sarifs");
 
-    let client = reqwest::Client::new();
+    let client = crate::http::builder().build()?;
     let response = client
         .post(&url)
         .header("Accept", "application/vnd.github+json")

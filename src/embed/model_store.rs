@@ -305,7 +305,7 @@ fn run_blocking<T: Send>(fut: impl std::future::Future<Output = Result<T>> + Sen
 async fn fetch_all(dir: &Path, base_url: &str, files: &[ModelFile]) -> Result<()> {
     use futures_util::StreamExt;
 
-    let client = reqwest::Client::builder()
+    let client = crate::http::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .user_agent(concat!("cora-code/", env!("CARGO_PKG_VERSION")))
