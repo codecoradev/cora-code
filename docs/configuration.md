@@ -142,6 +142,7 @@ profile: clean-code        # security-first | performance | clean-code | beginne
 | `GITHUB_TOKEN` | GitHub token for SARIF upload |
 | `GITHUB_REPOSITORY` | GitHub repo for SARIF upload |
 | `GITHUB_REF` | GitHub ref for SARIF upload |
+| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` | PEM file with extra CA certificates to trust (company proxy, internal CA), for all connections. The certificate store of the system is trusted as well |
 
 ## Provider-Specific Env Vars
 

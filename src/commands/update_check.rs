@@ -119,7 +119,9 @@ fn fetch_latest_version() -> Result<String, String> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Runtime error: {e}"))?;
 
     rt.block_on(async {
-        let client = reqwest::Client::new();
+        let client = crate::http::builder()
+            .build()
+            .map_err(|e| format!("HTTP client: {e}"))?;
 
         let resp = client
             .head(format!("https://github.com/{REPO}/releases/latest"))
