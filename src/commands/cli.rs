@@ -261,7 +261,7 @@ pub enum Command {
         #[clap(long)]
         yolo: bool,
 
-        /// Force commit even if quality gate fails
+        /// Commit even if the review blocks the commit or the model review failed
         #[clap(long)]
         force: bool,
 

@@ -84,7 +84,7 @@ Complete command reference for the cora CLI.
 | `cora review --no-llm` | Deterministic checks only, never call an LLM |
 | `cora commit` | Review staged + generate commit message + commit (HITL prompt) |
 | `cora commit --yolo` | Auto-commit without prompts |
-| `cora commit --force` | Commit even if quality gate fails |
+| `cora commit --force` | Commit even if the review blocks the commit or the model review failed |
 | `cora commit --no-review` | Skip review, only generate commit message |
 | `cora commit --edit` | Always open `$EDITOR` to edit message |
 | `cora commit --stream` | Stream LLM response in real-time |
