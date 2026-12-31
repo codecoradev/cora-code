@@ -78,13 +78,8 @@ is_checkout() {
 }
 
 hook_file() { # hook_file <path> — the pre-commit git runs for this repo
-  local hp
-  if hp="$(git -C "$1" config --get core.hooksPath)" && [[ -n "$hp" ]]; then
-    [[ "$hp" == /* ]] || hp="$1/$hp"
-    printf '%s/pre-commit\n' "$hp"
-    return 0
-  fi
-  hd="$(git -C "$1" rev-parse --git-dir)" || return 1
+  local hd
+  hd="$(git -C "$1" rev-parse --git-path hooks)" || return 1
   [[ "$hd" == /* ]] || hd="$1/$hd"
   printf '%s/pre-commit\n' "$hd"
 }
