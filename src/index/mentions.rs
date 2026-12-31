@@ -79,7 +79,7 @@ fn words_used<'n>(
     if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
         return used;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::engine::scanner::read_text(path) else {
         return used;
     };
     let lines: Vec<&str> = text.lines().collect();

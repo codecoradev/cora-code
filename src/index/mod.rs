@@ -580,7 +580,7 @@ fn index_project_with_id(
         }
 
         // Only read file content when we know it changed
-        let content = match std::fs::read_to_string(path) {
+        let content = match crate::engine::scanner::read_text(path) {
             Ok(c) => c,
             Err(_) => {
                 // Not readable as text (any more): symbols stored for an

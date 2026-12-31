@@ -536,10 +536,10 @@ mod tests {
         assert_eq!(refresh(), None);
         assert_eq!(names(), ["alpha"]);
 
-        // An indexed file that can no longer be read as text leaves no old symbols.
+        // An indexed file that is now binary leaves no old symbols.
         fs::write(root.join("src/new.rs"), "pub fn brand_new() {}\n").unwrap();
         assert_eq!(refresh(), None);
-        fs::write(root.join("src/new.rs"), b"// \xff\npub fn other() {}\n").unwrap();
+        fs::write(root.join("src/new.rs"), b"// \0\xff\npub fn other() {}\n").unwrap();
         assert_eq!(refresh(), None);
         assert_eq!(names(), ["alpha"]);
 
