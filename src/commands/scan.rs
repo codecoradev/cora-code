@@ -587,7 +587,7 @@ fn content_hash(bytes: &[u8]) -> String {
 /// Stored as JSON in `scan-cache.json` in the data directory.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ScanCache {
-    /// Files that the deterministic checks have covered. Up to 0.24.1 this was the
+    /// Files that the deterministic checks have covered. Up to 0.24.0 this was the
     /// only list, so an entry does not tell whether a judge has read the file.
     projects: FileHashes,
     /// Files that a judge has read as well (#933).
@@ -603,7 +603,7 @@ impl ScanCache {
         crate::data_dir::cora_data_dir().join("scan-cache.json")
     }
 
-    /// The file up to 0.24.1. It is read until the first save in the new place.
+    /// The file up to 0.24.0. It is read until the first save in the new place.
     fn legacy_path() -> Option<std::path::PathBuf> {
         if std::env::var_os(crate::data_dir::CODECORA_HOME_ENV).is_some() {
             return None;
