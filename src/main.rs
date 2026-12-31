@@ -703,6 +703,7 @@ async fn main() -> Result<()> {
             upload,
             repo,
             ref_name,
+            commit_sha,
             token,
             memory,
             learn,
@@ -727,6 +728,7 @@ async fn main() -> Result<()> {
                     upload,
                     repo,
                     ref_name,
+                    commit_sha,
                     token,
                     no_cache,
                     ci,
@@ -778,12 +780,14 @@ async fn main() -> Result<()> {
             file,
             repo,
             ref_name,
+            commit_sha,
             token,
         } => {
             let opts = upload::UploadOptions {
                 file,
                 repo,
                 ref_name,
+                commit_sha,
                 token,
             };
             upload::execute_upload(&opts).await?
@@ -1047,6 +1051,7 @@ struct ReviewOpts {
     upload: bool,
     repo: Option<String>,
     ref_name: Option<String>,
+    commit_sha: Option<String>,
     token: Option<String>,
     no_cache: bool,
     ci: bool,
@@ -1085,6 +1090,20 @@ async fn cmd_review(globals: &GlobalOptions, opts: ReviewOpts) -> Result<i32> {
         opts.no_llm,
         opts.quiet || opts.progress,
     )?;
+
+    // A missing token or an unknown branch must not show only after the review.
+    let upload_target = opts
+        .upload
+        .then(|| {
+            upload::UploadTarget::resolve(&upload::UploadOptions {
+                file: None,
+                repo: opts.repo.clone(),
+                ref_name: opts.ref_name.clone(),
+                commit_sha: opts.commit_sha.clone(),
+                token: opts.token.clone(),
+            })
+        })
+        .transpose()?;
 
     // If --upload is set, force SARIF format
     let effective_format = if opts.upload {
@@ -1194,10 +1213,10 @@ async fn cmd_review(globals: &GlobalOptions, opts: ReviewOpts) -> Result<i32> {
     }
 
     // If --upload, send the SARIF output to GitHub Code Scanning
-    if opts.upload {
-        let sarif_content = result.output;
-        upload_sarif_content(&sarif_content, &opts.repo, &opts.ref_name, &opts.token).await?;
-    }
+    let upload_exit = match &upload_target {
+        Some(target) => upload::upload_sarif(target, &result.output).await?,
+        None => 0,
+    };
 
     // Uteke memory integration: save findings after review
     if memory_level == memory::MemoryLevel::Learning && memory_backend.is_available() {
@@ -1216,7 +1235,12 @@ async fn cmd_review(globals: &GlobalOptions, opts: ReviewOpts) -> Result<i32> {
         }
     }
 
-    Ok(result.exit_code)
+    // A failed upload is not a pass; blocking findings keep their own code.
+    Ok(if result.exit_code == 0 {
+        upload_exit
+    } else {
+        result.exit_code
+    })
 }
 
 /// Extract repo name from git remote origin URL.
@@ -1240,45 +1264,6 @@ fn repo_name_from_git() -> Option<String> {
     } else {
         None
     }
-}
-
-/// Upload a SARIF string to GitHub Code Scanning.
-#[allow(clippy::ref_option)]
-async fn upload_sarif_content(
-    sarif_content: &str,
-    repo: &Option<String>,
-    ref_name: &Option<String>,
-    token: &Option<String>,
-) -> Result<i32> {
-    use std::io::Write;
-
-    // Write SARIF to a temp file and upload it
-    let tmp_dir = std::env::temp_dir();
-    let tmp_path = tmp_dir.join(format!("cora-sarif-upload-{}.json", std::process::id()));
-
-    {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(sarif_content.as_bytes())?;
-    }
-
-    println!(
-        "{}",
-        "\n→ Uploading SARIF to GitHub Code Scanning...".cyan()
-    );
-
-    let upload_opts = upload::UploadOptions {
-        file: Some(tmp_path.to_string_lossy().to_string()),
-        repo: repo.clone(),
-        ref_name: ref_name.clone(),
-        token: token.clone(),
-    };
-
-    let exit = upload::execute_upload(&upload_opts).await?;
-
-    // Clean up temp file
-    let _ = std::fs::remove_file(&tmp_path);
-
-    Ok(exit)
 }
 
 /// Handle the `scan` subcommand.
