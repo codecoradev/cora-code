@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cora scan --incremental` no longer skips files that no model has read (#933).** `--no-llm` recorded its files in the same list, so a later scan with a model passed over them and exited 0. The two are now kept apart, also for `scan_prepare` over MCP. The first incremental scan with a model after the upgrade reviews every file once, because the old list does not say who scanned a file. A file edited while the scan was running is offered again as well.
+
 ## [0.24.1] - 2026-12-31
 
 ### Changed

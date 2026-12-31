@@ -694,7 +694,7 @@ sequential scan, and one failed batch never cancels its in-flight siblings
 (see `--no-continue-on-batch-error`). A scan with a failed batch says so in its
 summary and exits 1 instead of 0, unless `review.fail_on_incomplete` is
 `false`; with `--incremental`, the next scan reviews the files of that batch
-again. At the default `1` the scan is exactly the
+again. A file that only `--no-llm` has scanned is new to a scan with a model. At the default `1` the scan is exactly the
 old sequential loop; above it, each completed batch prints
 `Reviewed (batch N/M)` next to the usual `Reviewing (batch N/M)…` lines, and
 the wall-clock time shrinks by up to the concurrency factor (provider rate

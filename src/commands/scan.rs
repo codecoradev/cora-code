@@ -121,7 +121,7 @@ pub async fn execute_scan(
     // 1b. Incremental: filter out unchanged files
     if opts.incremental {
         let before_count = files.len();
-        retain_changed(&root, &mut files)?;
+        retain_changed(&root, &mut files, matches!(judge, JudgeChoice::Llm(_)))?;
         let skipped = before_count - files.len();
         if skipped > 0 {
             eprintln!(
@@ -305,7 +305,7 @@ pub async fn execute_scan(
     //    out, so that the next scan reviews them (#916).
     if opts.incremental {
         files.retain(|f| !failed.files.contains(&f.path));
-        record_scanned(&root, &files)?;
+        record_scanned(&root, &files, has_judge)?;
         debug!(cached = files.len(), "saved scan cache");
     }
 
@@ -536,16 +536,21 @@ pub(crate) fn finalize_issues(
     (report.issues, report.dropped)
 }
 
-/// Incremental mode: drop files whose content hash matches the scan cache.
-pub(crate) fn retain_changed(root: &std::path::Path, files: &mut Vec<FileEntry>) -> Result<()> {
+/// Incremental mode: drop files whose content hash matches the scan cache. For a
+/// scan `with_judge` only a file that a judge has read counts (#933).
+pub(crate) fn retain_changed(
+    root: &std::path::Path,
+    files: &mut Vec<FileEntry>,
+    with_judge: bool,
+) -> Result<()> {
     let cache = ScanCache::load()?;
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     files.retain(|f| {
         let Some(hash) = file_content_hash(&root_abs.join(&f.path)) else {
             return true; // can't read file, rescan it
         };
-        match cache.get(&root_abs, &f.path) {
-            Some(cached_hash) if cached_hash == hash => {
+        match cache.get(&root_abs, &f.path, with_judge) {
+            Some(cached_hash) if *cached_hash == hash => {
                 debug!(file = %f.path, "skipping unchanged file (incremental)");
                 false
             }
@@ -555,36 +560,51 @@ pub(crate) fn retain_changed(root: &std::path::Path, files: &mut Vec<FileEntry>)
     Ok(())
 }
 
-/// Incremental mode: remember the hashes of the files just scanned.
-pub(crate) fn record_scanned(root: &std::path::Path, files: &[FileEntry]) -> Result<()> {
+/// Incremental mode: remember the hashes of the files just scanned, `with_judge`
+/// or by the deterministic checks alone.
+pub(crate) fn record_scanned(
+    root: &std::path::Path,
+    files: &[FileEntry],
+    with_judge: bool,
+) -> Result<()> {
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut cache = ScanCache::load().unwrap_or_default();
     for f in files {
-        if let Some(hash) = file_content_hash(&root_abs.join(&f.path)) {
-            cache.set(&root_abs, &f.path, &hash);
-        }
+        // Of the text that was scanned: the file may have changed since.
+        let hash = content_hash(f.content.as_bytes());
+        cache.set(&root_abs, &f.path, &hash, with_judge);
     }
     cache.save()
 }
 
 /// Compute a short SHA256 hash of a file's content for incremental scanning.
 /// Returns None if the file cannot be read (caller should rescan it).
-#[allow(clippy::format_collect)]
 fn file_content_hash(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
+}
+
+/// The first 8 bytes of the SHA256, as hex.
+#[allow(clippy::format_collect)]
+fn content_hash(bytes: &[u8]) -> String {
     use sha2::Digest;
-    let bytes = std::fs::read(path).ok()?;
-    let hash = sha2::Sha256::digest(&bytes);
-    // Use first 8 bytes as hex — consistent representation, no truncation
-    Some(hash.iter().take(8).map(|b| format!("{b:02x}")).collect())
+    let hash = sha2::Sha256::digest(bytes);
+    hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Cache of file content hashes for incremental scanning.
 /// Stored as JSON in ~/.cora/scan-cache.json.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ScanCache {
-    /// Key: canonical root path, Value: { `file_path`: hash }
-    projects: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// Files that the deterministic checks have covered. Up to 0.24.1 this was the
+    /// only list, so an entry does not tell whether a judge has read the file.
+    projects: FileHashes,
+    /// Files that a judge has read as well (#933).
+    #[serde(default)]
+    judged: FileHashes,
 }
+
+/// Key: canonical root path, Value: { `file_path`: hash }
+type FileHashes = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
 
 impl ScanCache {
     fn cache_path() -> anyhow::Result<std::path::PathBuf> {
@@ -611,17 +631,27 @@ impl ScanCache {
         Ok(())
     }
 
-    fn get(&self, root: &std::path::Path, file: &str) -> Option<String> {
-        let root_key = root.to_string_lossy().to_string();
-        self.projects.get(&root_key)?.get(file).cloned()
+    fn get(&self, root: &std::path::Path, file: &str, with_judge: bool) -> Option<&String> {
+        let hashes = if with_judge {
+            &self.judged
+        } else {
+            &self.projects
+        };
+        hashes.get(root.to_string_lossy().as_ref())?.get(file)
     }
 
-    fn set(&mut self, root: &std::path::Path, file: &str, hash: &str) {
-        let root_key = root.to_string_lossy().to_string();
-        self.projects
-            .entry(root_key)
-            .or_default()
-            .insert(file.to_string(), hash.to_string());
+    fn set(&mut self, root: &std::path::Path, file: &str, hash: &str, with_judge: bool) {
+        let insert = |hashes: &mut FileHashes| {
+            hashes
+                .entry(root.to_string_lossy().to_string())
+                .or_default()
+                .insert(file.to_string(), hash.to_string());
+        };
+        // The deterministic checks run in every scan.
+        insert(&mut self.projects);
+        if with_judge {
+            insert(&mut self.judged);
+        }
     }
 }
 
