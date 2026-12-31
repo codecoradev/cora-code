@@ -41,12 +41,13 @@ pub fn execute_debt(opts: &DebtOptions) -> Result<i32> {
     )?;
 
     if !config.debt.enabled {
-        println!(
+        eprintln!(
             "{}",
             "Debt tracking is disabled. Enable it in .cora.yaml:".yellow()
         );
-        println!("  debt:");
-        println!("    enabled: true");
+        eprintln!("  debt:");
+        eprintln!("    enabled: true");
+        print_machine_report(opts, &debt_tracker::aggregate(&[]))?;
         return Ok(EXIT_OK);
     }
 
@@ -57,10 +58,11 @@ pub fn execute_debt(opts: &DebtOptions) -> Result<i32> {
     let mut snapshots = debt_tracker::load_snapshots_from_db(&cwd_str);
 
     if snapshots.is_empty() {
-        println!(
+        eprintln!(
             "{}",
             "No review history found. Run `cora review` to build history.".yellow()
         );
+        print_machine_report(opts, &debt_tracker::aggregate(&[]))?;
         return Ok(EXIT_NO_DATA);
     }
 
@@ -73,36 +75,14 @@ pub fn execute_debt(opts: &DebtOptions) -> Result<i32> {
     }
 
     if snapshots.is_empty() {
-        println!("{}", "No snapshots match the given filters.".yellow());
+        eprintln!("{}", "No snapshots match the given filters.".yellow());
+        print_machine_report(opts, &debt_tracker::aggregate(&[]))?;
         return Ok(EXIT_NO_DATA);
     }
 
     let report = debt_tracker::aggregate(&snapshots);
 
-    if opts.badge {
-        let badge = if opts.estimate {
-            debt_tracker::generate_badge_with_debt(&report)
-        } else {
-            debt_tracker::generate_badge(&report)
-        };
-        let json = serde_json::to_string(&badge)?;
-        println!("{json}");
-        return Ok(EXIT_OK);
-    }
-
-    if opts.json {
-        // Add debt estimation to report output
-        let hours = debt_tracker::estimate_debt_hours(&report.findings);
-        let mut json_report = serde_json::to_value(&report)?;
-        if let Some(obj) = json_report.as_object_mut() {
-            obj.insert("estimated_debt_hours".to_string(), serde_json::json!(hours));
-            obj.insert(
-                "estimated_debt_human".to_string(),
-                serde_json::json!(debt_tracker::format_debt_hours(hours)),
-            );
-        }
-        let json = serde_json::to_string_pretty(&json_report)?;
-        println!("{json}");
+    if print_machine_report(opts, &report)? {
         return Ok(EXIT_OK);
     }
 
@@ -114,6 +94,39 @@ pub fn execute_debt(opts: &DebtOptions) -> Result<i32> {
     print_debt_table(&report, opts.estimate);
 
     Ok(EXIT_OK)
+}
+
+/// Print `report` as the badge or JSON that `opts` asks for, also when it is
+/// empty: a script parses stdout (#942). False when neither is asked for.
+fn print_machine_report(opts: &DebtOptions, report: &debt_tracker::DebtReport) -> Result<bool> {
+    if opts.badge {
+        let badge = if opts.estimate {
+            debt_tracker::generate_badge_with_debt(report)
+        } else {
+            debt_tracker::generate_badge(report)
+        };
+        let json = serde_json::to_string(&badge)?;
+        println!("{json}");
+        return Ok(true);
+    }
+
+    if opts.json {
+        // Add debt estimation to report output
+        let hours = debt_tracker::estimate_debt_hours(&report.findings);
+        let mut json_report = serde_json::to_value(report)?;
+        if let Some(obj) = json_report.as_object_mut() {
+            obj.insert("estimated_debt_hours".to_string(), serde_json::json!(hours));
+            obj.insert(
+                "estimated_debt_human".to_string(),
+                serde_json::json!(debt_tracker::format_debt_hours(hours)),
+            );
+        }
+        let json = serde_json::to_string_pretty(&json_report)?;
+        println!("{json}");
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 /// Filter snapshots since a date or git tag.

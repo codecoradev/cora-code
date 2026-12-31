@@ -496,6 +496,9 @@ pub struct BadgeData {
     pub color: String,
 }
 pub fn generate_badge(report: &DebtReport) -> BadgeData {
+    if report.reviews_analyzed == 0 {
+        return no_data_badge();
+    }
     let score = report.quality_score_avg;
     let trend_arrow = match report.trend.as_str() {
         "improving" => " ▼", // fewer findings = improving
@@ -520,6 +523,9 @@ pub fn generate_badge(report: &DebtReport) -> BadgeData {
 
 /// Generate a badge that includes debt estimation.
 pub fn generate_badge_with_debt(report: &DebtReport) -> BadgeData {
+    if report.reviews_analyzed == 0 {
+        return no_data_badge();
+    }
     let score = report.quality_score_avg;
     let hours = estimate_debt_hours(&report.findings);
     let human = format_debt_hours(hours);
@@ -541,6 +547,16 @@ pub fn generate_badge_with_debt(report: &DebtReport) -> BadgeData {
         label: "code quality".to_string(),
         message: format!("{:.1}/10 · debt {human}{trend_arrow}", score),
         color: color.to_string(),
+    }
+}
+
+/// Without a review there is no score; 0.0 would read as a bad one.
+fn no_data_badge() -> BadgeData {
+    BadgeData {
+        schema_version: 1,
+        label: "code quality".to_string(),
+        message: "no data".to_string(),
+        color: "lightgrey".to_string(),
     }
 }
 
