@@ -43,14 +43,29 @@ pub enum ProgressEvent {
         chunk_total: Option<usize>,
         timestamp: String,
     },
-    /// Review completed successfully.
+    /// The whole diff was reviewed. Always the last event of such a review.
     Complete {
         issues: usize,
         blocked: bool,
         tokens: TokenInfo,
         timestamp: String,
     },
-    /// An error occurred.
+    /// The review ended, but a model call failed and part of the diff was not
+    /// reviewed (#913). Sent instead of `Complete`, so that nobody takes the
+    /// findings, or their absence, for a verdict on the whole diff.
+    Incomplete {
+        /// Why the first failed part was not reviewed.
+        reason: String,
+        /// Parts of the diff the model did not review.
+        chunk_failures: usize,
+        /// Parts of the diff the model did review.
+        judged_chunks: usize,
+        issues: usize,
+        blocked: bool,
+        tokens: TokenInfo,
+        timestamp: String,
+    },
+    /// An error occurred. The last event only when there is no result at all.
     Error {
         message: String,
         phase: String,
@@ -87,6 +102,14 @@ impl TokenInfo {
             estimated_cost_usd: None,
         }
     }
+}
+
+/// What a review did not cover, for [`ProgressReporter::finished`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewGap<'a> {
+    pub reason: &'a str,
+    pub chunk_failures: usize,
+    pub judged_chunks: usize,
 }
 
 /// A progress reporter that emits NDJSON events to stderr.
@@ -183,13 +206,33 @@ impl ProgressReporter {
         });
     }
 
-    /// Emit a "complete" event.
-    pub fn complete(&self, issues: usize, blocked: bool, tokens: &TokenInfo) {
-        self.emit(&ProgressEvent::Complete {
-            issues,
-            blocked,
-            tokens: tokens.clone(),
-            timestamp: Self::now_iso(),
+    /// Emit the last event of a review: "complete", or "incomplete" when a part
+    /// of the diff was not reviewed.
+    pub fn finished(
+        &self,
+        issues: usize,
+        blocked: bool,
+        tokens: &TokenInfo,
+        gap: Option<ReviewGap<'_>>,
+    ) {
+        let tokens = tokens.clone();
+        let timestamp = Self::now_iso();
+        self.emit(&match gap {
+            None => ProgressEvent::Complete {
+                issues,
+                blocked,
+                tokens,
+                timestamp,
+            },
+            Some(gap) => ProgressEvent::Incomplete {
+                reason: gap.reason.lines().next().unwrap_or("error").to_string(),
+                chunk_failures: gap.chunk_failures,
+                judged_chunks: gap.judged_chunks,
+                issues,
+                blocked,
+                tokens,
+                timestamp,
+            },
         });
     }
 
@@ -367,7 +410,7 @@ mod tests {
         reporter.parsing_diff(1, 10);
         reporter.calling_llm("openai", "gpt-4o-mini");
         reporter.llm_response(&TokenInfo::zero(), 100);
-        reporter.complete(0, false, &TokenInfo::zero());
+        reporter.finished(0, false, &TokenInfo::zero(), None);
         reporter.error("test error", "test_phase");
     }
 

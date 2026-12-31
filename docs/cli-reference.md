@@ -72,7 +72,7 @@ Complete command reference for the cora CLI.
 | `cora review --diff-file` `<path>` | Review from a diff file |
 | `cora review --upload` | Review and upload SARIF to GitHub Code Scanning |
 | `cora review --no-auto-chunk` | Disable auto-chunking for large diffs |
-| `cora review --progress` | Output NDJSON progress events to stderr |
+| `cora review --progress` | Output NDJSON progress events to stderr (the last one is `complete` only if the whole diff was reviewed) |
 | `cora review --quiet` | Suppress all output except result |
 | `cora review --output-file` `<path>` | Write output to file instead of stdout |
 | `cora review --severity` `<level>` | Filter by min severity (info/minor/major/critical) |
