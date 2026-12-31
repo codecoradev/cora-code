@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`cora scan --incremental` no longer skips files that no model has read (#933).** `--no-llm` recorded its files in the same list, so a later scan with a model passed over them and exited 0. The two are now kept apart, also for `scan_prepare` over MCP. The first incremental scan with a model after the upgrade reviews every file once, because the old list does not say who scanned a file. A file edited while the scan was running is offered again as well.
+- **`cora upload-sarif` and `cora review --upload` follow the API of GitHub (#939).** They sent the branch name as the commit, no `ref`, and the document as plain text; now the commit, the full ref, and the document compressed and encoded as Base64. `--commit-sha` (or `GITHUB_SHA`) sets the commit, and `GITHUB_API_URL` the server, for GitHub Enterprise. A failed upload makes `cora review --upload` exit with 1, a missing token is reported before the review, and the messages go to stderr.
 
 ## [0.24.1] - 2026-12-31
 

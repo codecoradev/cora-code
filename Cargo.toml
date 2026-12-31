@@ -77,6 +77,9 @@ model2vec-rs = { version = "0.4", default-features = false, features = ["fancy-r
 vecq-core = "0.3.0"
 fs2 = "0.4"
 
+# SARIF upload to GitHub (gzip + Base64)
+base64 = "0.22"
+
 # Self-update (upgrade command)
 flate2 = "1"
 tar = "0.4"
