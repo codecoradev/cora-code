@@ -661,6 +661,19 @@ output says which files were not reviewed and the exit code is 1 instead of 0
 (a blocking code, 2, is never lowered). Set `review.fail_on_incomplete: false`
 to keep the old warn-and-pass behaviour.
 
+The last `--progress` event says the same: `complete` means that the whole diff
+was reviewed, and only that. If a part was not, the last event is `incomplete`,
+whatever `review.fail_on_incomplete` says; if there is no result at all, it is
+`error`. Treat a run that ends without `complete` as not reviewed.
+
+| Last event | Fields besides `status` and `timestamp` |
+|---|---|
+| `complete` | `issues`, `blocked`, `tokens` |
+| `incomplete` | the same, and `reason`, `chunk_failures` (parts not reviewed), `judged_chunks` (parts reviewed) |
+| `error` | `message`, `phase` |
+
+An `error` event can also come earlier, when a chunk fails and the review goes on.
+
 Chunks are reviewed one after another. `review.chunk_concurrency` (1–4,
 default 1) reviews up to that many chunks at the same time, to cut wall-clock
 time when every request waits on the provider. Chunks are dispatched in
