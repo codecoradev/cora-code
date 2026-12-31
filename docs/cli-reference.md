@@ -191,7 +191,7 @@ See [Code Intelligence](./code-intelligence) for detailed usage.
 | `cora debt --estimate` | Show estimated fix time |
 | `cora debt --since v0.4.5` | Filter by git tag or date |
 | `cora debt --branch main` | Filter by branch |
-| `cora upload-sarif` `<file>` | Upload SARIF to GitHub Code Scanning |
+| `cora upload-sarif` `<file>` | Upload SARIF to GitHub Code Scanning (`--repo`, `--ref-name`, `--commit-sha`, `--token`; in GitHub Actions they come from the environment) |
 
 ### MCP Server
 

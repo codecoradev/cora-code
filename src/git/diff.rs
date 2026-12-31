@@ -13,6 +13,13 @@ const DANGEROUS_REF_CHARS: &[char] = &[
 ///
 /// Rejects refs containing shell metacharacters or path traversal sequences (..).
 fn validate_ref(ref_str: &str) -> std::result::Result<(), CoraError> {
+    // git would read it as an option: `--output=FILE` writes a file (#937).
+    if ref_str.starts_with('-') {
+        return Err(CoraError::InvalidRef(format!(
+            "invalid ref '{ref_str}': starts with '-'"
+        )));
+    }
+
     if ref_str.contains("..") {
         // ".." is only allowed in the middle of range expressions like "HEAD..HEAD" or "main...HEAD"
         // But we need to be careful about path traversal. Allow it only for git range syntax.
@@ -73,32 +80,49 @@ fn git_cmd(args: &[&str]) -> std::result::Result<String, CoraError> {
         });
     }
 
-    String::from_utf8(output.stdout).map_err(|e| CoraError::GitCommand {
-        command: args.join(" "),
-        stderr: e.to_string(),
-    })
+    // A diff holds the bytes of the files, which need not be UTF-8.
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Run a git `command` that prints a patch, in the format the parsers expect
+/// whatever the git configuration of the user says (#937).
+fn git_patch(command: &str, args: &[&str]) -> std::result::Result<String, CoraError> {
+    let mut all = vec![
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.relative=false",
+        command,
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    all.extend(args);
+    git_cmd(&all)
 }
 
 /// Get the diff of currently staged changes (git diff --cached).
 pub fn get_staged_diff() -> std::result::Result<String, CoraError> {
-    git_cmd(&["diff", "--cached"])
+    git_patch("diff", &["--cached"])
 }
 
 /// Get the diff of unstaged changes (working tree vs index).
 pub fn get_unstaged_diff() -> std::result::Result<String, CoraError> {
-    git_cmd(&["diff"])
+    git_patch("diff", &[])
 }
 
 /// Get the diff between the current branch and `base_branch`.
 pub fn get_branch_diff(base_branch: &str) -> std::result::Result<String, CoraError> {
     validate_ref(base_branch)?;
     let arg = format!("{base_branch}...HEAD");
-    git_cmd(&["diff", &arg])
+    git_patch("diff", &[&arg])
 }
 
 /// Get the diff of unpushed commits (HEAD vs @{u}).
 pub fn get_unpushed_diff() -> std::result::Result<String, CoraError> {
-    git_cmd(&["log", "-p", "@{u}..HEAD"])
+    git_patch("log", &["-p", "@{u}..HEAD"])
 }
 
 /// Get the diff for a commit reference.
@@ -109,9 +133,9 @@ pub fn get_unpushed_diff() -> std::result::Result<String, CoraError> {
 pub fn get_commit_diff(ref_str: &str) -> std::result::Result<String, CoraError> {
     validate_ref(ref_str)?;
     if ref_str.contains("..") {
-        git_cmd(&["diff", ref_str])
+        git_patch("diff", &[ref_str])
     } else {
-        git_cmd(&["show", ref_str, "--format="])
+        git_patch("show", &[ref_str, "--format="])
     }
 }
 
@@ -207,6 +231,12 @@ mod tests {
         assert!(validate_ref("..HEAD").is_err());
         assert!(validate_ref("HEAD..").is_err());
         assert!(validate_ref("branch/../other").is_err());
+    }
+
+    #[test]
+    fn validate_ref_rejects_options() {
+        assert!(validate_ref("--output=x").is_err());
+        assert!(validate_ref("-O").is_err());
     }
 
     #[test]

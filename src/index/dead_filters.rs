@@ -125,7 +125,7 @@ impl SourceCache {
         self.files
             .entry(file.to_string())
             .or_insert_with(|| {
-                std::fs::read_to_string(root.join(file))
+                crate::engine::scanner::read_text(&root.join(file))
                     .ok()
                     .map(|s| s.lines().map(str::to_string).collect())
             })

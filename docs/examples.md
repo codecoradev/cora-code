@@ -417,5 +417,6 @@ Generate SARIF output and upload to GitHub Code Scanning.
 $ cora review --base main --format sarif > results.sarif && \
   cora upload-sarif results.sarif
 
-Uploaded 3 findings to GitHub Code Scanning
+→ Uploading SARIF to my-org/my-repo (ref: refs/heads/main, commit: 1f0c…)
+✓ SARIF uploaded successfully to GitHub Code Scanning.
 ```
