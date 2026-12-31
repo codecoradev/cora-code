@@ -914,9 +914,9 @@ struct ChunkFailure {
 }
 
 /// Exit code once review coverage is known (#720): a run that did not cover
-/// the whole diff exits 1 instead of 0 when `review.fail_on_incomplete` is on.
+/// the whole diff (or, for `cora scan`, every batch) exits 1 instead of 0 when `review.fail_on_incomplete` is on.
 /// A blocking code (2) or an error code is never lowered.
-fn incomplete_exit_code(code: i32, incomplete: bool, fail_on_incomplete: bool) -> i32 {
+pub(super) fn incomplete_exit_code(code: i32, incomplete: bool, fail_on_incomplete: bool) -> i32 {
     if incomplete && fail_on_incomplete && code == EXIT_OK {
         EXIT_ERROR
     } else {

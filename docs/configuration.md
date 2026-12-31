@@ -67,7 +67,7 @@ review:
   # Large diffs (see "Large Diffs")
   max_chunk_chars: 48000     # split a diff above this many characters
   exclude: []                # globs removed from the reviewed diff
-  fail_on_incomplete: true   # exit 1 when part of the diff was not reviewed
+  fail_on_incomplete: true   # exit 1 when part of the diff, or a batch of a scan, was not reviewed
   chunk_concurrency: 1       # LLM calls in flight at a time (1-4); review chunks and scan batches (#846)
 
 # This repository ships its own `.cora.yaml` as the dogfooded example
@@ -677,7 +677,10 @@ own `duration_ms`.
 `review.chunk_concurrency` at a time, dispatched in bounded waves and merged
 in batch order, so findings, token totals and exit codes are identical to a
 sequential scan, and one failed batch never cancels its in-flight siblings
-(see `--continue-on-batch-error`). At the default `1` the scan is exactly the
+(see `--no-continue-on-batch-error`). A scan with a failed batch says so in its
+summary and exits 1 instead of 0, unless `review.fail_on_incomplete` is
+`false`; with `--incremental`, the next scan reviews the files of that batch
+again. At the default `1` the scan is exactly the
 old sequential loop; above it, each completed batch prints
 `Reviewed (batch N/M)` next to the usual `Reviewing (batch N/M)…` lines, and
 the wall-clock time shrinks by up to the concurrency factor (provider rate

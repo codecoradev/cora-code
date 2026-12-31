@@ -415,7 +415,7 @@ pub enum Command {
         batch_files: usize,
 
         /// Abort the entire scan when a batch fails to parse instead of
-        /// skipping it and continuing (default: skip and continue).
+        /// skipping it, continuing, and exiting 1 at the end (the default).
         #[clap(long)]
         no_continue_on_batch_error: bool,
 

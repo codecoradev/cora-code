@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cora scan` no longer passes over failed batches (#916).** When the model call for a batch failed, the result did not mention it, the exit code was 0, and `--incremental` recorded the files as scanned, so the model never reviewed them until they changed. The summary now names the number of failed batches and files, the next incremental scan reviews those files, and the exit code is 1 instead of 0, as in `cora review`. Set `review.fail_on_incomplete: false` to keep exit code 0. If you used `--incremental` while the provider had errors, run one scan without it.
 - **`sec-hardcoded-url` checks every URL of a line (#910).** A local URL such as `http://localhost:3000` hid a public one next to it, and the host `localhost.evil.com` passed as local. Domains reserved for documentation, such as `example.com` and `.test`, are no longer reported.
 - **`cora dead-code` no longer reports functions that are in use in Python, JavaScript, Go and other languages (#907).** Route handlers, callbacks, exports and decorated functions have no call in the code and were all reported. Outside Rust, a function is now dead only when nothing else mentions its name. `cora scan` and `cora review` follow the same rule.
 - **`cora query "* -> name"` lists the callers of `name` (#906).** It listed every function of the project instead, also in the `cora.query` MCP tool. `name <- *` now means the same, and a single name lists its callees and its callers.
