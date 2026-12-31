@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 use tracing::debug;
 
+use super::review::incomplete_exit_code;
 use crate::config::schema::{Config, MAX_CHUNK_CONCURRENCY, MIN_CHUNK_CONCURRENCY};
 use crate::engine::ReviewIssue;
 use crate::engine::finalize::{self, HistoryEntry, ShapeOptions};
@@ -42,7 +44,7 @@ pub struct ScanOptions {
     pub batch_files: usize,
     /// Whether to continue scanning when a batch fails to parse.
     /// When true (default), a failed batch is skipped with a warning and the
-    /// rest of the scan continues. When false, a failed batch aborts the run.
+    /// rest of the scan continues, but the scan does not pass (#916). When false, a failed batch aborts the run.
     pub continue_on_batch_error: bool,
     /// Hide findings below this severity (`info`, `minor`, `major`,
     /// `critical`) in every output format and in the summary count. Blocking
@@ -205,6 +207,7 @@ pub async fn execute_scan(
     let BatchRun {
         issues: mut all_issues,
         tokens: total_tokens,
+        failed,
     } = match judge {
         JudgeChoice::Llm(llm_config) => {
             judge_batches(
@@ -220,6 +223,7 @@ pub async fn execute_scan(
         JudgeChoice::Deterministic => BatchRun {
             issues: Vec::new(),
             tokens: None,
+            failed: FailedBatches::default(),
         },
     };
 
@@ -258,6 +262,18 @@ pub async fn execute_scan(
         String::new()
     };
 
+    // Nor is one that lost batches (#916).
+    let incomplete_note = if failed.count > 0 {
+        format!(
+            " Incomplete: {} of {} batches failed ({} files not reviewed by the model).",
+            failed.count,
+            batches.len(),
+            failed.files.len()
+        )
+    } else {
+        String::new()
+    };
+
     let response = crate::engine::ScanResponse {
         issues: all_issues,
         files_scanned: files.len(),
@@ -275,7 +291,8 @@ pub async fn execute_scan(
             } else {
                 String::new()
             }
-        ) + &no_judge_note,
+        ) + &no_judge_note
+            + &incomplete_note,
         tokens_used: total_tokens,
         should_block,
     };
@@ -284,8 +301,10 @@ pub async fn execute_scan(
     let output = formatter.format_scan(&response)?;
     println!("{output}");
 
-    // 6. Save scan cache for incremental mode
+    // 6. Save scan cache for incremental mode. The files of a failed batch stay
+    //    out, so that the next scan reviews them (#916).
     if opts.incremental {
+        files.retain(|f| !failed.files.contains(&f.path));
         record_scanned(&root, &files)?;
         debug!(cached = files.len(), "saved scan cache");
     }
@@ -304,7 +323,11 @@ pub async fn execute_scan(
         &shaped,
     );
 
-    Ok(shaped.exit_code)
+    Ok(incomplete_exit_code(
+        shaped.exit_code,
+        failed.count > 0,
+        config.review.fail_on_incomplete,
+    ))
 }
 
 /// Index-backed deterministic findings (unused imports, dead code) for `files`.
@@ -335,6 +358,14 @@ pub(crate) fn index_findings(
 struct BatchRun {
     issues: Vec<ReviewIssue>,
     tokens: Option<TokenUsage>,
+    failed: FailedBatches,
+}
+
+/// The batches the judge did not answer, and their files.
+#[derive(Default)]
+struct FailedBatches {
+    count: usize,
+    files: HashSet<String>,
 }
 
 /// How many scan batches may run at the same time (#846): the review
@@ -366,7 +397,7 @@ async fn judge_batches<J: ScanJudge>(
     let total = batches.len();
     let mut all_issues = Vec::new();
     let mut total_tokens: Option<TokenUsage> = None;
-    let mut skipped_batches: Vec<(usize, Vec<String>, String)> = Vec::new();
+    let mut failed = FailedBatches::default();
 
     // Bounded waves, like the chunked review path (#811): at most `parallel`
     // LLM calls in flight, while every merge happens here on the main task
@@ -468,7 +499,8 @@ async fn judge_batches<J: ScanJudge>(
                         file_list.len(),
                         err_string
                     );
-                    skipped_batches.push((batch_idx + 1, file_list, err_string));
+                    failed.count += 1;
+                    failed.files.extend(file_list);
                 }
             }
         }
@@ -476,11 +508,10 @@ async fn judge_batches<J: ScanJudge>(
         wave_start += wave.len();
     }
 
-    if !skipped_batches.is_empty() {
+    if failed.count > 0 {
         eprintln!(
-            "  {} {} of {} batches skipped due to parse failures.",
-            skipped_batches.len().to_string().yellow(),
-            skipped_batches.len(),
+            "  {} of {} batches failed and were skipped.",
+            failed.count.to_string().yellow(),
             batches.len()
         );
     }
@@ -488,6 +519,7 @@ async fn judge_batches<J: ScanJudge>(
     Ok(BatchRun {
         issues: all_issues,
         tokens: total_tokens,
+        failed,
     })
 }
 
@@ -1026,6 +1058,8 @@ mod tests {
         // The failing batch is skipped; the siblings of its wave are not
         // cancelled and their findings survive, in batch order.
         assert_eq!(files_of(&run.issues), vec!["a.rs", "e.rs", "g.rs"]);
+        assert_eq!(run.failed.count, 1);
+        assert_eq!(run.failed.files, HashSet::from(["c.rs".to_string()]));
     }
 
     #[tokio::test]

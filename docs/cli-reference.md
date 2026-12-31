@@ -97,7 +97,7 @@ Complete command reference for the cora CLI.
 | `cora scan --min-severity` `minor` | Hide findings below `info`, `minor`, `major` or `critical` in every output format and in the count (blocking still follows `hook.min_severity`) |
 | `cora scan --focus` `security` | Override focus areas |
 | `cora scan --batch-files` `N` | Max files per LLM batch (default: 20) |
-| `cora scan --no-continue-on-batch-error` | Abort on batch failure (default: skip and continue) |
+| `cora scan --no-continue-on-batch-error` | Abort on batch failure (default: skip the batch, continue, and exit 1 at the end) |
 | `cora scan --no-llm` (alias `--rules-only`) | Deterministic checks only (rules, secrets, security patterns, index scans), never call an LLM: zero tokens, no API key, no network |
 
 **No API key needed for deterministic checks.** `cora review` and `cora scan` run without any LLM configured: with no key they run the deterministic checks only (rules, secrets, security, index scans), print a one-line notice on stderr, and mark the result "Deterministic checks only (no LLM judge)" (in SARIF: `invocations[0].properties["cora.judge"] = "none"`), so a clean result is never mistaken for an AI review. `--no-llm` forces this even when a key exists and silences the notice. In a normal scan the same deterministic findings are reported when a model batch fails or is skipped (for example a 504), so they are never lost with it. `cora commit` still needs a key for the commit message.
