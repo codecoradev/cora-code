@@ -402,7 +402,7 @@ pub enum Command {
         #[clap(long)]
         extensions: Vec<String>,
 
-        /// Only scan files changed since last scan (uses ~/.cora/scan-cache.json)
+        /// Only scan files changed since last scan (records are in the data directory)
         #[clap(long)]
         incremental: bool,
 
