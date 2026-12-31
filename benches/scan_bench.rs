@@ -31,6 +31,9 @@ mod error;
 #[path = "../src/git/mod.rs"]
 #[allow(warnings)]
 mod git;
+#[path = "../src/http.rs"]
+#[allow(warnings)]
+mod http;
 #[path = "../src/index/mod.rs"]
 #[allow(warnings)]
 mod index;
