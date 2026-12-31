@@ -13,6 +13,7 @@ mod error;
 mod formatters;
 mod git;
 mod hook;
+mod http;
 mod index;
 mod mcp;
 mod progress;
