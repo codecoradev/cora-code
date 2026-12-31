@@ -20,32 +20,8 @@ use crate::engine::types::LLMConfig;
 /// Shared `reqwest::Client` with connection pooling. Reused across all LLM requests.
 /// Created lazily on first use to avoid blocking initialization.
 /// Per-request timeout is set via .`timeout()` on the `RequestBuilder`.
-///
-/// Supports `REQUESTS_CA_BUNDLE` env var for custom CA certificates
-/// (corporate proxies with self-signed certs).
 static SHARED_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    let mut builder = reqwest::Client::builder().pool_max_idle_per_host(4);
-
-    // Support custom CA certificates for corporate proxies.
-    // REQUESTS_CA_BUNDLE is the de-facto standard used by Python requests,
-    // curl, Node.js, and most HTTP tooling.
-    if let Ok(ca_path) = std::env::var("REQUESTS_CA_BUNDLE") {
-        match std::fs::read(&ca_path) {
-            Ok(ca_data) => match reqwest::Certificate::from_pem(&ca_data) {
-                Ok(cert) => {
-                    builder = builder.add_root_certificate(cert);
-                    tracing::debug!("loaded custom CA bundle from REQUESTS_CA_BUNDLE");
-                }
-                Err(e) => {
-                    tracing::warn!("failed to parse CA bundle {}: {}", ca_path, e);
-                }
-            },
-            Err(e) => {
-                tracing::warn!("failed to read CA bundle {}: {}", ca_path, e);
-            }
-        }
-    }
-
+    let builder = crate::http::builder().pool_max_idle_per_host(4);
     builder.build().unwrap_or_else(|e| {
         tracing::error!("failed to build shared HTTP client: {}", e);
         reqwest::Client::new()

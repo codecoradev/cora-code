@@ -129,16 +129,22 @@ $ cora commit --yolo
 | Flag | Description |
 |------|-------------|
 | `--yolo` | Auto-commit without prompts |
-| `--force` | Commit even if quality gate fails |
+| `--force` | Commit even if the review blocks the commit or the model review failed |
 | `--no-review` | Skip review, only generate commit message |
 | `--edit` | Always open `$EDITOR` |
 | `--stream` | Stream LLM response in real-time |
 | `-q, --quiet` | Suppress all output except the result |
 
-### Quality gate integration
+### When the commit is refused
 
-If the quality gate is enabled and returns `FAIL`, `cora commit` blocks the
-commit unless `--force` is passed:
+`cora commit` decides like `cora review`. It does not commit when:
+
+- the quality gate is enabled and returns `FAIL`,
+- `hook.mode` is `block` and a finding is at or above `hook.min_severity`,
+- the model review failed (unless `review.fail_on_incomplete` is `false`).
+
+With the default `hook.mode: warn` findings are shown and the commit goes on,
+with `--yolo` also for a critical one. `--force` commits anyway:
 ```bash
 $ cora commit --force
 ```

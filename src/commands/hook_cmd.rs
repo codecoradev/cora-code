@@ -12,15 +12,7 @@ pub fn execute_hook_install() -> Result<()> {
         "✅".green().bold(),
         path
     );
-    println!(
-        "{}",
-        "   Before each commit the hook accepts a staged diff an agent already judged (`cora hook verify`),"
-            .dimmed()
-    );
-    println!(
-        "{}",
-        "   otherwise it runs `cora review --staged --ci --severity major`.".dimmed()
-    );
+    println!("{}", hook::WHAT_THE_HOOK_DOES.dimmed());
     println!("{}", "   Use `cora hook uninstall` to remove.".dimmed());
 
     Ok(())

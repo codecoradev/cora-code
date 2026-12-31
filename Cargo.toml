@@ -1,6 +1,6 @@
 [package]
 name = "cora-code"
-version = "0.24.0"
+version = "0.24.1"
 edition = "2024"
 description = "CLI-first AI code review — BYOK, diff/scan/branch, pre-commit hooks"
 license = "Apache-2.0"
@@ -27,7 +27,7 @@ clap_complete = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 # HTTP client (OpenAI-compatible API calls)
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots"], default-features = false }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

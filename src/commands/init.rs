@@ -134,11 +134,7 @@ fn install_hook_silent() {
                 "✅".green().bold(),
                 path
             );
-            println!(
-                "{}",
-                "   The hook will run `cora review --staged --format compact` before each commit."
-                    .dimmed()
-            );
+            println!("{}", hook::WHAT_THE_HOOK_DOES.dimmed());
         }
         Err(e) => {
             // Don't fail init if hook install fails (e.g. not a git repo)
