@@ -606,7 +606,7 @@ async fn main() -> Result<()> {
             if changed.is_empty() {
                 // Fallback: get from git diff
                 let output = std::process::Command::new("git")
-                    .args(["diff", "--name-only", "HEAD"])
+                    .args(["-c", "core.quotePath=false", "diff", "--name-only", "HEAD"])
                     .output()?;
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 changed = stdout
