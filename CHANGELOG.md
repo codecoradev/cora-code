@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cora dead-code` no longer reports Rust functions that are used without a call (#922).** Functions named in a macro (`criterion_group!(benches, bench_a)`, `generate_handler![save_note]`), a `static`, a table or a struct field were reported. As in the other languages since #907, a function is now dead only when nothing else mentions its name. `cora scan` and `cora review` follow the same rule. On 282 crates the Rust findings go from 1,040 to 171, none of them new.
 - **`cora commit` no longer commits what the review blocks (#919).** It looked only at the quality gate, so with `hook.mode: block` a diff with a leaked key was committed although `cora review` refuses it. It also committed without a word when the model review had failed and the deterministic checks had found something small. Both now stop the commit; `--force` overrides them, and `review.fail_on_incomplete: false` allows the second.
 
 ## [0.24.0] - 2026-12-31
