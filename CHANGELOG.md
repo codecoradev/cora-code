@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`cora findings list` and `stats` show the current project (#921).** They mixed the findings of every project in `cora.db`, with paths that did not say which project they belong to. `--all-projects` shows all of them, now with full paths, and the JSON output has a new `project` field. A subdirectory belongs to the nearest reviewed directory above it.
+
 ## [0.24.0] - 2026-12-31
 
 ### Changed
