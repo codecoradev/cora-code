@@ -543,7 +543,7 @@ pub(crate) fn retain_changed(
     files: &mut Vec<FileEntry>,
     with_judge: bool,
 ) -> Result<()> {
-    let cache = ScanCache::load()?;
+    let cache = ScanCache::load();
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     files.retain(|f| {
         let hash = content_hash(f.content.as_bytes());
@@ -566,13 +566,13 @@ pub(crate) fn record_scanned(
     with_judge: bool,
 ) -> Result<()> {
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut cache = ScanCache::load().unwrap_or_default();
-    for f in files {
-        // Of the text that was scanned: the file may have changed since.
-        let hash = content_hash(f.content.as_bytes());
-        cache.set(&root_abs, &f.path, &hash, with_judge);
-    }
-    cache.save()
+    ScanCache::update(|cache| {
+        for f in files {
+            // Of the text that was scanned: the file may have changed since.
+            let hash = content_hash(f.content.as_bytes());
+            cache.set(&root_abs, &f.path, &hash, with_judge);
+        }
+    })
 }
 
 /// The first 8 bytes of the SHA256, as hex.
@@ -584,7 +584,7 @@ fn content_hash(bytes: &[u8]) -> String {
 }
 
 /// Cache of file content hashes for incremental scanning.
-/// Stored as JSON in ~/.cora/scan-cache.json.
+/// Stored as JSON in `scan-cache.json` in the data directory.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ScanCache {
     /// Files that the deterministic checks have covered. Up to 0.24.1 this was the
@@ -599,28 +599,53 @@ struct ScanCache {
 type FileHashes = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
 
 impl ScanCache {
-    fn cache_path() -> anyhow::Result<std::path::PathBuf> {
-        let home = dirs::home_dir().context("cannot determine home directory")?;
-        Ok(home.join(".cora").join("scan-cache.json"))
+    fn cache_path() -> std::path::PathBuf {
+        crate::data_dir::cora_data_dir().join("scan-cache.json")
     }
 
-    fn load() -> Result<Self> {
-        let path = Self::cache_path()?;
-        if !path.is_file() {
-            return Ok(Self::default());
+    /// The file up to 0.24.1. It is read until the first save in the new place.
+    fn legacy_path() -> Option<std::path::PathBuf> {
+        if std::env::var_os(crate::data_dir::CODECORA_HOME_ENV).is_some() {
+            return None;
         }
-        let content = std::fs::read_to_string(&path)?;
-        serde_json::from_str(&content).context("failed to parse scan cache")
+        Some(dirs::home_dir()?.join(".cora").join("scan-cache.json"))
     }
 
-    fn save(&self) -> Result<()> {
-        let path = Self::cache_path()?;
+    /// The stored records. Without a readable file every file is scanned again,
+    /// which is safe.
+    fn load() -> Self {
+        let mut paths = std::iter::once(Self::cache_path()).chain(Self::legacy_path());
+        let Some(path) = paths.find(|p| p.is_file()) else {
+            return Self::default();
+        };
+        std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(serde_json::from_str(&text)?))
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "cannot read the scan cache {}, so every file counts as changed: {e:#}",
+                    path.display()
+                );
+                Self::default()
+            })
+    }
+
+    /// Change the stored records. The lock keeps the records of a scan that ends
+    /// at the same time (#949); readers need none, the file is replaced at once.
+    fn update(change: impl FnOnce(&mut Self)) -> Result<()> {
+        let path = Self::cache_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, content)?;
-        Ok(())
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        fs2::FileExt::lock_exclusive(&lock).context("lock the scan cache")?;
+        let mut cache = Self::load();
+        change(&mut cache);
+        crate::commands::agents::write_atomic(&path, &serde_json::to_string_pretty(&cache)?)
     }
 
     fn get(&self, root: &std::path::Path, file: &str, with_judge: bool) -> Option<&String> {

@@ -177,7 +177,7 @@ fn an_incremental_scan_offers_the_files_no_model_has_read() {
     assert!(run(&rules_only).contains("No files to scan"));
 
     // The list of cora 0.24.1 and before does not say who scanned a file.
-    let cache = home.path().join(".cora/scan-cache.json");
+    let cache = home.path().join("cora-code/scan-cache.json");
     let mut old: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
     old.as_object_mut().unwrap().remove("judged").unwrap();
