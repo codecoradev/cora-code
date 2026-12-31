@@ -23,6 +23,7 @@ fn cora(dir: &Path, home: &Path, args: &[&str]) -> String {
         .arg("--no-color")
         .args(args)
         .current_dir(dir)
+        .env("HOME", home)
         .env("CODECORA_HOME", home)
         .env("CORA_NO_UPDATE_CHECK", "1")
         .env("CORA_EMBED_OFFLINE", "1")
@@ -41,7 +42,8 @@ fn a_latin_1_file_is_scanned_searched_and_indexed() {
     let text = run(&scan);
     assert!(text.contains("[CRITICAL] a.py:1:"), "{text}");
     assert!(!text.contains("b.py"), "binary: {text}");
-    assert!(run(&scan).contains("No files to scan"));
+    let text = run(&scan);
+    assert!(text.contains("No files to scan"), "{text}");
 
     let text = run(&["grep", "helper()"]);
     assert!(text.contains("a.py:3:"), "{text}");
