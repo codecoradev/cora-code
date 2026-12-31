@@ -67,7 +67,7 @@ review:
   # Large diffs (see "Large Diffs")
   max_chunk_chars: 48000     # split a diff above this many characters
   exclude: []                # globs removed from the reviewed diff
-  fail_on_incomplete: true   # exit 1 when part of the diff was not reviewed
+  fail_on_incomplete: true   # exit 1 when part of the diff, or a batch of a scan, was not reviewed
   chunk_concurrency: 1       # LLM calls in flight at a time (1-4); review chunks and scan batches (#846)
 
 # This repository ships its own `.cora.yaml` as the dogfooded example
@@ -661,6 +661,19 @@ output says which files were not reviewed and the exit code is 1 instead of 0
 (a blocking code, 2, is never lowered). Set `review.fail_on_incomplete: false`
 to keep the old warn-and-pass behaviour.
 
+The last `--progress` event says the same: `complete` means that the whole diff
+was reviewed, and only that. If a part was not, the last event is `incomplete`,
+whatever `review.fail_on_incomplete` says; if there is no result at all, it is
+`error`. Treat a run that ends without `complete` as not reviewed.
+
+| Last event | Fields besides `status` and `timestamp` |
+|---|---|
+| `complete` | `issues`, `blocked`, `tokens` |
+| `incomplete` | the same, and `reason`, `chunk_failures` (parts not reviewed), `judged_chunks` (parts reviewed) |
+| `error` | `message`, `phase` |
+
+An `error` event can also come earlier, when a chunk fails and the review goes on.
+
 Chunks are reviewed one after another. `review.chunk_concurrency` (1–4,
 default 1) reviews up to that many chunks at the same time, to cut wall-clock
 time when every request waits on the provider. Chunks are dispatched in
@@ -677,7 +690,10 @@ own `duration_ms`.
 `review.chunk_concurrency` at a time, dispatched in bounded waves and merged
 in batch order, so findings, token totals and exit codes are identical to a
 sequential scan, and one failed batch never cancels its in-flight siblings
-(see `--continue-on-batch-error`). At the default `1` the scan is exactly the
+(see `--no-continue-on-batch-error`). A scan with a failed batch says so in its
+summary and exits 1 instead of 0, unless `review.fail_on_incomplete` is
+`false`; with `--incremental`, the next scan reviews the files of that batch
+again. At the default `1` the scan is exactly the
 old sequential loop; above it, each completed batch prints
 `Reviewed (batch N/M)` next to the usual `Reviewing (batch N/M)…` lines, and
 the wall-clock time shrinks by up to the concurrency factor (provider rate
