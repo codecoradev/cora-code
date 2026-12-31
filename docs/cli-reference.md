@@ -84,7 +84,7 @@ Complete command reference for the cora CLI.
 | `cora review --no-llm` | Deterministic checks only, never call an LLM |
 | `cora commit` | Review staged + generate commit message + commit (HITL prompt) |
 | `cora commit --yolo` | Auto-commit without prompts |
-| `cora commit --force` | Commit even if quality gate fails |
+| `cora commit --force` | Commit even if the review blocks the commit or the model review failed |
 | `cora commit --no-review` | Skip review, only generate commit message |
 | `cora commit --edit` | Always open `$EDITOR` to edit message |
 | `cora commit --stream` | Stream LLM response in real-time |
@@ -171,12 +171,13 @@ See [Code Intelligence](./code-intelligence) for detailed usage.
 
 | Command | Description |
 |---------|-------------|
-| `cora findings list` | Show open findings |
+| `cora findings list` | Show open findings of the current project |
+| `cora findings list --all-projects` | Show open findings of every project (also for `stats`) |
 | `cora findings list --all` | Show all findings including resolved |
 | `cora findings list --severity major` | Filter by severity |
 | `cora findings list --file "src/main.rs"` | Filter by file |
 | `cora findings list --json` | JSON output |
-| `cora findings stats` | Summary counts with resolution rate |
+| `cora findings stats` | Summary counts of the current project with resolution rate |
 | `cora findings dismiss <id>` | Mark finding as won't-fix |
 | `cora findings dismiss <id> --reason "..."` | Dismiss with reason |
 | `cora findings reopen <id>` | Reopen a dismissed/resolved finding |

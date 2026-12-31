@@ -37,7 +37,8 @@ pub struct GlobalOptions {
     #[clap(long, global = true, env = "CORA_CONFIG")]
     pub config: Option<String>,
 
-    /// Output format: pretty, json, compact, sarif
+    /// Output format of `review` and `scan`: pretty, json, compact, sarif.
+    /// For commands that have `--json`, `json` means the same as `--json`.
     #[clap(long, global = true, value_parser = ["pretty", "json", "compact", "sarif"], env = "CORA_FORMAT")]
     pub format: Option<String>,
 
@@ -261,7 +262,7 @@ pub enum Command {
         #[clap(long)]
         yolo: bool,
 
-        /// Force commit even if quality gate fails
+        /// Commit even if the review blocks the commit or the model review failed
         #[clap(long)]
         force: bool,
 
@@ -641,6 +642,30 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// `--format json` for the commands that print JSON with their own `--json`
+    /// flag (#928). `review` and `scan` read the format from the config.
+    pub fn print_json(&mut self) {
+        if let Self::Explore { json, .. }
+        | Self::Callers { json, .. }
+        | Self::Impact { json, .. }
+        | Self::Trace { json, .. }
+        | Self::Arch { json, .. }
+        | Self::Brain { json, .. }
+        | Self::Affected { json, .. }
+        | Self::Debt { json, .. }
+        | Self::DeadCode { json, .. }
+        | Self::Query { json, .. }
+        | Self::Routes { json, .. }
+        | Self::Findings {
+            action: FindingsAction::List { json, .. } | FindingsAction::Stats { json, .. },
+        } = self
+        {
+            *json = true;
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum HookAction {
     /// Install the pre-commit hook
@@ -770,4 +795,35 @@ pub enum ProfileAction {
         /// Path to the profile YAML file
         path: String,
     },
+}
+
+#[cfg(test)]
+mod format_json_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Check `cmd` and its subcommands; the number of `--json` flags found.
+    fn visit(cmd: &clap::Command, path: &[&str]) -> usize {
+        let mut seen = 0;
+        for sub in cmd.get_subcommands() {
+            let mut args = [path, &[sub.get_name()]].concat();
+            seen += visit(sub, &args);
+            if sub.get_arguments().any(|a| a.get_id() == "json") {
+                args.extend(sub.get_positionals().map(|_| "x"));
+                let mut cli = Cli::parse_from(&args);
+                cli.command.print_json();
+                let parsed = format!("{:?}", cli.command);
+                assert!(parsed.contains("json: true"), "{args:?}: {parsed}");
+                seen += 1;
+            }
+        }
+        seen
+    }
+
+    /// #928: a command that gets a `--json` flag follows `--format json` too.
+    #[test]
+    fn format_json_reaches_every_command_with_a_json_flag() {
+        let seen = visit(&Cli::command(), &["cora"]);
+        assert!(seen >= 13, "{seen}");
+    }
 }

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-31
+
+### Changed
+
+- **`cora findings list` and `stats` show the current project (#921).** They mixed the findings of every project in `cora.db`, with paths that did not say which project they belong to. `--all-projects` shows all of them, now with full paths, and the JSON output has a new `project` field. A subdirectory belongs to the nearest reviewed directory above it.
+
+### Fixed
+
+- **`cora commit` no longer commits what the review blocks (#919).** It looked only at the quality gate, so with `hook.mode: block` a diff with a leaked key was committed although `cora review` refuses it. It also committed without a word when the model review had failed and the deterministic checks had found something small. Both now stop the commit; `--force` overrides them, and `review.fail_on_incomplete: false` allows the second.
+- **`cora commit` accepts a message with braces in it (#920).** The JSON reply of the model was cut at the first `}` that seemed to close it, also inside the text, and the commit failed. A subject such as `fixed the parser` is no longer taken for one of type `fix`; it becomes `chore: fixed the parser`.
+- **`cora dead-code` no longer reports Rust functions that are used without a call (#922).** Functions named in a macro (`criterion_group!(benches, bench_a)`, `generate_handler![save_note]`), a `static`, a table or a struct field were reported. As in the other languages since #907, a function is now dead only when nothing else mentions its name. `cora scan` and `cora review` follow the same rule. On 282 crates the Rust findings go from 1,040 to 171, none of them new.
+- **`cora init` describes the pre-commit hook it installs (#929).** It named a command that the hook has not run for some versions, and did not say that the hook blocks a commit.
+- **`--format json` works for every command that has `--json` (#928).** `dead-code`, `arch`, `routes`, `callers`, `impact`, `trace`, `explore`, `brain`, `query`, `affected`, `debt` and `findings` ignored it, and `CORA_FORMAT=json`, and printed text.
+- **cora works behind a proxy or server with a private CA (#927).** Every connection now trusts the certificate store of the system, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`, in addition to the bundled roots. Before, only model calls read `REQUESTS_CA_BUNDLE`; `cora upgrade`, the download of the embedding model and `cora upload-sarif` failed. The error of `cora upgrade` now names the cause, for example an unknown certificate issuer.
+
 ## [0.24.0] - 2026-12-31
 
 ### Changed
@@ -1274,7 +1289,8 @@ Benchmarked on the cora-code repository (1,864 symbols, 115 Rust files, x86_64):
 - **Cross-platform** — Linux (x86_64, ARM64), macOS (Apple Silicon), Windows (x86_64)
 - **MIT License** — fully open source
 
-[Unreleased]: https://github.com/codecoradev/cora-code/compare/v0.24.0...develop
+[Unreleased]: https://github.com/codecoradev/cora-code/compare/v0.24.1...develop
+[0.24.1]: https://github.com/codecoradev/cora-code/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/codecoradev/cora-code/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/codecoradev/cora-code/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/codecoradev/cora-code/compare/v0.22.0...v0.22.1

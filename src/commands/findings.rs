@@ -12,7 +12,7 @@ const EXIT_NOT_FOUND: i32 = 1;
 /// Sub-actions for `cora findings`.
 #[derive(Debug, clap::Subcommand)]
 pub enum FindingsAction {
-    /// List findings (default: open only)
+    /// List findings of this project (default: open only)
     List {
         /// Show all findings including resolved/dismissed
         #[clap(long)]
@@ -30,6 +30,10 @@ pub enum FindingsAction {
         #[clap(long)]
         file: Option<String>,
 
+        /// Every project in cora.db, not only the current one
+        #[clap(long)]
+        all_projects: bool,
+
         /// Output as JSON
         #[clap(long)]
         json: bool,
@@ -39,8 +43,12 @@ pub enum FindingsAction {
         limit: usize,
     },
 
-    /// Show summary statistics
+    /// Show summary statistics of this project
     Stats {
+        /// Every project in cora.db, not only the current one
+        #[clap(long)]
+        all_projects: bool,
+
         /// Output as JSON
         #[clap(long)]
         json: bool,
@@ -100,6 +108,7 @@ pub fn execute_findings(action: &FindingsAction) -> Result<i32> {
                     all,
                     severity,
                     file,
+                    all_projects,
                     json,
                     limit,
                 } => {
@@ -107,11 +116,14 @@ pub fn execute_findings(action: &FindingsAction) -> Result<i32> {
                         all: *all,
                         severity: severity.clone(),
                         file: file.clone(),
+                        project: scope(&store, *all_projects)?,
                         limit: *limit,
                     };
                     list_findings(&store, &filter, *json)
                 }
-                FindingsAction::Stats { json } => stats(&store, *json),
+                FindingsAction::Stats { all_projects, json } => {
+                    stats(&store, scope(&store, *all_projects)?, *json)
+                }
                 _ => unreachable!(),
             }
         }
@@ -153,6 +165,16 @@ pub fn execute_findings(action: &FindingsAction) -> Result<i32> {
     }
 }
 
+/// The project the findings are limited to; `None` = all of them. A directory
+/// without reviews gets an id that no project has, so that nothing matches.
+fn scope(store: &ReviewStore<'_>, all_projects: bool) -> Result<Option<i64>> {
+    if all_projects {
+        return Ok(None);
+    }
+    let here = std::env::current_dir()?;
+    Ok(Some(store.project_at(&here)?.unwrap_or(0)))
+}
+
 /// Colour for a stored severity (matched case-insensitively); `None` = dimmed.
 fn severity_color(severity: &str) -> Option<Color> {
     match severity.to_ascii_lowercase().as_str() {
@@ -172,7 +194,12 @@ fn list_findings(store: &ReviewStore<'_>, filter: &FindingFilter, json: bool) ->
     }
 
     if rows.is_empty() {
-        println!("{}", "No findings found.".dimmed());
+        let none = if filter.project.is_some() {
+            "No findings in this project (--all-projects shows the others)."
+        } else {
+            "No findings found."
+        };
+        println!("{}", none.dimmed());
         return Ok(EXIT_OK);
     }
 
@@ -198,11 +225,16 @@ fn list_findings(store: &ReviewStore<'_>, filter: &FindingFilter, json: bool) ->
             Some(l) => format!(":{}", l),
             None => String::new(),
         };
+        // Paths are relative to their project, so name it when there are several.
+        let file_path = match filter.project {
+            Some(_) => r.file_path.clone(),
+            None => format!("{}/{}", r.project, r.file_path),
+        };
         println!(
             "  #{} {} {} {}{} [{}]",
             r.id.to_string().dimmed(),
             sev,
-            r.file_path.to_string().blue(),
+            file_path.blue(),
             line_info.dimmed(),
             format_args!(" | {}", r.title),
             status_tag,
@@ -237,14 +269,14 @@ fn print_prune(r: &review_store::PruneReport) {
     println!("  {verb} {} empty review(s) by age", r.empty_reviews);
 }
 
-fn stats(store: &ReviewStore<'_>, json: bool) -> Result<i32> {
+fn stats(store: &ReviewStore<'_>, project: Option<i64>, json: bool) -> Result<i32> {
     let FindingStats {
         total,
         open,
         resolved,
         dismissed,
         reviews,
-    } = store.stats()?;
+    } = store.stats(project)?;
 
     if json {
         let stats = serde_json::json!({

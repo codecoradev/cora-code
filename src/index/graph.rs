@@ -896,27 +896,22 @@ pub fn find_dead_code_in_files<'a>(
     without_mentioned(conn, project_id, rows)
 }
 
-/// Drop the functions that are used without a call. Outside Rust such a use is
-/// only visible in the text (#907), so this reads the files of the project.
+/// Drop the functions that are used without a call. Such a use is only visible in
+/// the text (#907, #922), so this reads the files of the project.
 fn without_mentioned(
     conn: &Connection,
     project_id: i64,
     mut rows: Vec<DeadCodeResult>,
 ) -> anyhow::Result<Vec<DeadCodeResult>> {
-    let in_rust = |r: &DeadCodeResult| r.file.ends_with(".rs");
     let root = project_root(conn, project_id);
-    let names: Vec<String> = rows
-        .iter()
-        .filter(|r| !in_rust(r))
-        .map(|r| r.name.clone())
-        .collect();
+    let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
     let mentioned = super::mentions::mentioned(
         conn,
         project_id,
         std::path::Path::new(&root),
         names.iter().map(String::as_str),
     )?;
-    rows.retain(|r| in_rust(r) || !mentioned.contains(super::mentions::word(&r.name)));
+    rows.retain(|r| !mentioned.contains(super::mentions::word(&r.name)));
     Ok(rows)
 }
 
@@ -1914,6 +1909,38 @@ def leftover():
         assert_eq!(
             dead_names(&files, DeadCodeOptions::default()),
             ["forgotten", "orphan", "leftover"]
+        );
+    }
+
+    /// #922: a macro, a `static`, a table and a struct field use a function
+    /// without a call that the graph can see.
+    #[test]
+    fn dead_code_in_rust_knows_functions_named_outside_a_call() {
+        let files = [
+            (
+                "src/main.rs",
+                "fn main() { app(generate_handler![save_note]); let f = assigned; }\n\
+                 static T: LazyLock<u8> = LazyLock::new(|| compute());\n\
+                 const TABLE: &[fn()] = &[in_table];\n\
+                 fn compute() -> u8 { 1 }\n\
+                 fn in_table() {}\n\
+                 fn assigned() {}\n\
+                 // leftover is not used any more\n\
+                 fn leftover() {}\n",
+            ),
+            (
+                "src/notes.rs",
+                "fn save_note() { let h = Handler { run: in_field }; }\nfn in_field() {}\n\
+                 /// See [`leftover`].\nfn unused() {}\n",
+            ),
+            (
+                "benches/b.rs",
+                "fn bench_a(c: &mut Criterion) {}\ncriterion_group!(benches, bench_a);\n",
+            ),
+        ];
+        assert_eq!(
+            dead_names(&files, DeadCodeOptions::default()),
+            ["leftover", "unused"]
         );
     }
 

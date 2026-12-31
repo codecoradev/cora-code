@@ -13,6 +13,7 @@ mod error;
 mod formatters;
 mod git;
 mod hook;
+mod http;
 mod index;
 mod mcp;
 mod progress;
@@ -81,7 +82,10 @@ fn exit_quietly_on_closed_pipe() {
 async fn main() -> Result<()> {
     exit_quietly_on_closed_pipe();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cli.global.format.as_deref() == Some("json") {
+        cli.command.print_json();
+    }
 
     // Set up logging based on verbosity
     let log_level = if cli.global.verbose {

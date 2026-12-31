@@ -98,7 +98,7 @@ Each line in the output contains:
 
 ## Project Configuration — `cora init`
 
-Create a `.cora.yaml` config file in your project root. **Automatically installs a pre-commit hook** that runs `cora review --staged --format compact` before each commit. Use `--no-hook` to skip hook installation.
+Create a `.cora.yaml` config file in your project root. **Automatically installs a pre-commit hook** that accepts a staged diff an agent already judged (`cora hook verify`), and otherwise runs `cora review --staged --ci --severity major`. Use `--no-hook` to skip hook installation.
 
 ```bash
 $ cora init

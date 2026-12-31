@@ -313,7 +313,7 @@ pub async fn run(yes: bool, check_only: bool) -> anyhow::Result<i32> {
 }
 
 fn http_client(follow_redirects: bool) -> anyhow::Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
+    let mut b = crate::http::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .user_agent("cora-upgrade");
@@ -337,7 +337,7 @@ async fn download_optional_async(url: &str, max_bytes: u64) -> anyhow::Result<Op
         .get(url)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("HTTP request failed: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("HTTP request failed: {}", crate::http::explain(&e)))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -617,7 +617,12 @@ async fn get_latest_version() -> Result<String, String> {
         .head(format!("https://github.com/{REPO}/releases/latest"))
         .send()
         .await
-        .map_err(|e| format!("Failed to check latest release: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Failed to check latest release: {}",
+                crate::http::explain(&e)
+            )
+        })?;
 
     if let Some(location) = resp.headers().get("location") {
         let loc = location.to_str().unwrap_or_default();
@@ -636,7 +641,7 @@ async fn get_latest_version() -> Result<String, String> {
         .get(&api_url)
         .send()
         .await
-        .map_err(|e| format!("GitHub API failed: {e}"))?;
+        .map_err(|e| format!("GitHub API failed: {}", crate::http::explain(&e)))?;
 
     if resp.status().is_success() {
         if resp.content_length().is_some_and(|l| l > MAX_SMALL_BYTES) {
