@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cora commit` accepts a message with braces in it (#920).** The JSON reply of the model was cut at the first `}` that seemed to close it, also inside the text, and the commit failed. A subject such as `fixed the parser` is no longer taken for one of type `fix`; it becomes `chore: fixed the parser`.
+
 ## [0.24.0] - 2026-12-31
 
 ### Changed
