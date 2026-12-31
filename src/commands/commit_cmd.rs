@@ -20,7 +20,7 @@ const EXIT_BLOCKED: i32 = 2;
 pub struct CommitOptions {
     /// YOLO mode — auto-commit, no prompts.
     pub yolo: bool,
-    /// Force commit even if quality gate fails.
+    /// Commit even if the review blocks or the model did not review.
     pub force: bool,
     /// Skip review, only generate commit message.
     pub no_review: bool,
@@ -82,9 +82,7 @@ pub async fn execute_commit(
     }
 
     // 2. Review (unless --no-review)
-    let _review_response = if opts.no_review {
-        None
-    } else {
+    if !opts.no_review {
         let response = crate::engine::review::review_diff_with_cache(
             config,
             llm_config,
@@ -108,8 +106,6 @@ pub async fn execute_commit(
                 ci: false,
             },
         );
-        let gate_result = shaped.gate.clone();
-        let gate_failed = shaped.gate_failed();
 
         // Review history in cora.db (best-effort)
         finalize::save_history(
@@ -125,12 +121,13 @@ pub async fn execute_commit(
             &shaped,
         );
 
-        if gate_failed && !opts.force {
+        // Same decision as `cora review`: the quality gate, or `hook.mode: block`.
+        if shaped.exit_code == EXIT_BLOCKED && !opts.force {
             // Print findings
             let formatter = crate::formatters::formatter_for(OutputFormat::Pretty);
             let output = formatter.format_review(&filtered)?;
             print!("{output}");
-            if let Some(gate) = &gate_result {
+            if let Some(gate) = &shaped.gate {
                 print!("{}", quality_gate::format_gate_output(gate));
             }
             eprintln!(
@@ -149,8 +146,24 @@ pub async fn execute_commit(
             eprint!("{output}");
         }
 
-        Some(filtered)
-    };
+        // The model did not review this diff: only the deterministic checks ran.
+        if let Some(why) = &response.judge_failure {
+            eprintln!(
+                "{}",
+                format!("The model review failed: {why}. Only the deterministic checks ran.")
+                    .yellow()
+            );
+            if config.review.fail_on_incomplete && !opts.force {
+                eprintln!(
+                    "{}",
+                    "Not committed. Try again, or use: cora commit --force"
+                        .red()
+                        .bold()
+                );
+                return Ok(EXIT_ERROR);
+            }
+        }
+    }
 
     // 3. Generate commit message
     if !opts.quiet {
@@ -283,69 +296,45 @@ Rules:
 - If only one type of change, omit body bullets and keep subject only
 - Always output valid JSON"#;
 
-/// Extract JSON from LLM output (handles markdown fences, trailing text).
-fn extract_json_from_raw(raw: &str) -> Result<&str> {
-    let trimmed = raw.trim();
+/// The reply of the model.
+#[derive(serde::Deserialize)]
+struct RawCommitMsg {
+    subject: String,
+    #[serde(default)]
+    body: String,
+}
 
-    // Strip markdown code fences
-    let content = if trimmed.starts_with("```") {
-        let without_opening = trimmed.trim_start_matches('`');
-        let without_lang = without_opening
-            .find('\n')
-            .map(|i| &without_opening[i + 1..])
-            .unwrap_or(without_opening);
-        without_lang.trim_end_matches('`').trim_end_matches('\n')
-    } else {
-        trimmed
-    };
+/// The first commit message in the reply, whatever stands around it: a code
+/// fence, reasoning, other braces.
+fn find_commit_message(raw: &str) -> Option<RawCommitMsg> {
+    raw.match_indices('{').find_map(|(start, _)| {
+        serde_json::Deserializer::from_str(&raw[start..])
+            .into_iter()
+            .next()?
+            .ok()
+    })
+}
 
-    // Find JSON object boundaries
-    if let Some(start) = content.find('{') {
-        let mut depth = 0;
-        for (i, c) in content[start..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(&content[start..start + i + 1]);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    anyhow::bail!("No JSON object found in LLM response")
+/// Whether the subject starts with a conventional type: `fix: x`, `fix(ui): x`,
+/// `fix!: x`, but not `fixed x`.
+fn has_conventional_type(subject: &str) -> bool {
+    [
+        "feat", "fix", "refactor", "perf", "docs", "test", "chore", "style", "build", "ci",
+    ]
+    .iter()
+    .filter_map(|t| subject.strip_prefix(t))
+    .any(|rest| rest.starts_with([':', '(', '!']))
 }
 
 /// Parse the LLM response into a CommitMessage.
 fn parse_commit_message(raw: &str) -> Result<CommitMessage> {
-    let json_str = extract_json_from_raw(raw)?;
-
-    #[derive(serde::Deserialize)]
-    struct RawCommitMsg {
-        subject: String,
-        #[serde(default)]
-        body: String,
-    }
-
-    let parsed: RawCommitMsg =
-        serde_json::from_str(json_str).with_context(|| "Invalid commit message JSON")?;
-
-    // Clean up subject
-    let subject = parsed.subject.trim().to_string();
+    let parsed =
+        find_commit_message(raw).context("No commit message JSON found in the LLM response")?;
 
     // Ensure subject starts with a conventional type
-    let conventional_types = [
-        "feat", "fix", "refactor", "perf", "docs", "test", "chore", "style", "build", "ci",
-    ];
-    let has_type = conventional_types
-        .iter()
-        .any(|t| subject.starts_with(t) || subject.starts_with(&format!("{t}(")));
-
-    let subject = if has_type {
-        subject
+    let subject = parsed.subject.trim();
+    let subject = if has_conventional_type(subject) {
+        subject.to_string()
     } else {
         format!("chore: {subject}")
     };
@@ -505,6 +494,35 @@ mod tests {
         let raw = r#"{"subject":"update the readme","body":""}"#;
         let msg = parse_commit_message(raw).unwrap();
         assert!(msg.subject.starts_with("chore:"));
+    }
+
+    /// #920
+    #[test]
+    fn parse_adds_a_type_to_words_that_only_start_like_one() {
+        let subject = |s: &str| {
+            let raw = serde_json::json!({ "subject": s }).to_string();
+            parse_commit_message(&raw).unwrap().subject
+        };
+        assert_eq!(subject("fixed the parser"), "chore: fixed the parser");
+        assert_eq!(subject("test the parser"), "chore: test the parser");
+        for typed in ["fix: a", "fix(ui): a", "feat!: a", "feat(api)!: a"] {
+            assert_eq!(subject(typed), typed);
+        }
+    }
+
+    /// #920
+    #[test]
+    fn parse_braces_in_the_message_and_around_it() {
+        for body in ["- remove the extra } in main", "- add the missing {", "{}"] {
+            let json = serde_json::json!({ "subject": "fix: a", "body": body }).to_string();
+            for raw in [
+                json.clone(),
+                format!("```json\n{json}\n```"),
+                format!("The {{ block }} in {{\"a\": 1}} changed.\n{json}\nDone }}"),
+            ] {
+                assert_eq!(parse_commit_message(&raw).unwrap().body, body, "{raw}");
+            }
+        }
     }
 
     #[test]

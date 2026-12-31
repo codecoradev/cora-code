@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`cora findings list` and `stats` show the current project (#921).** They mixed the findings of every project in `cora.db`, with paths that did not say which project they belong to. `--all-projects` shows all of them, now with full paths, and the JSON output has a new `project` field. A subdirectory belongs to the nearest reviewed directory above it.
 
+### Fixed
+
+- **`cora commit` accepts a message with braces in it (#920).** The JSON reply of the model was cut at the first `}` that seemed to close it, also inside the text, and the commit failed. A subject such as `fixed the parser` is no longer taken for one of type `fix`; it becomes `chore: fixed the parser`.
+- **`cora dead-code` no longer reports Rust functions that are used without a call (#922).** Functions named in a macro (`criterion_group!(benches, bench_a)`, `generate_handler![save_note]`), a `static`, a table or a struct field were reported. As in the other languages since #907, a function is now dead only when nothing else mentions its name. `cora scan` and `cora review` follow the same rule. On 282 crates the Rust findings go from 1,040 to 171, none of them new.
+- **`cora commit` no longer commits what the review blocks (#919).** It looked only at the quality gate, so with `hook.mode: block` a diff with a leaked key was committed although `cora review` refuses it. It also committed without a word when the model review had failed and the deterministic checks had found something small. Both now stop the commit; `--force` overrides them, and `review.fail_on_incomplete: false` allows the second.
+
 ## [0.24.0] - 2026-12-31
 
 ### Changed
