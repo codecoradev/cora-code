@@ -11,7 +11,7 @@ use crate::engine::quality_gate;
 use crate::engine::types::ReviewResponse;
 use crate::formatters::{OutputFormat, formatter_for};
 use crate::git;
-use crate::progress::{ProgressReporter, TokenInfo, diff_stats};
+use crate::progress::{ProgressReporter, ReviewGap, TokenInfo, diff_stats};
 
 use crate::engine::path_match::PathMatcher;
 use crate::engine::types::EXIT_ERROR;
@@ -401,16 +401,21 @@ pub async fn execute_review(
         );
     }
 
-    // 10. Emit complete event
+    // 10. Emit the last event: complete, or incomplete (#913)
     if progress.is_enabled() {
         let tokens = response
             .tokens_used
             .as_ref()
             .map_or_else(TokenInfo::zero, TokenInfo::from_usage);
-        progress.complete(
+        progress.finished(
             filtered_response.issues.len(),
             exit_code == EXIT_BLOCKED,
             &tokens,
+            response.judge_failure.as_deref().map(|reason| ReviewGap {
+                reason,
+                chunk_failures: 1,
+                judged_chunks: 0,
+            }),
         );
     }
 
@@ -844,16 +849,22 @@ async fn execute_chunked_review(
         config.review.fail_on_incomplete,
     );
 
-    // 10. Emit complete event
+    // 10. Emit the last event: complete, or incomplete (#913)
     if progress.is_enabled() {
         let tokens = filtered_response
             .tokens_used
             .as_ref()
             .map_or_else(TokenInfo::zero, TokenInfo::from_usage);
-        progress.complete(
+        progress.finished(
             filtered_response.issues.len(),
             exit_code == EXIT_BLOCKED,
             &tokens,
+            failures.first().map(|first| ReviewGap {
+                reason: &first.error,
+                chunk_failures: failures.len(),
+                // A timing is kept for every chunk with a final outcome.
+                judged_chunks: chunk_timings.len() - failures.len(),
+            }),
         );
     }
 
