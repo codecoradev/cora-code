@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cora commit` no longer commits what the review blocks (#919).** It looked only at the quality gate, so with `hook.mode: block` a diff with a leaked key was committed although `cora review` refuses it. It also committed without a word when the model review had failed and the deterministic checks had found something small. Both now stop the commit; `--force` overrides them, and `review.fail_on_incomplete: false` allows the second.
+
 ## [0.24.0] - 2026-12-31
 
 ### Changed
