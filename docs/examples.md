@@ -42,6 +42,8 @@ Only scan files that changed since the last scan.
 $ cora scan --incremental
 ```
 
+A scan with a model skips only files that a model (or an agent, through MCP) has read. Files scanned with `--no-llm` alone are still offered to it.
+
 ## 05 — Streaming Output
 
 Stream results as they come in from the LLM.
