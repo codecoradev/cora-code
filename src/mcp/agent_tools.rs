@@ -484,6 +484,7 @@ fn scan_selection(
 fn changed_paths(root: &Path, rev: &str) -> Result<std::collections::HashSet<String>, ToolResult> {
     let git = |args: &[&str]| -> Result<String, ToolResult> {
         let out = std::process::Command::new("git")
+            .args(["-c", "core.quotePath=false"])
             .args(args)
             .current_dir(root)
             .output()

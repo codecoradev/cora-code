@@ -311,24 +311,39 @@ fn make_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Find the .git/hooks directory for the current repository.
-fn find_git_hooks_dir() -> Result<std::path::PathBuf> {
-    // Try git rev-parse --git-dir
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        .context("failed to run git — are you in a git repository?")?;
+/// The directory where git looks for the hooks of the current repository: the
+/// common one for a linked worktree, or `core.hooksPath` (#938).
+fn find_git_hooks_dir() -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let git = |dir: &Path, args: &[&str]| -> Result<PathBuf> {
+        let output = std::process::Command::new("git")
+            .arg("rev-parse")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .context("failed to run git — are you in a git repository?")?;
+        if !output.status.success() {
+            anyhow::bail!("not inside a git repository");
+        }
+        let path = String::from_utf8(output.stdout).context("git path is not valid UTF-8")?;
+        Ok(dir.join(path.trim_end_matches(['\r', '\n'])))
+    };
 
-    if !output.status.success() {
-        anyhow::bail!("not inside a git repository");
+    // A relative `core.hooksPath` is relative to where git runs the hook: the
+    // top of the worktree. A bare repository has none.
+    let top = git(&cwd, &["--show-toplevel"]).unwrap_or(cwd);
+    let hooks_dir = git(&top, &["--git-path", "hooks"])?;
+    let common_dir = git(&top, &["--git-common-dir"])?;
+
+    if !is_inside(&hooks_dir, &top) && !is_inside(&hooks_dir, &common_dir) {
+        anyhow::bail!(
+            "git takes the hooks of this repository from {} (core.hooksPath), which is outside it \
+             and may serve other repositories.\n   \
+             To use cora here only, run `git config --local core.hooksPath \"$(git rev-parse --git-common-dir)/hooks\"` \
+             and then `cora hook install`; the hooks in the shared directory no longer run here then.",
+            hooks_dir.display()
+        );
     }
-
-    let git_dir = String::from_utf8(output.stdout)
-        .context("git dir path is not valid UTF-8")?
-        .trim()
-        .to_string();
-
-    let hooks_dir = std::path::PathBuf::from(&git_dir).join("hooks");
 
     if !hooks_dir.exists() {
         std::fs::create_dir_all(&hooks_dir)
@@ -336,6 +351,22 @@ fn find_git_hooks_dir() -> Result<std::path::PathBuf> {
     }
 
     Ok(hooks_dir)
+}
+
+/// Is `path`, which need not exist, below `dir`? Symlinks are resolved.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let Some((existing, real)) = path
+        .ancestors()
+        .find_map(|p| Some((p, p.canonicalize().ok()?)))
+    else {
+        return false;
+    };
+    // `..` below a directory that does not exist cannot be resolved.
+    let mut rest = path.strip_prefix(existing).unwrap_or(path).components();
+    real.starts_with(dir) && !rest.any(|c| c == std::path::Component::ParentDir)
 }
 
 #[cfg(test)]

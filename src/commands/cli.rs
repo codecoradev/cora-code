@@ -362,6 +362,10 @@ pub enum Command {
         #[clap(long, env = "GITHUB_REF")]
         ref_name: Option<String>,
 
+        /// Commit that was analysed, as a full SHA (default: HEAD)
+        #[clap(long, env = "GITHUB_SHA")]
+        commit_sha: Option<String>,
+
         /// GitHub token for upload (default: `GITHUB_TOKEN` env var)
         #[clap(long, env = "GITHUB_TOKEN", hide_env_values = true)]
         token: Option<String>,
@@ -449,6 +453,10 @@ pub enum Command {
         /// GitHub ref (default: current branch)
         #[clap(long, env = "GITHUB_REF")]
         ref_name: Option<String>,
+
+        /// Commit that was analysed, as a full SHA (default: HEAD)
+        #[clap(long, env = "GITHUB_SHA")]
+        commit_sha: Option<String>,
 
         /// GitHub token (default: `GITHUB_TOKEN` env var)
         #[clap(long, env = "GITHUB_TOKEN", hide_env_values = true)]
