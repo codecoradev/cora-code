@@ -200,3 +200,77 @@ fn install_refreshes_the_global_git_template_hook() {
         "git init must get the v2 hook: {seeded}"
     );
 }
+
+fn commit_runs_the_hook(repo: &Path, home: &Path) -> bool {
+    let out = git_in(repo, home)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+        .args(["commit", "-q", "--allow-empty", "-m", "x"])
+        .env("CORA_BIN", "true")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = [out.stdout, out.stderr].concat();
+    String::from_utf8_lossy(&text).contains("staged diff already validated")
+}
+
+/// #938: installed for the main worktree, a linked one and a `core.hooksPath`
+/// inside the repository, also from a subdirectory.
+#[test]
+fn the_installed_hook_is_the_one_git_runs() {
+    for (hooks_path, linked) in [(None, false), (None, true), (Some(".githooks"), false)] {
+        let (guard, repo, _) = repo_with_hooks();
+        let home = guard.path().join("home");
+        assert!(!commit_runs_the_hook(&repo, &home));
+        let mut cwd = repo.clone();
+        if let Some(path) = hooks_path {
+            let set = git_in(&repo, &home)
+                .args(["config", "core.hooksPath", path])
+                .status();
+            assert!(set.unwrap().success());
+        }
+        if linked {
+            cwd = guard.path().join("linked");
+            let add = git_in(&repo, &home)
+                .args(["worktree", "add", "-q", "-b", "w"])
+                .arg(&cwd)
+                .status();
+            assert!(add.unwrap().success());
+        }
+        let sub = cwd.join("sub");
+        fs::create_dir(&sub).unwrap();
+        cora_in(&sub, &home)
+            .args(["hook", "install"])
+            .assert()
+            .success();
+        assert!(
+            commit_runs_the_hook(&cwd, &home),
+            "{hooks_path:?} linked={linked}"
+        );
+        cora_in(&sub, &home)
+            .args(["hook", "uninstall"])
+            .assert()
+            .success();
+        assert!(!commit_runs_the_hook(&cwd, &home));
+    }
+}
+
+#[test]
+fn a_hooks_directory_shared_with_other_repositories_is_left_alone() {
+    let (guard, repo, _) = repo_with_hooks();
+    let home = guard.path().join("home");
+    let shared = guard.path().join("shared");
+    for path in [shared.clone(), guard.path().join("repo-hooks")] {
+        let set = git_in(&repo, &home)
+            .args(["config", "core.hooksPath"])
+            .arg(&path)
+            .status();
+        assert!(set.unwrap().success());
+        let out = cora_in(&repo, &home)
+            .args(["hook", "install"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("core.hooksPath"));
+        assert!(!path.exists());
+    }
+}
