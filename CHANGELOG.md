@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`cora scan --incremental` no longer skips files that no model has read (#933).** `--no-llm` recorded its files in the same list, so a later scan with a model passed over them and exited 0. The two are now kept apart, also for `scan_prepare` over MCP. The first incremental scan with a model after the upgrade reviews every file once, because the old list does not say who scanned a file. A file edited while the scan was running is offered again as well.
+- **Files that are not UTF-8 are scanned, indexed and searched (#940).** One Latin-1 character in a comment was enough for `cora scan` to leave out a file, and a leaked key in it, without a word. `cora index`, `cora grep` and the check for other mentions in `dead-code` skipped such files too. Only files with NUL bytes now count as binary.
 
 ## [0.24.1] - 2026-12-31
 

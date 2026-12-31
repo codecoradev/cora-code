@@ -546,9 +546,7 @@ pub(crate) fn retain_changed(
     let cache = ScanCache::load()?;
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     files.retain(|f| {
-        let Some(hash) = file_content_hash(&root_abs.join(&f.path)) else {
-            return true; // can't read file, rescan it
-        };
+        let hash = content_hash(f.content.as_bytes());
         match cache.get(&root_abs, &f.path, with_judge) {
             Some(cached_hash) if *cached_hash == hash => {
                 debug!(file = %f.path, "skipping unchanged file (incremental)");
@@ -575,12 +573,6 @@ pub(crate) fn record_scanned(
         cache.set(&root_abs, &f.path, &hash, with_judge);
     }
     cache.save()
-}
-
-/// Compute a short SHA256 hash of a file's content for incremental scanning.
-/// Returns None if the file cannot be read (caller should rescan it).
-fn file_content_hash(path: &std::path::Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
 }
 
 /// The first 8 bytes of the SHA256, as hex.
