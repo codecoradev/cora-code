@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`cora findings list` and `stats` show the current project (#921).** They mixed the findings of every project in `cora.db`, with paths that did not say which project they belong to. `--all-projects` shows all of them, now with full paths, and the JSON output has a new `project` field. A subdirectory belongs to the nearest reviewed directory above it.
+
 ### Fixed
 
 - **`cora commit` accepts a message with braces in it (#920).** The JSON reply of the model was cut at the first `}` that seemed to close it, also inside the text, and the commit failed. A subject such as `fixed the parser` is no longer taken for one of type `fix`; it becomes `chore: fixed the parser`.

@@ -68,6 +68,8 @@ pub struct FindingFilter {
     pub severity: Option<String>,
     /// Substring match on the file path.
     pub file: Option<String>,
+    /// Only this project (see [`ReviewStore::project_at`]); `None` = all.
+    pub project: Option<i64>,
     /// Maximum number of rows.
     pub limit: usize,
 }
@@ -78,6 +80,8 @@ pub struct FindingRow {
     pub id: i64,
     pub severity: String,
     pub file_path: String,
+    /// Root directory of the project `file_path` is relative to.
+    pub project: String,
     pub line_number: Option<i64>,
     pub title: String,
     pub status: String,
@@ -501,9 +505,10 @@ impl<'a> ReviewStore<'a> {
     pub fn list_findings(&self, filter: &FindingFilter) -> Result<Vec<FindingRow>> {
         let mut sql = String::from(
             "SELECT f.id, f.severity, f.file_path, f.line_number, f.title, f.status,
-                   f.fingerprint, r.created_at
+                   f.fingerprint, r.created_at, p.root_path
             FROM findings f
-            JOIN reviews r ON f.review_id = r.id",
+            JOIN reviews r ON f.review_id = r.id
+            JOIN projects p ON p.id = r.project_id",
         );
 
         // Parameterized placeholders only (no user text in the SQL string).
@@ -520,6 +525,10 @@ impl<'a> ReviewStore<'a> {
         if let Some(f) = &filter.file {
             wheres.push("f.file_path LIKE ?");
             params.push(Box::new(format!("%{f}%")));
+        }
+        if let Some(id) = filter.project {
+            wheres.push("r.project_id = ?");
+            params.push(Box::new(id));
         }
         if !wheres.is_empty() {
             sql.push_str(" WHERE ");
@@ -541,21 +550,52 @@ impl<'a> ReviewStore<'a> {
                     status: r.get(5)?,
                     fingerprint: r.get(6)?,
                     created_at: r.get(7)?,
+                    project: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// Aggregate counts over all findings and reviews.
-    pub fn stats(&self) -> Result<FindingStats> {
-        let count = |sql: &str| -> Result<i64> { Ok(self.conn.query_row(sql, [], |r| r.get(0))?) };
+    /// The reviewed project that `dir` is in: the nearest directory, from `dir`
+    /// upwards, that has a review.
+    pub fn project_at(&self, dir: &Path) -> Result<Option<i64>> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM projects p WHERE root_path = ?1
+             AND EXISTS (SELECT 1 FROM reviews WHERE project_id = p.id)",
+        )?;
+        for root in dir.ancestors() {
+            let id = stmt
+                .query_row([root.to_string_lossy()], |r| r.get(0))
+                .optional()?;
+            if id.is_some() {
+                return Ok(id);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Counts over all findings and reviews of `project` (`None` = all projects).
+    pub fn stats(&self, project: Option<i64>) -> Result<FindingStats> {
+        let findings = |status: Option<&str>| -> Result<i64> {
+            Ok(self.conn.query_row(
+                "SELECT count(*) FROM findings f JOIN reviews r ON f.review_id = r.id
+                 WHERE (?1 IS NULL OR r.project_id = ?1) AND (?2 IS NULL OR f.status = ?2)",
+                rusqlite::params![project, status],
+                |r| r.get(0),
+            )?)
+        };
         Ok(FindingStats {
-            total: count("SELECT count(*) FROM findings")?,
-            open: count("SELECT count(*) FROM findings WHERE status = 'open'")?,
-            resolved: count("SELECT count(*) FROM findings WHERE status = 'resolved'")?,
-            dismissed: count("SELECT count(*) FROM findings WHERE status = 'dismissed'")?,
-            reviews: count("SELECT count(*) FROM reviews")?,
+            total: findings(None)?,
+            open: findings(Some("open"))?,
+            resolved: findings(Some("resolved"))?,
+            dismissed: findings(Some("dismissed"))?,
+            reviews: self.conn.query_row(
+                "SELECT count(*) FROM reviews WHERE ?1 IS NULL OR project_id = ?1",
+                [project],
+                |r| r.get(0),
+            )?,
         })
     }
 
@@ -761,6 +801,7 @@ mod tests {
             all,
             severity: None,
             file: None,
+            project: None,
             limit: 50,
         }
     }
@@ -937,7 +978,7 @@ mod tests {
         store.record_review(&record("/p", &issues)).unwrap();
         assert_eq!(store.resolve_stale("/p", &[]).unwrap(), 1);
         assert_eq!(store.reopen(1).unwrap(), Transition::Applied);
-        assert_eq!(store.stats().unwrap().open, 1);
+        assert_eq!(store.stats(None).unwrap().open, 1);
     }
 
     #[test]
@@ -985,7 +1026,7 @@ mod tests {
             dismissed: 0,
             reviews: 0,
         };
-        assert_eq!(store.stats().unwrap(), zero);
+        assert_eq!(store.stats(None).unwrap(), zero);
         let issues = vec![
             make_issue("a.rs", 1, Severity::Major, "a"),
             make_issue("b.rs", 2, Severity::Major, "b"),
@@ -997,7 +1038,7 @@ mod tests {
             .resolve_stale("/p", &[compute_fingerprint(&issues[2])])
             .unwrap();
         assert_eq!(
-            store.stats().unwrap(),
+            store.stats(None).unwrap(),
             FindingStats {
                 total: 3,
                 open: 1,
@@ -1006,6 +1047,30 @@ mod tests {
                 reviews: 1
             }
         );
+    }
+
+    /// #921
+    #[test]
+    fn findings_and_counts_can_be_limited_to_the_project_of_a_directory() {
+        let conn = mem();
+        let store = ReviewStore::new(&conn);
+        let of = |file| vec![make_issue(file, 1, Severity::Major, "t")];
+        store.record_review(&record("/p", &of("a.rs"))).unwrap();
+        store.record_review(&record("/q", &of("b.rs"))).unwrap();
+        let dir = |d: &str| store.project_at(Path::new(d)).unwrap();
+
+        assert_eq!(dir("/p/src/deep"), dir("/p"));
+        assert_eq!(dir("/pp"), None);
+        let mut f = filter(false);
+        assert_eq!(store.list_findings(&f).unwrap().len(), 2);
+        f.project = dir("/p/src");
+        assert!(f.project.is_some());
+        let rows = store.list_findings(&f).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].file_path, &*rows[0].project), ("a.rs", "/p"));
+        let counts = store.stats(f.project).unwrap();
+        assert_eq!((counts.total, counts.open, counts.reviews), (1, 1, 1));
+        assert_eq!(store.stats(None).unwrap().total, 2);
     }
 
     #[test]
