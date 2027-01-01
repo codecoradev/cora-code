@@ -133,7 +133,7 @@ pub fn walk_project(
         }
 
         // Read file content (skip binary / unreadable)
-        let content = match std::fs::read_to_string(path) {
+        let content = match read_text(path) {
             Ok(c) => c,
             Err(e) => {
                 debug!(file = %relative, error = %e, "skipping unreadable file");
@@ -164,6 +164,21 @@ pub fn walk_project(
     debug!(files = entries.len(), "found scannable files");
 
     Ok(entries)
+}
+
+/// The text of the file at `path`. Bytes that are not UTF-8 are replaced, because
+/// one Latin-1 character in a comment must not hide a file (#940); a file with a
+/// NUL byte is binary, as for git.
+pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(e) if e.as_bytes().contains(&0) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "binary file",
+        )),
+        Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
 }
 
 /// Extensions that are program code (the rest of the defaults are docs/data).

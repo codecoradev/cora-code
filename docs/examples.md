@@ -42,6 +42,8 @@ Only scan files that changed since the last scan.
 $ cora scan --incremental
 ```
 
+A scan with a model skips only files that a model (or an agent, through MCP) has read. Files scanned with `--no-llm` alone are still offered to it.
+
 ## 05 — Streaming Output
 
 Stream results as they come in from the LLM.
@@ -415,5 +417,6 @@ Generate SARIF output and upload to GitHub Code Scanning.
 $ cora review --base main --format sarif > results.sarif && \
   cora upload-sarif results.sarif
 
-Uploaded 3 findings to GitHub Code Scanning
+→ Uploading SARIF to my-org/my-repo (ref: refs/heads/main, commit: 1f0c…)
+✓ SARIF uploaded successfully to GitHub Code Scanning.
 ```

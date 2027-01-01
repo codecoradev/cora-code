@@ -61,7 +61,7 @@ const SCAN_BATCH: usize = 64;
 /// Search file contents under `root`, ordered by file path, then line.
 ///
 /// Literal by default (`is_regex` opts into regex); case-insensitive when
-/// `ignore_case` is set. Non-UTF-8 (binary) files, unreadable files, files
+/// `ignore_case` is set. Binary files, unreadable files, files
 /// over 1 MiB and ignored paths are skipped.
 pub fn search(
     root: &Path,
@@ -149,8 +149,8 @@ fn scan_file(path: &Path, root: &Path, re: &Regex, cap: usize) -> Vec<ContentMat
     {
         return Vec::new();
     }
-    // read_to_string doubles as binary detection: non-UTF-8 files are skipped.
-    let Ok(content) = std::fs::read_to_string(path) else {
+    // Binary files are skipped.
+    let Ok(content) = super::scanner::read_text(path) else {
         return Vec::new();
     };
     let Ok(relative) = path.strip_prefix(root) else {

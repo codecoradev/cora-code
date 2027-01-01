@@ -362,6 +362,10 @@ pub enum Command {
         #[clap(long, env = "GITHUB_REF")]
         ref_name: Option<String>,
 
+        /// Commit that was analysed, as a full SHA (default: HEAD)
+        #[clap(long, env = "GITHUB_SHA")]
+        commit_sha: Option<String>,
+
         /// GitHub token for upload (default: `GITHUB_TOKEN` env var)
         #[clap(long, env = "GITHUB_TOKEN", hide_env_values = true)]
         token: Option<String>,
@@ -402,7 +406,7 @@ pub enum Command {
         #[clap(long)]
         extensions: Vec<String>,
 
-        /// Only scan files changed since last scan (uses ~/.cora/scan-cache.json)
+        /// Only scan files changed since last scan (records are in the data directory)
         #[clap(long)]
         incremental: bool,
 
@@ -449,6 +453,10 @@ pub enum Command {
         /// GitHub ref (default: current branch)
         #[clap(long, env = "GITHUB_REF")]
         ref_name: Option<String>,
+
+        /// Commit that was analysed, as a full SHA (default: HEAD)
+        #[clap(long, env = "GITHUB_SHA")]
+        commit_sha: Option<String>,
 
         /// GitHub token (default: `GITHUB_TOKEN` env var)
         #[clap(long, env = "GITHUB_TOKEN", hide_env_values = true)]

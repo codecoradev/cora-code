@@ -105,7 +105,7 @@ pub fn tools() -> Vec<Tool> {
                     "include": { "type": "array", "items": { "type": "string" }, "description": "Only scan files matching these globs, relative to path (e.g. [\"crates/**/*.rs\"])" },
                     "exclude": { "type": "array", "items": { "type": "string" }, "description": "Skip files matching these globs, in addition to the config's ignore.files" },
                     "extensions": { "type": "array", "items": { "type": "string" }, "description": "Extra file extensions to scan, beyond the defaults" },
-                    "incremental": { "type": "boolean", "description": "Skip files unchanged since the last completed incremental scan (same cache as `cora scan --incremental`; scan_finalize records them)" },
+                    "incremental": { "type": "boolean", "description": "Skip files unchanged since the last completed incremental scan (same cache as `cora scan --incremental` with a model; scan_finalize records them)" },
                     "changed_since": { "type": "string", "description": "Git revision: only scan files changed since it (`git diff <rev>` plus untracked files)" },
                     "order": { "type": "string", "enum": ["source-first", "path"], "description": "Batch order: source-first (default; code before docs/data, shallower first) or path (walk order)" }
                 },
@@ -122,7 +122,7 @@ pub fn tools() -> Vec<Tool> {
                     "include": { "type": "array", "items": { "type": "string" }, "description": "Only scan files matching these globs, relative to path (e.g. [\"crates/**/*.rs\"])" },
                     "exclude": { "type": "array", "items": { "type": "string" }, "description": "Skip files matching these globs, in addition to the config's ignore.files" },
                     "extensions": { "type": "array", "items": { "type": "string" }, "description": "Extra file extensions to scan, beyond the defaults" },
-                    "incremental": { "type": "boolean", "description": "Skip files unchanged since the last completed incremental scan (same cache as `cora scan --incremental`; scan_finalize records them)" },
+                    "incremental": { "type": "boolean", "description": "Skip files unchanged since the last completed incremental scan (same cache as `cora scan --incremental` with a model; scan_finalize records them)" },
                     "changed_since": { "type": "string", "description": "Git revision: only scan files changed since it (`git diff <rev>` plus untracked files)" },
                     "order": { "type": "string", "enum": ["source-first", "path"], "description": "Batch order: source-first (default; code before docs/data, shallower first) or path (walk order)" },
                     "files_fingerprint": { "type": "string", "description": "files_fingerprint from cora.scan_prepare; if given and the project changed since, the call is refused" },
@@ -484,6 +484,7 @@ fn scan_selection(
 fn changed_paths(root: &Path, rev: &str) -> Result<std::collections::HashSet<String>, ToolResult> {
     let git = |args: &[&str]| -> Result<String, ToolResult> {
         let out = std::process::Command::new("git")
+            .args(["-c", "core.quotePath=false"])
             .args(args)
             .current_dir(root)
             .output()
@@ -514,7 +515,7 @@ fn scan_files_for(sel: &ScanSelection, root: &Path) -> Result<Vec<FileEntry>, To
         files.retain(|f| changed.contains(&f.path));
     }
     if sel.incremental {
-        crate::commands::scan::retain_changed(root, &mut files)
+        crate::commands::scan::retain_changed(root, &mut files, true)
             .map_err(|e| ToolResult::error(format!("Incremental scan failed: {e}")))?;
     }
     if sel.source_first {
@@ -777,7 +778,7 @@ pub fn scan_finalize(params: &Value) -> ToolResult {
     );
     // Incremental: remember what a complete judgement covered, as the CLI does.
     if sel.incremental && coverage.label == "complete" {
-        if let Err(e) = crate::commands::scan::record_scanned(&root, &files) {
+        if let Err(e) = crate::commands::scan::record_scanned(&root, &files, true) {
             tracing::debug!(error = %e, "could not save the incremental scan cache");
         }
     }

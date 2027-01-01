@@ -41,11 +41,17 @@ fn read_request(stream: &mut TcpStream) -> String {
 /// An OpenAI-compatible provider that finds nothing. While `down` is set it
 /// refuses the requests that contain [`REFUSED`].
 fn provider(down: Arc<AtomicBool>) -> String {
+    provider_that(down, || {})
+}
+
+/// [`provider`] that calls `on_request` before it answers.
+fn provider_that(down: Arc<AtomicBool>, on_request: impl Fn() + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let refused = read_request(&mut stream).contains(REFUSED);
+            on_request();
             let (status, body) = if refused && down.load(Ordering::SeqCst) {
                 ("400 Bad Request", r#"{"error":{"message":"usage limits"}}"#)
             } else {
@@ -146,4 +152,52 @@ fn an_incremental_scan_offers_the_files_of_a_failed_batch_again() {
 
     let (_, err, _) = run();
     assert!(err.contains("No files to scan"), "{err}");
+}
+
+/// #933: `--no-llm` does not count as a scan by the model, the other way round
+/// it does.
+#[test]
+fn an_incremental_scan_offers_the_files_no_model_has_read() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = project("{}\n");
+    let url = provider(Arc::new(AtomicBool::new(false)));
+    let run = |args: &[&str]| {
+        let args = [&["--incremental"], args].concat();
+        scan(dir.path(), home.path(), &url, &args).1
+    };
+    let rules_only = ["--no-llm"];
+
+    assert!(run(&rules_only).contains("2 files to review"));
+    assert!(run(&rules_only).contains("No files to scan"));
+    assert!(run(&[]).contains("2 files to review"));
+    assert!(run(&[]).contains("No files to scan"));
+
+    std::fs::write(dir.path().join("a.py"), "birds = 2\n").unwrap();
+    assert!(run(&[]).contains("1 files to review"));
+    assert!(run(&rules_only).contains("No files to scan"));
+
+    // The list of cora 0.24.0 and before does not say who scanned a file.
+    let cache = home.path().join("cora-code/scan-cache.json");
+    let mut old: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("judged").unwrap();
+    std::fs::write(&cache, old.to_string()).unwrap();
+    assert!(run(&rules_only).contains("No files to scan"));
+    assert!(run(&[]).contains("2 files to review"));
+}
+
+/// #933: the model has not read what was written while it was answering.
+#[test]
+fn a_file_edited_during_an_incremental_scan_is_offered_again() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = project("{}\n");
+    let edited = dir.path().join("a.py");
+    let url = provider_that(Arc::new(AtomicBool::new(false)), move || {
+        std::fs::write(&edited, "birds = 3\n").unwrap();
+    });
+    let run = || scan(dir.path(), home.path(), &url, &["--incremental"]).1;
+
+    assert!(run().contains("2 files to review"));
+    assert!(run().contains("1 files to review"));
+    assert!(run().contains("No files to scan"));
 }

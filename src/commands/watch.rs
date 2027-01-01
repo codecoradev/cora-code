@@ -40,13 +40,6 @@ pub fn run_watch(
 ) -> Result<()> {
     let project_root = session.root();
 
-    // Build git-tracked file set if --git-only
-    let git_files: Option<HashSet<PathBuf>> = if git_only {
-        Some(get_git_tracked_files(project_root)?)
-    } else {
-        None
-    };
-
     // Compile glob filter if provided
     let glob_matcher = filter.map(|p| {
         PathPattern::new(p).unwrap_or_else(|e| {
@@ -58,6 +51,10 @@ pub fn run_watch(
     // Same exclusions as the indexer (ignore.files / index_skip_files)
     let skip = session.skip_patterns().map(PathMatcher::new);
     let scan = || {
+        // Read again on every poll: `git add` can come after the start.
+        let git_files = git_only
+            .then(|| get_git_tracked_files(project_root))
+            .transpose()?;
         scan_files(
             project_root,
             &git_files,
@@ -147,6 +144,13 @@ pub fn run_watch(
     }
 }
 
+/// The languages with symbols in the index (`index::extract::extract_symbols`).
+/// A change to documentation or data does not start a run.
+const LANGUAGES: &[&str] = &[
+    "rs", "py", "ts", "js", "go", "java", "kt", "c", "cpp", "h", "cs", "rb", "php", "swift",
+    "scala", "lua", "zig", "dart", "svelte",
+];
+
 /// `(mtime in ns, size)` per watched file, as last seen on disk.
 type Snapshot = HashMap<PathBuf, (u128, u64)>;
 
@@ -201,27 +205,11 @@ fn scan_files(
     skip: Option<&PathMatcher>,
 ) -> Result<Snapshot> {
     let mut snapshot = Snapshot::new();
-    let extensions: &[&str] = &[
-        "rs", "py", "js", "ts", "go", "java", "c", "cpp", "h", "rb", "php", "scala", "cs", "kt",
-        "svelte", "jsx", "tsx",
-    ];
-
     let mut walker = |path: &Path| {
-        // Skip files inside hidden directories (relative to project root)
         let rel = path.strip_prefix(project_root).unwrap_or(path);
-        if rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::Normal(n) if n.to_str().is_some_and(|s| s.starts_with('.'))))
-        {
-            return;
-        }
 
-        // Check extension
-        let ext_match = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| extensions.contains(&e));
-        if !ext_match {
+        let language = crate::engine::diff_parser::detect_language(&rel.to_string_lossy());
+        if !LANGUAGES.contains(&language) {
             return;
         }
 
@@ -255,51 +243,31 @@ fn scan_files(
             .unwrap_or(0);
         snapshot.insert(path.to_path_buf(), (mtime, meta.len()));
     };
-    walk_files(project_root, &mut walker)?;
+    walk_files(project_root, &mut walker);
 
     Ok(snapshot)
 }
 
-/// Recursively walk directory and call `f` for each file path.
-fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) -> Result<()> {
-    walk_dir_recursive(root, f)
-}
-
-fn walk_dir_recursive(current: &Path, f: &mut dyn FnMut(&Path)) -> Result<()> {
-    if !current.is_dir() {
-        if current.is_file() {
-            f(current);
-        }
-        return Ok(());
-    }
-
-    let entries = match std::fs::read_dir(current) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            // Skip hidden directories
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with('.') || name == "node_modules" || name == "target" {
-                    continue;
-                }
-            }
-            walk_dir_recursive(&path, f)?;
-        } else if path.is_file() {
-            f(&path);
+/// Call `f` for each file that the indexer would look at: the same walk as
+/// `index::index_project`, so what one covers the other follows (#941).
+fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .build();
+    // A file or directory may disappear during the walk.
+    for entry in walker.flatten() {
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            f(entry.path());
         }
     }
-
-    Ok(())
 }
 
 /// Get the set of git-tracked files in the repository.
 fn get_git_tracked_files(root: &Path) -> Result<HashSet<PathBuf>> {
     let output = std::process::Command::new("git")
-        .args(["ls-files", "--cached", "--no-others"])
+        .args(["ls-files", "--cached", "-z"])
         .current_dir(root)
         .output()
         .context("Failed to run `git ls-files`")?;
@@ -312,8 +280,9 @@ fn get_git_tracked_files(root: &Path) -> Result<HashSet<PathBuf>> {
     }
 
     let files: HashSet<PathBuf> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| root.join(line))
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(|name| root.join(name))
         .collect();
 
     Ok(files)
@@ -346,8 +315,7 @@ mod tests {
                     .to_string_lossy()
                     .to_string(),
             );
-        })
-        .unwrap();
+        });
 
         assert!(found.iter().any(|p| p.ends_with("main.rs")));
         assert!(found.iter().any(|p| p.ends_with("lib.rs")));
@@ -394,6 +362,61 @@ mod tests {
         let snap = scan(root);
         assert!(snap.keys().any(|p| p.ends_with("main.rs")));
         assert!(!snap.keys().any(|p| p.ends_with("README.md")));
+    }
+
+    /// #941: every language with symbols, and no file that the indexer skips.
+    #[test]
+    fn follows_the_files_that_the_index_covers() {
+        use crate::index::session::{ConfigSource, IndexSession};
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+        for file in [
+            "a.dart",
+            "a.kts",
+            "a.mjs",
+            "a.cc",
+            "a.swift",
+            "a.rs",
+            "ignored.rs",
+            ".hidden.rs",
+            "target/b.rs",
+        ] {
+            fs::write(root.join(file), "fn f() {}\n").unwrap();
+        }
+        let db_dir = TempDir::new().unwrap();
+        let session = IndexSession::open_at_db(
+            &db_dir.path().join("cora.db"),
+            root,
+            ConfigSource::ProjectOnlyAt(root),
+        )
+        .unwrap();
+        let stats = session.index(false).unwrap();
+        let skip = session.skip_patterns().map(PathMatcher::new);
+        let snap = scan_files(root, &None, None, skip.as_ref()).unwrap();
+        assert_eq!(snap.len(), 6);
+        assert_eq!(snap.len(), stats.files_scanned, "{:?}", snap.keys());
+    }
+
+    #[test]
+    fn tracked_files_include_non_ascii_names() {
+        let tmp = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-q"]);
+        let file = tmp.path().join("caf\u{e9}.rs");
+        fs::write(&file, "fn f() {}\n").unwrap();
+        assert!(!get_git_tracked_files(tmp.path()).unwrap().contains(&file));
+        git(&["add", "."]);
+        assert!(get_git_tracked_files(tmp.path()).unwrap().contains(&file));
     }
 
     #[test]
